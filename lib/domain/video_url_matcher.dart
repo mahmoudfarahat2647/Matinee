@@ -66,6 +66,12 @@ class VideoUrlMatcher {
         mime == 'audio/x-mpegurl';
   }
 
+  /// Returns true when [contentType] is a web page (`text/html`), i.e. a URL
+  /// that is not the video its name promises.
+  static bool isWebPageContentType(String? contentType) =>
+      contentType != null &&
+      contentType.split(';').first.trim().toLowerCase() == 'text/html';
+
   /// Normalizes [url] for de-duplication.
   ///
   /// Lowercases scheme and host only; preserves path, query and fragment

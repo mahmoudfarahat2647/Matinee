@@ -9,16 +9,19 @@ class WebViewCookieBridge {
 
   /// Builds `User-Agent` + `Cookie` + `Referer` headers for [url].
   ///
-  /// Cookies and referer are omitted when unavailable.
+  /// Cookies and referer are omitted when unavailable. Pass
+  /// `includeCookies: false` for requests the user did not ask for.
   static Future<Map<String, String>> buildHeaders(
     String url, {
     String? referer,
+    bool includeCookies = true,
   }) async {
     try {
       final Map<String, String> headers = <String, String>{
         'User-Agent': kChromeMobileUserAgent,
       };
-      final String cookies = await getCookieHeader(url);
+      final String cookies =
+          includeCookies ? await getCookieHeader(url) : '';
       if (cookies.isNotEmpty) {
         headers['Cookie'] = cookies;
       }

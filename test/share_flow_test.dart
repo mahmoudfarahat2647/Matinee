@@ -569,8 +569,84 @@ void main() {
         'https://cdn.example.com/movie.mp4',
         isForMainFrame: true,
       );
+      sniffer.handleUrl(
+        'https://cdn.example.com/movie.mp4',
+        contentType: 'video/mp4',
+      );
       await tester.pumpAndSettle();
 
+      expect(fabScale(tester), 1.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a page that is only named like a video is never offered', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/scl/clip.mp4?key=1';
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, 'https://files.example.com/s/1');
+      await platform.request(url, isForMainFrame: true);
+      platform.showPage(url);
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 0.0);
+
+      sniffer.handleUrl(url, contentType: 'text/html');
+      await tester.pumpAndSettle();
+      await platform.request(url);
+      await tester.pump(const Duration(seconds: 26));
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 0.0);
+      expect(find.text('No downloadable video found'), findsOneWidget);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a page linking to itself is withdrawn once probed', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/scl/clip.mp4?key=1';
+      await pumpPage(tester);
+      platform.completeCreation();
+      await platform.request(url, isForMainFrame: true);
+      platform.showPage(url);
+      await platform.request(url);
+      sniffer.handleUrl(url, contentType: 'text/html');
+      await tester.pumpAndSettle();
+
+      expect(fabScale(tester), 0.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a link already known to be a page is not offered on opening', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/scl/clip.mp4?key=1';
+      await pumpPage(tester);
+      platform.completeCreation();
+      sniffer.handleUrl(url, contentType: 'text/html');
+      await tester.pumpAndSettle();
+      await shareLink(tester, 'https://files.example.com/s/1');
+      await platform.request(url, isForMainFrame: true);
+      platform.showPage(url);
+      await tester.pumpAndSettle();
+
+      expect(fabScale(tester), 0.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a video opened as a page is offered when the page plays it', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://cdn.example.com/movie.mp4';
+      await pumpPage(tester);
+      platform.completeCreation();
+      await platform.request(url, isForMainFrame: true);
+      platform.showPage(url);
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 0.0);
+
+      await platform.request(url);
+      await tester.pumpAndSettle();
       expect(fabScale(tester), 1.0);
       await tearDownPage(tester);
     });

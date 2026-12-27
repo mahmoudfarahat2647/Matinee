@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 import 'webview_cookie_bridge.dart';
 
 /// Downloads video files to a temporary path via Dio.
@@ -63,15 +64,11 @@ class DioDownloadService implements IFileDownloader {
         },
       );
 
-      final String mime =
-          (response.headers.value(Headers.contentTypeHeader) ?? '')
-              .split(';')
-              .first
-              .trim()
-              .toLowerCase();
-      if (mime == 'text/html') {
+      if (VideoUrlMatcher.isWebPageContentType(
+        response.headers.value(Headers.contentTypeHeader),
+      )) {
         await _deleteQuietly(tempPath);
-        onError('The server returned a web page instead of the video');
+        onError(kWebPageInsteadOfVideo);
         return;
       }
 
@@ -83,6 +80,11 @@ class DioDownloadService implements IFileDownloader {
       if (await file.length() < _minFileSizeBytes) {
         await _deleteQuietly(tempPath);
         onError('File too small (< 100KB) — likely an error or tracking page');
+        return;
+      }
+      if (token.isCancelled) {
+        await _deleteQuietly(tempPath);
+        onError('Download cancelled');
         return;
       }
       onComplete(tempPath);

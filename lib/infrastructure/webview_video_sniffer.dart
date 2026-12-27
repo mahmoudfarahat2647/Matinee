@@ -120,7 +120,17 @@ class WebViewVideoSniffer implements IVideoDetector {
       if (req.contentLength == null &&
           !isBlob &&
           VideoUrlMatcher.shouldProbeMetadata(trimmed, nonEmptyContentType)) {
-        _fetchMetadataInBackground(key, trimmed, replayHeaders);
+        _fetchMetadataInBackground(
+          trimmed,
+          replayHeaders,
+          includeCookies: VideoUrlMatcher.looksDownloadable(
+                trimmed,
+                nonEmptyContentType,
+              ) &&
+              (source == 'manual' ||
+                  source == 'main-frame' ||
+                  _isSameHost(trimmed, replayHeaders?['Referer'])),
+        );
       }
       return true;
     }
@@ -222,24 +232,40 @@ class WebViewVideoSniffer implements IVideoDetector {
   /// `content-type`) from the server. On success, re-enters [handleUrl] with
   /// the observed values to trigger a merge. Failures are silently
   /// swallowed — this is best-effort.
+  ///
+  /// Pages choose the URLs probed here, so [includeCookies] must stay false
+  /// unless the URL is a video that was opened itself or that belongs to the
+  /// page's own site. Otherwise any page could make a logged-in request to
+  /// another site, which the browser's SameSite rules prevent.
   void _fetchMetadataInBackground(
-    String key,
     String url,
-    Map<String, String>? headers,
-  ) {
-    unawaited(_headRequest(key, url, headers));
+    Map<String, String>? headers, {
+    required bool includeCookies,
+  }) {
+    unawaited(_headRequest(url, headers, includeCookies: includeCookies));
+  }
+
+  static bool _isSameHost(String url, String? referer) {
+    final String? host = Uri.tryParse(url)?.host;
+    return referer != null &&
+        host != null &&
+        host.isNotEmpty &&
+        host == Uri.tryParse(referer)?.host;
   }
 
   Future<void> _headRequest(
-    String key,
     String url,
-    Map<String, String>? headers,
-  ) async {
+    Map<String, String>? headers, {
+    required bool includeCookies,
+  }) async {
     try {
-      // Probe with the same headers a download would use; CDNs answer a bare
-      // client with 403, which would hide extensionless videos entirely.
+      // CDNs answer a bare client with 403, which would hide extensionless
+      // videos entirely, so the probe looks like the page's own request.
       final Map<String, String> probeHeaders = <String, String>{
-        ...await WebViewCookieBridge.buildHeaders(url),
+        ...await WebViewCookieBridge.buildHeaders(
+          url,
+          includeCookies: includeCookies,
+        ),
         ...?headers,
       };
       final Response<dynamic> response = await _dio.head<dynamic>(

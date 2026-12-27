@@ -5,6 +5,7 @@ import 'package:downloader/domain/browser_user_agent.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
@@ -83,6 +84,34 @@ class _BrowserPageState extends State<BrowserPage> {
   /// Keys of the videos currently offered, in detection order.
   final List<String> _candidateOrder = [];
 
+  /// Keys of every URL the page on screen has reported.
+  final Set<String> _pageKeys = <String>{};
+
+  /// Keys left over from before the last opened link, which are not offered
+  /// unless the new page reports them itself.
+  final Set<String> _staleKeys = <String>{};
+
+  /// Whether an opened page link has yet to replace the page on screen.
+  bool _awaitingPage = false;
+
+  /// Direct video link the user opened last, until it proves to be a video or
+  /// something else is loaded.
+  String? _openedVideoLink;
+
+  /// Keys of every address the WebView opened as a page.
+  final Set<String> _openedKeys = <String>{};
+
+  /// Keys of opened addresses named like a video whose content is unknown.
+  ///
+  /// Not offered until the server or the page itself shows they are videos.
+  final Set<String> _unprovenKeys = <String>{};
+
+  /// Keys of links named like a video that turned out to be web pages.
+  final Set<String> _webPageKeys = <String>{};
+
+  /// Intent fallbacks opened since a page last loaded.
+  final Set<String> _followedFallbacks = <String>{};
+
   StreamSubscription<DownloadRequest>? _detectSub;
   StreamSubscription<String>? _shareSub;
   double _pageProgress = 0;
@@ -94,6 +123,7 @@ class _BrowserPageState extends State<BrowserPage> {
   String? _pageError;
   double _dlProgress = 0;
   bool _downloading = false;
+  bool _saving = false;
   String _dlName = '';
   int _dlGen = 0;
   Timer? _scanTimer;
@@ -134,11 +164,24 @@ class _BrowserPageState extends State<BrowserPage> {
   void _onVideoDetected(DownloadRequest req) {
     if (!mounted) return;
     final String key = _candidateKey(req.url);
+    if (VideoUrlMatcher.isWebPageContentType(req.contentType)) {
+      if (key == _openedVideoLink) {
+        _openAsWebPage(req.url);
+        return;
+      }
+      if (_openedKeys.contains(key)) {
+        _webPageKeys.add(key);
+        setState(() => _candidateOrder.remove(key));
+      }
+    }
+    final bool isProven = req.contentType != null &&
+        !VideoUrlMatcher.isWebPageContentType(req.contentType) &&
+        _unprovenKeys.remove(key);
     final bool isNew = !_candidateMap.containsKey(key);
     // If not new, the map value is updated in-place so the bottom-sheet
     // picks up the enriched data on next open/rebuild.
     setState(() => _candidateMap[key] = req);
-    if (isNew) _offerCandidate(key);
+    if (isNew || isProven) _offerCandidate(key);
   }
 
   static String _candidateKey(String url) =>
@@ -146,6 +189,12 @@ class _BrowserPageState extends State<BrowserPage> {
 
   /// Offers the known video [key], ending any pending "not found" countdown.
   void _offerCandidate(String key) {
+    if (_staleKeys.contains(key) ||
+        _webPageKeys.contains(key) ||
+        _unprovenKeys.contains(key)) {
+      return;
+    }
+    _awaitingPage = false;
     _pasteScanTimeout?.cancel();
     _pasteScanTimeout = null;
     if (_candidateOrder.contains(key)) return;
@@ -156,14 +205,33 @@ class _BrowserPageState extends State<BrowserPage> {
   ///
   /// The detector stays silent about URLs it already reported, so a known
   /// video seen again (revisited page, re-shared link) is re-offered here.
+  /// Until an opened link's page appears, only its own [isMainFrame] request
+  /// counts; everything else still comes from the page being left.
   void _reportUrl(
     String url, {
     required String source,
+    bool isMainFrame = false,
     Map<String, String>? headers,
     String? title,
     String? qualityLabel,
     bool isGenericTitle = false,
   }) {
+    final String key = _candidateKey(url);
+    final bool isFirstReport = _pageKeys.add(key);
+    if (_awaitingPage && !isMainFrame) {
+      _staleKeys.add(key);
+    } else if (isFirstReport || isMainFrame) {
+      _staleKeys.remove(key);
+    }
+    if (isMainFrame) {
+      _openedKeys.add(key);
+      final String? type = _candidateMap[key]?.contentType;
+      if (type == null || VideoUrlMatcher.isWebPageContentType(type)) {
+        _unprovenKeys.add(key);
+      }
+    } else {
+      _unprovenKeys.remove(key);
+    }
     widget.detector.handleUrl(
       url,
       source: source,
@@ -189,19 +257,41 @@ class _BrowserPageState extends State<BrowserPage> {
   /// Opens a link handed to the app (shared or pasted).
   ///
   /// Direct media links are offered for download straight away; page links are
-  /// opened in the WebView and scanned for videos with a 25s timeout.
+  /// opened in the WebView and scanned for videos with a 25s timeout. A link
+  /// only named like a video (file-sharing pages do this) is opened as a page
+  /// once the server answers with one.
   void _openLink(String url) {
     // Videos of the previous page are not what the user just asked for.
     setState(_candidateOrder.clear);
+    _staleKeys.addAll(_pageKeys);
+    _awaitingPage = false;
+    _followedFallbacks.clear();
     _pasteScanTimeout?.cancel();
     _pasteScanTimeout = null;
-    if (_looksDownloadable(url)) {
+    final String key = _candidateKey(url);
+    if (_looksDownloadable(url) && !_webPageKeys.contains(key)) {
+      _openedVideoLink = key;
+      _staleKeys.remove(key);
+      _unprovenKeys.remove(key);
       widget.detector.addManualUrl(url);
       _reofferIfKnown(url);
       _showMessage('Video link ready — tap the download button');
       return;
     }
+    _openPage(url);
+  }
+
+  /// Opens [url], which was offered as a video, as the web page it really is.
+  void _openAsWebPage(String url) {
+    final String key = _candidateKey(url);
+    _webPageKeys.add(key);
+    setState(() => _candidateOrder.remove(key));
+    _openPage(url);
+  }
+
+  void _openPage(String url) {
     _urlCtrl.text = url;
+    _awaitingPage = true;
     _loadUrl(url);
     // Holds the next scan back until the old page is gone, and still scans
     // pages that never report a finished load.
@@ -209,6 +299,7 @@ class _BrowserPageState extends State<BrowserPage> {
     _showMessage('Scanning page for videos...');
     _pasteScanTimeout = Timer(const Duration(seconds: 25), () {
       _pasteScanTimeout = null;
+      _awaitingPage = false;
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -245,6 +336,7 @@ class _BrowserPageState extends State<BrowserPage> {
   void _loadUrl(String value) {
     final String normalized = _normalizeInput(value);
     if (normalized.isEmpty) return;
+    _openedVideoLink = null;
     if (_webCtrl == null) {
       _pendingUrl = normalized;
       return;
@@ -267,7 +359,8 @@ class _BrowserPageState extends State<BrowserPage> {
   /// Sites redirect to app links (`intent://`, `fb://`, ...) to open their own
   /// app. The WebView cannot load those and would replace the page — and its
   /// video — with an error, so they are cancelled. After a server redirect
-  /// there is no page to stay on, so the link's web fallback is opened.
+  /// there is no page to stay on, so the link's web fallback is opened — once,
+  /// because a fallback may redirect straight back to the app link.
   NavigationActionPolicy _navigationPolicy(NavigationAction action) {
     final String url = action.request.url?.toString() ?? '';
     if (!VideoUrlMatcher.isAppDeepLink(url)) {
@@ -275,9 +368,28 @@ class _BrowserPageState extends State<BrowserPage> {
     }
     if (action.isForMainFrame && (action.isRedirect ?? false)) {
       final String? fallback = VideoUrlMatcher.intentFallbackUrl(url);
-      if (fallback != null) _loadUrl(fallback);
+      if (fallback != null) {
+        if (_followedFallbacks.add(fallback)) {
+          _loadUrl(fallback);
+        } else {
+          setState(() => _pageError = 'This link only opens in its own app');
+        }
+      }
     }
     return NavigationActionPolicy.CANCEL;
+  }
+
+  void _onAddressSubmitted(String value) {
+    _followedFallbacks.clear();
+    _loadUrl(value);
+  }
+
+  /// Handles a new page replacing the previous one.
+  void _onPageStarted() {
+    _awaitingPage = false;
+    _pageKeys.clear();
+    _followedFallbacks.clear();
+    if (mounted && _pageError != null) setState(() => _pageError = null);
   }
 
   Future<void> _refreshNavState(InAppWebViewController controller) async {
@@ -524,6 +636,7 @@ class _BrowserPageState extends State<BrowserPage> {
     }
     setState(() {
       _downloading = true;
+      _saving = false;
       _dlProgress = 0;
       _dlName = req.suggestedFileName;
     });
@@ -536,6 +649,9 @@ class _BrowserPageState extends State<BrowserPage> {
             setState(() => _dlProgress = p);
           }
         },
+        onSaving: () {
+          if (gen == _dlGen && mounted) setState(() => _saving = true);
+        },
         onComplete: (saved) {
           if (gen != _dlGen || !mounted) return;
           setState(() => _downloading = false);
@@ -546,6 +662,15 @@ class _BrowserPageState extends State<BrowserPage> {
         onError: (e) {
           if (gen != _dlGen || !mounted) return;
           setState(() => _downloading = false);
+          final String key = _candidateKey(req.url);
+          if (e == kWebPageInsteadOfVideo) {
+            // The background probe may already have opened the page.
+            if (_webPageKeys.contains(key)) return;
+            if (key == _openedVideoLink) {
+              _openAsWebPage(req.url);
+              return;
+            }
+          }
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text('Download failed: $e'),
@@ -623,7 +748,7 @@ class _BrowserPageState extends State<BrowserPage> {
               onBack: () => unawaited(_webCtrl?.goBack() ?? Future<void>.value()),
               onForward: () => unawaited(_webCtrl?.goForward() ?? Future<void>.value()),
               onReload: () => unawaited(_webCtrl?.reload() ?? Future<void>.value()),
-              onSubmitted: _loadUrl,
+              onSubmitted: _onAddressSubmitted,
               canGoBack: _canGoBack,
               canGoForward: _canGoForward,
             ),
@@ -678,16 +803,13 @@ class _BrowserPageState extends State<BrowserPage> {
                     _loadUrl(pending);
                   }
                 },
-                onLoadStart: (controller, url) {
-                  if (!mounted) return;
-                  if (_pageError != null) {
-                    setState(() => _pageError = null);
-                  }
-                },
+                onLoadStart: (controller, url) => _onPageStarted(),
                 onUpdateVisitedHistory: (controller, url, isReload) {
                   if (url != null) {
                     _urlCtrl.text = url.toString();
                   }
+                  // A link into the page already shown (`#part`) loads nothing.
+                  if (url != null && url.hasFragment) _awaitingPage = false;
                   unawaited(_refreshNavState(controller));
                 },
                 shouldOverrideUrlLoading:
@@ -698,10 +820,12 @@ class _BrowserPageState extends State<BrowserPage> {
                   try {
                     final String url = request.url.toString();
                     if (url.isNotEmpty && url != 'null') {
+                      final bool isMainFrame = request.isForMainFrame ?? false;
                       _reportUrl(
                         url,
-                        source: 'intercept',
+                        source: isMainFrame ? 'main-frame' : 'intercept',
                         headers: request.headers,
+                        isMainFrame: isMainFrame,
                       );
                     }
                   } catch (_) {}
@@ -762,6 +886,7 @@ class _BrowserPageState extends State<BrowserPage> {
               progress: _dlProgress,
               fileName: _dlName,
               onCancel: _cancelDownload,
+              saving: _saving,
             ),
           ],
         ),

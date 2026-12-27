@@ -48,6 +48,9 @@ class DownloadVideoUseCase {
   /// Tracks the active HLS download so [cancel] can abort it.
   IHlsDownloader? _activeHls;
 
+  /// Number of [cancel] calls, so a flow notices one made between its steps.
+  int _cancelCount = 0;
+
   /// Creates a use case with the given [downloader] and [storage].
   ///
   /// Pass [hlsDownloader] to enable HLS downloads (tests may pass a fake);
@@ -64,12 +67,14 @@ class DownloadVideoUseCase {
   ///
   /// [onProgress] receives 0.0–1.0 updates. [onComplete] receives the final
   /// saved path. [onError] receives a human-readable error message whether
-  /// the download or the save step fails.
+  /// the download or the save step fails. [onSaving] is called when the save
+  /// step starts; [cancel] has no effect from then on.
   Future<void> execute(
     DownloadRequest request, {
     required void Function(double) onProgress,
     required void Function(String savedPath) onComplete,
     required void Function(String error) onError,
+    void Function()? onSaving,
   }) async {
     if (request.needsResolve || request.kind == VideoKind.blob) {
       onError('Stream is still resolving...');
@@ -86,6 +91,7 @@ class DownloadVideoUseCase {
         onProgress: onProgress,
         onComplete: onComplete,
         onError: onError,
+        onSaving: onSaving,
       );
       return;
     }
@@ -94,6 +100,7 @@ class DownloadVideoUseCase {
         request,
         onProgress: onProgress,
         onComplete: (String tempPath) async {
+          onSaving?.call();
           try {
             final String saved =
                 await storage.saveToDownloads(tempPath, request.suggestedFileName);
@@ -123,6 +130,7 @@ class DownloadVideoUseCase {
     required void Function(double) onProgress,
     required void Function(String savedPath) onComplete,
     required void Function(String error) onError,
+    void Function()? onSaving,
   }) async {
     final IHlsDownloader? hls = hlsDownloader;
     if (hls == null) {
@@ -130,9 +138,14 @@ class DownloadVideoUseCase {
       return;
     }
     _activeHls = hls;
+    final int cancelsBefore = _cancelCount;
     try {
       final Map<String, String> sessionHeaders =
           await headerBuilder?.call(request.url) ?? <String, String>{};
+      if (_cancelCount != cancelsBefore) {
+        onError('Download cancelled');
+        return;
+      }
       final Map<String, String> headers = <String, String>{
         ...sessionHeaders,
         ...?request.headers,
@@ -142,6 +155,7 @@ class DownloadVideoUseCase {
         headers: headers,
         onProgress: onProgress,
         onComplete: (String tempPath) async {
+          onSaving?.call();
           try {
             final String saved = await storage.saveToDownloads(
               tempPath,
@@ -181,6 +195,7 @@ class DownloadVideoUseCase {
 
   /// Cancels the in-flight download, whether direct or HLS.
   void cancel() {
+    _cancelCount++;
     downloader.cancel();
     hlsDownloader?.cancel();
     _activeHls?.cancel();

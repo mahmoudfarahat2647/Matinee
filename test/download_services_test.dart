@@ -425,6 +425,10 @@ void main() {
         'login=secret',
       );
       expect((await probe(url, source: 'manual'))['Cookie'], 'login=secret');
+      expect(
+        (await probe(url, source: 'main-frame'))['Cookie'],
+        'login=secret',
+      );
     });
   });
 }

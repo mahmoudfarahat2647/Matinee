@@ -11,6 +11,7 @@ class DownloadProgressBar extends StatelessWidget {
     required this.progress,
     required this.fileName,
     required this.onCancel,
+    this.saving = false,
   });
 
   /// Whether the bar should be shown.
@@ -24,6 +25,11 @@ class DownloadProgressBar extends StatelessWidget {
 
   /// Called when the cancel button is pressed.
   final VoidCallback onCancel;
+
+  /// Whether the finished file is being copied to Downloads.
+  ///
+  /// The copy cannot be interrupted, so cancelling is not offered.
+  final bool saving;
 
   @override
   Widget build(BuildContext context) {
@@ -45,15 +51,19 @@ class DownloadProgressBar extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              Text('${(progress * 100).toStringAsFixed(0)}%'),
-              IconButton(
-                icon: const Icon(Icons.cancel),
-                tooltip: 'Cancel download',
-                onPressed: onCancel,
-              ),
+              if (saving)
+                const Text('Saving…')
+              else ...[
+                Text('${(progress * 100).toStringAsFixed(0)}%'),
+                IconButton(
+                  icon: const Icon(Icons.cancel),
+                  tooltip: 'Cancel download',
+                  onPressed: onCancel,
+                ),
+              ],
             ],
           ),
-          LinearProgressIndicator(value: progress),
+          LinearProgressIndicator(value: saving ? null : progress),
         ],
       ),
     );
