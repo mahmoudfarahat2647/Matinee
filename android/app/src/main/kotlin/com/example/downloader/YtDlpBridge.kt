@@ -11,9 +11,11 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.zip.ZipInputStream
 
 /** Runs, cancels and replaces yt-dlp for one Flutter engine. */
 class YtDlpBridge(context: Context, messenger: BinaryMessenger) :
@@ -171,17 +173,16 @@ private object YtDlpEngine {
     fun install(context: Context, file: File, sha256: String, version: String) {
         synchronized(lock) {
             if (activeRuns > 0) throw InstallException("BUSY", "yt-dlp is in use")
-            val target = installedFile(context)
-            val staged = File(target.parentFile, "yt-dlp.new")
+            // Checked and unpacked from a copy that nothing else can change.
+            val release = File(installedCopy(context).parentFile, "yt-dlp.zip")
             try {
-                target.parentFile?.mkdirs()
-                file.copyTo(staged, overwrite = true)
-                if (!sha256Of(staged).equals(sha256, ignoreCase = true)) {
+                file.copyTo(release, overwrite = true)
+                if (!sha256Of(release).equals(sha256, ignoreCase = true)) {
                     throw InstallException("CHECKSUM_MISMATCH", "The file is damaged")
                 }
-                if (!staged.renameTo(target)) throw IOException("Could not replace yt-dlp")
+                release.inputStream().use { replaceCopy(context, it) }
             } finally {
-                staged.delete()
+                release.delete()
             }
             saveVersion(context, version)
         }
@@ -189,17 +190,68 @@ private object YtDlpEngine {
 
     /** Unpacks Python, FFmpeg and yt-dlp. Call with [lock] held. */
     private fun prepare(context: Context) {
-        if (ready) return
+        val isInstalled = installedCopy(context).isDirectory
+        if (ready && isInstalled) return
         val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(VERSION_KEY, null)
         // Versions are dates, so they sort as text.
-        val useBundled = saved == null || saved < BUNDLED
-        // The library unpacks its bundled copy only when there is none.
-        if (useBundled) installedFile(context).delete()
+        if (!isInstalled || saved == null || saved < BUNDLED) {
+            context.resources.openRawResource(R.raw.ytdlp).use { replaceCopy(context, it) }
+            saveVersion(context, BUNDLED)
+        }
+        // Finds yt-dlp in place, so it does not add its own packed copy.
         YoutubeDL.init(context)
         FFmpeg.init(context)
-        if (useBundled) saveVersion(context, BUNDLED)
         ready = true
+    }
+
+    /** Installs the yt-dlp [release] file in place of the current copy. */
+    private fun replaceCopy(context: Context, release: InputStream) {
+        val target = installedCopy(context)
+        val staged = File(target.parentFile, "yt-dlp.new")
+        val old = File(target.parentFile, "yt-dlp.old")
+        try {
+            staged.deleteRecursively()
+            old.deleteRecursively()
+            unpack(release, staged)
+            // Only a complete copy ever gets the name that is run.
+            if (target.exists() && !target.renameTo(old)) {
+                throw IOException("Could not replace yt-dlp")
+            }
+            if (!staged.renameTo(target)) {
+                old.renameTo(target)
+                throw IOException("Could not replace yt-dlp")
+            }
+        } finally {
+            staged.deleteRecursively()
+            old.deleteRecursively()
+        }
+    }
+
+    /** Unpacks [release], a zip file behind a `#!` line, into [folder]. */
+    private fun unpack(release: InputStream, folder: File) {
+        val input = release.buffered()
+        input.mark(1)
+        var byte = input.read()
+        if (byte == '#'.code) {
+            while (byte >= 0 && byte != '\n'.code) byte = input.read()
+        } else {
+            input.reset()
+        }
+        val root = folder.canonicalPath + File.separator
+        val zip = ZipInputStream(input)
+        while (true) {
+            val entry = zip.nextEntry ?: break
+            val file = File(folder, entry.name)
+            if (!file.canonicalPath.startsWith(root)) throw IOException("yt-dlp is damaged")
+            if (entry.isDirectory) {
+                file.mkdirs()
+            } else {
+                file.parentFile?.mkdirs()
+                file.outputStream().use { zip.copyTo(it) }
+            }
+        }
+        if (!File(folder, "__main__.py").isFile) throw IOException("yt-dlp is damaged")
     }
 
     private fun saveVersion(context: Context, version: String) {
@@ -207,7 +259,13 @@ private object YtDlpEngine {
             .edit().putString(VERSION_KEY, version).commit()
     }
 
-    private fun installedFile(context: Context) = File(
+    /**
+     * The folder the library runs as if it were the yt-dlp file.
+     *
+     * Python keeps compiled code next to unpacked modules. From the packed file
+     * it compiles everything again on every run, which doubles the start-up time.
+     */
+    private fun installedCopy(context: Context) = File(
         context.noBackupFilesDir,
         "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}"
     )
