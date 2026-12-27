@@ -182,6 +182,54 @@ void main() {
     });
   });
 
+  group('VideoUrlMatcher stream content types', () {
+    test('recognises every registered HLS content type', () {
+      for (final String type in <String>[
+        'application/vnd.apple.mpegurl',
+        'application/x-mpegURL; charset=utf-8',
+        'audio/mpegurl',
+        'audio/x-mpegurl',
+      ]) {
+        expect(VideoUrlMatcher.isHlsContentType(type), isTrue, reason: type);
+        expect(VideoUrlMatcher.isVideoContentType(type), isTrue, reason: type);
+      }
+      expect(VideoUrlMatcher.isHlsContentType('video/mp4'), isFalse);
+      expect(VideoUrlMatcher.isHlsContentType(null), isFalse);
+    });
+
+    test('accepts mov and m4v content types', () {
+      expect(VideoUrlMatcher.isVideoContentType('video/quicktime'), isTrue);
+      expect(VideoUrlMatcher.isVideoContentType('video/x-m4v'), isTrue);
+    });
+  });
+
+  group('VideoUrlMatcher app deep links', () {
+    test('only non-web schemes are app links', () {
+      expect(VideoUrlMatcher.isAppDeepLink('fb://video/1'), isTrue);
+      expect(VideoUrlMatcher.isAppDeepLink('intent://x#Intent;end'), isTrue);
+      expect(VideoUrlMatcher.isAppDeepLink('https://a.example.com'), isFalse);
+      expect(VideoUrlMatcher.isAppDeepLink('about:blank'), isFalse);
+      expect(VideoUrlMatcher.isAppDeepLink('blob:https://a/1'), isFalse);
+    });
+
+    test('extracts only http(s) intent fallbacks', () {
+      expect(
+        VideoUrlMatcher.intentFallbackUrl(
+          'intent://v#Intent;scheme=x;'
+          'S.browser_fallback_url=https%3A%2F%2Fa.example.com%2F1%3Fb%3D2;end',
+        ),
+        'https://a.example.com/1?b=2',
+      );
+      expect(
+        VideoUrlMatcher.intentFallbackUrl(
+          'intent://v#Intent;S.browser_fallback_url=javascript%3Aalert(1);end',
+        ),
+        isNull,
+      );
+      expect(VideoUrlMatcher.intentFallbackUrl('fb://video/1'), isNull);
+    });
+  });
+
   group('VideoUrlMatcher.isPageUrl', () {
     test('facebook share link is a page URL but not a video URL', () {
       const String url = 'https://www.facebook.com/share/xyz';

@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:downloader/domain/i_hls_downloader.dart';
 
 import 'hls_playlist_parser.dart';
+import 'webview_cookie_bridge.dart';
 
 /// Downloads unencrypted HLS VOD streams without transcoding.
 ///
@@ -34,8 +35,9 @@ class HlsDownloadService implements IHlsDownloader {
 
   /// Downloads the HLS stream at [playlistUrl] to a temp file.
   ///
-  /// [headers] are forwarded on every request (cookies/auth). Progress is
-  /// reported as segments completed / total segments (0..1). [onComplete]
+  /// [headers] are forwarded on every request; their `Cookie` is meant for
+  /// [playlistUrl] and is narrowed for other sites (see [_headersFor]).
+  /// Progress is reported as segments completed / total segments (0..1). [onComplete]
   /// receives the saved temp-file path. Expected failures (protected/live
   /// streams, HTTP errors, cancellation) are reported via [onError], never
   /// thrown. Pass [cancelToken] to allow the caller to cancel externally.
@@ -48,6 +50,8 @@ class HlsDownloadService implements IHlsDownloader {
     required void Function(String) onError,
     covariant CancelToken? cancelToken,
   }) async {
+    Future<Map<String, String>> headersFor(String url) =>
+        _headersFor(url, playlistUrl, headers);
     final CancelToken effectiveToken = cancelToken ?? CancelToken();
     _cancelToken = effectiveToken;
 
@@ -58,7 +62,7 @@ class HlsDownloadService implements IHlsDownloader {
 
     try {
       HlsPlaylist playlist =
-          await _fetchPlaylist(playlistUrl, headers, effectiveToken);
+          await _fetchPlaylist(playlistUrl, headersFor, effectiveToken);
 
       final String? rejected = _rejectionReason(playlist);
       if (rejected != null) {
@@ -72,7 +76,7 @@ class HlsDownloadService implements IHlsDownloader {
           onError('No playable quality found in this stream');
           return;
         }
-        playlist = await _fetchPlaylist(variantUrl, headers, effectiveToken);
+        playlist = await _fetchPlaylist(variantUrl, headersFor, effectiveToken);
         final String? variantRejected = _rejectionReason(playlist);
         if (variantRejected != null) {
           onError(variantRejected);
@@ -111,7 +115,7 @@ class HlsDownloadService implements IHlsDownloader {
         await _downloadBytes(
           playlist.initSegment!,
           initPath,
-          headers,
+          headersFor,
           effectiveToken,
         );
         done++;
@@ -126,21 +130,25 @@ class HlsDownloadService implements IHlsDownloader {
         playlist.segments,
         workDir.path,
         partPaths,
-        headers,
+        headersFor,
         effectiveToken,
+        onSegmentDone: () {
+          done++;
+          reportProgress();
+        },
       );
-      done = total - playlist.segments.length;
       for (int i = 0; i < partPaths.length; i++) {
         if (effectiveToken.isCancelled) {
           throw _cancelledException();
         }
         await _appendToOutput(partPaths[i], outputPath, create: false);
         await _deleteQuietly(partPaths[i]);
-        done++;
-        reportProgress();
       }
 
       onProgress(1.0);
+      if (effectiveToken.isCancelled) {
+        throw _cancelledException();
+      }
       onComplete(outputPath);
     } on DioException catch (e) {
       await _deleteQuietly(outputPath);
@@ -163,7 +171,8 @@ class HlsDownloadService implements IHlsDownloader {
     _cancelToken?.cancel();
   }
 
-  /// Returns the fail-fast message for protected/live playlists, else null.
+  /// Returns the fail-fast message for protected, live or byte-range
+  /// playlists, else null.
   String? _rejectionReason(HlsPlaylist playlist) {
     if (playlist.isEncrypted) {
       return 'Protected stream — encrypted streams cannot be downloaded';
@@ -171,19 +180,57 @@ class HlsDownloadService implements IHlsDownloader {
     if (playlist.isLive) {
       return 'Live stream — only completed videos can be downloaded';
     }
+    if (playlist.usesByteRanges) {
+      // Fetching each entry whole would repeat the full file per segment.
+      return 'Unsupported stream — byte-range segments cannot be downloaded';
+    }
     return null;
+  }
+
+  /// Returns [headers] with the cookies that [url] may receive.
+  ///
+  /// A playlist can point anywhere, and the `Cookie` in [headers] holds the
+  /// login of the site serving [playlistUrl]. Another origin only gets the
+  /// cookies the WebView would send to both, i.e. those the site set for a
+  /// parent domain they share (signed-cookie CDNs rely on these).
+  static Future<Map<String, String>> _headersFor(
+    String url,
+    String playlistUrl,
+    Map<String, String> headers,
+  ) async {
+    final String? cookie = headers['Cookie'];
+    if (cookie == null || _isSameOrigin(url, playlistUrl)) return headers;
+    final Set<String> own = cookie.split('; ').toSet();
+    final String shared = (await WebViewCookieBridge.getCookieHeader(url))
+        .split('; ')
+        .where((String c) => c.isNotEmpty && own.contains(c))
+        .join('; ');
+    final Map<String, String> narrowed = Map<String, String>.of(headers)
+      ..remove('Cookie');
+    if (shared.isNotEmpty) narrowed['Cookie'] = shared;
+    return narrowed;
+  }
+
+  static bool _isSameOrigin(String a, String b) {
+    final Uri? first = Uri.tryParse(a);
+    final Uri? second = Uri.tryParse(b);
+    return first != null &&
+        second != null &&
+        first.scheme == second.scheme &&
+        first.host == second.host &&
+        first.port == second.port;
   }
 
   Future<HlsPlaylist> _fetchPlaylist(
     String url,
-    Map<String, String> headers,
+    _HeadersFor headersFor,
     CancelToken token,
   ) async {
     final Response<String> response = await _dio.get<String>(
       url,
       cancelToken: token,
       options: Options(
-        headers: headers,
+        headers: await headersFor(url),
         followRedirects: true,
         responseType: ResponseType.plain,
       ),
@@ -195,16 +242,29 @@ class HlsDownloadService implements IHlsDownloader {
         message: 'Empty playlist response',
       );
     }
-    return parseHlsPlaylist(body, url);
+    return parseHlsPlaylist(body, _finalUrl(response));
+  }
+
+  /// Returns the URL [response] was actually served from.
+  ///
+  /// Relative playlist entries resolve against the post-redirect URL. Each
+  /// redirect location may itself be relative to the previous hop.
+  static String _finalUrl(Response<dynamic> response) {
+    Uri uri = response.requestOptions.uri;
+    for (final RedirectRecord redirect in response.redirects) {
+      uri = uri.resolveUri(redirect.location);
+    }
+    return uri.toString();
   }
 
   Future<void> _downloadSegments(
     List<String> urls,
     String workDirPath,
     List<String> partPaths,
-    Map<String, String> headers,
-    CancelToken token,
-  ) async {
+    _HeadersFor headersFor,
+    CancelToken token, {
+    required void Function() onSegmentDone,
+  }) async {
     for (int start = 0; start < urls.length; start += _maxConcurrency) {
       if (token.isCancelled) {
         throw _cancelledException();
@@ -214,7 +274,10 @@ class HlsDownloadService implements IHlsDownloader {
       for (int i = start; i < end; i++) {
         final String partPath = '$workDirPath/seg_$i.part';
         partPaths[i] = partPath;
-        batch.add(_downloadBytes(urls[i], partPath, headers, token));
+        batch.add(
+          _downloadBytes(urls[i], partPath, headersFor, token)
+              .then((_) => onSegmentDone()),
+        );
       }
       await Future.wait(batch);
     }
@@ -223,7 +286,7 @@ class HlsDownloadService implements IHlsDownloader {
   Future<void> _downloadBytes(
     String url,
     String savePath,
-    Map<String, String> headers,
+    _HeadersFor headersFor,
     CancelToken token,
   ) async {
     DioException? lastError;
@@ -236,7 +299,7 @@ class HlsDownloadService implements IHlsDownloader {
           url,
           cancelToken: token,
           options: Options(
-            headers: headers,
+            headers: await headersFor(url),
             followRedirects: true,
             responseType: ResponseType.bytes,
           ),
@@ -317,6 +380,9 @@ class HlsDownloadService implements IHlsDownloader {
     }
   }
 }
+
+/// Builds the request headers for a stream URL.
+typedef _HeadersFor = Future<Map<String, String>> Function(String url);
 
 /// Internal marker for cooperative cancellation between batches.
 class _Cancelled {

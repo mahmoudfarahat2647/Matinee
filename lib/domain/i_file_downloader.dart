@@ -1,5 +1,10 @@
 import 'download_request.dart';
 
+/// Error reported by [IFileDownloader.download] when the URL turned out to be
+/// a web page, so callers can open it instead.
+const String kWebPageInsteadOfVideo =
+    'The server returned a web page instead of the video';
+
 /// Contract for downloading a file to a temporary location.
 ///
 /// Implementations fetch [DownloadRequest.url] (with [DownloadRequest.headers]

@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 import 'webview_cookie_bridge.dart';
 
 /// Downloads video files to a temporary path via Dio.
@@ -37,8 +38,10 @@ class DioDownloadService implements IFileDownloader {
     final CancelToken token = _cancelToken!;
 
     final Map<String, String> headers = <String, String>{
-      ...?request.headers,
       ...await WebViewCookieBridge.buildHeaders(request.url),
+      // Headers observed on the page's own request (e.g. its referer) win
+      // over the generic defaults.
+      ...?request.headers,
     };
 
     final Directory tempDir = await getTemporaryDirectory();
@@ -46,7 +49,7 @@ class DioDownloadService implements IFileDownloader {
         '${tempDir.path}/vd_${DateTime.now().millisecondsSinceEpoch}.tmp';
 
     try {
-      await _dio.download(
+      final Response<dynamic> response = await _dio.download(
         request.url,
         tempPath,
         cancelToken: token,
@@ -61,6 +64,14 @@ class DioDownloadService implements IFileDownloader {
         },
       );
 
+      if (VideoUrlMatcher.isWebPageContentType(
+        response.headers.value(Headers.contentTypeHeader),
+      )) {
+        await _deleteQuietly(tempPath);
+        onError(kWebPageInsteadOfVideo);
+        return;
+      }
+
       final File file = File(tempPath);
       if (!await file.exists()) {
         onError('Download failed — file not created');
@@ -69,6 +80,11 @@ class DioDownloadService implements IFileDownloader {
       if (await file.length() < _minFileSizeBytes) {
         await _deleteQuietly(tempPath);
         onError('File too small (< 100KB) — likely an error or tracking page');
+        return;
+      }
+      if (token.isCancelled) {
+        await _deleteQuietly(tempPath);
+        onError('Download cancelled');
         return;
       }
       onComplete(tempPath);

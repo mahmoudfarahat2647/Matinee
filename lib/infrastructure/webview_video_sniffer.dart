@@ -6,6 +6,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
+import 'webview_cookie_bridge.dart';
 
 /// Best-effort video URL detector fed by WebView interception hooks and JS.
 ///
@@ -85,6 +86,7 @@ class WebViewVideoSniffer implements IVideoDetector {
     final VideoKind inferredKind = _inferKind(trimmed, contentType, isBlob);
     final bool inferredNeedsResolve = isBlob;
     final String? nonEmptyContentType = _nonEmpty(contentType);
+    final Map<String, String>? replayHeaders = _replayableHeaders(headers);
 
     final DownloadRequest? existing = _knownRequests[key];
     final String? newTitle = _nonEmpty(title);
@@ -99,7 +101,7 @@ class WebViewVideoSniffer implements IVideoDetector {
         url: trimmed,
         suggestedFileName: VideoUrlMatcher.suggestFileName(trimmed),
         detectedAt: DateTime.now(),
-        headers: headers,
+        headers: replayHeaders,
         title: newTitle,
         contentLength: contentLength,
         qualityLabel: effectiveQuality,
@@ -118,7 +120,17 @@ class WebViewVideoSniffer implements IVideoDetector {
       if (req.contentLength == null &&
           !isBlob &&
           VideoUrlMatcher.shouldProbeMetadata(trimmed, nonEmptyContentType)) {
-        _fetchMetadataInBackground(key, trimmed, headers);
+        _fetchMetadataInBackground(
+          trimmed,
+          replayHeaders,
+          includeCookies: VideoUrlMatcher.looksDownloadable(
+                trimmed,
+                nonEmptyContentType,
+              ) &&
+              (source == 'manual' ||
+                  source == 'main-frame' ||
+                  _isSameHost(trimmed, replayHeaders?['Referer'])),
+        );
       }
       return true;
     }
@@ -144,6 +156,8 @@ class WebViewVideoSniffer implements IVideoDetector {
         inferredKind != existing.kind;
     final bool hasNewContentType =
         nonEmptyContentType != null && existing.contentType == null;
+    final bool hasNewHeaders =
+        replayHeaders != null && existing.headers == null;
     // A placeholder that later resolves to a fetchable URL clears the flag.
     final bool hasResolveUpdate = existing.needsResolve && !inferredNeedsResolve;
 
@@ -152,11 +166,13 @@ class WebViewVideoSniffer implements IVideoDetector {
         !hasNewQuality &&
         !hasNewKind &&
         !hasNewContentType &&
+        !hasNewHeaders &&
         !hasResolveUpdate) {
       return false; // Nothing new to add.
     }
 
     final DownloadRequest enriched = existing.copyWith(
+      headers: hasNewHeaders ? replayHeaders : null,
       title: hasNewTitle ? newTitle : null,
       contentLength: hasNewLength ? contentLength : null,
       qualityLabel: hasNewQuality ? effectiveQuality : null,
@@ -174,7 +190,7 @@ class WebViewVideoSniffer implements IVideoDetector {
 
   /// Infers the [VideoKind] from the URL extension and [contentType].
   ///
-  /// `.m3u8` / `application/x-mpegURL` → [VideoKind.hls]; `.mpd` /
+  /// `.m3u8` / HLS content types → [VideoKind.hls]; `.mpd` /
   /// `application/dash+xml` → [VideoKind.dash]; `blob:` → [VideoKind.blob];
   /// known progressive extensions or `video/*` → [VideoKind.direct];
   /// anything else → [VideoKind.unknown].
@@ -197,9 +213,9 @@ class WebViewVideoSniffer implements IVideoDetector {
       return VideoKind.direct;
     }
     if (contentType != null) {
+      if (VideoUrlMatcher.isHlsContentType(contentType)) return VideoKind.hls;
       final String mime =
           contentType.split(';').first.trim().toLowerCase();
-      if (mime == 'application/x-mpegurl') return VideoKind.hls;
       if (mime == 'application/dash+xml') return VideoKind.dash;
       if (VideoUrlMatcher.isVideoContentType(contentType)) {
         return VideoKind.direct;
@@ -216,24 +232,46 @@ class WebViewVideoSniffer implements IVideoDetector {
   /// `content-type`) from the server. On success, re-enters [handleUrl] with
   /// the observed values to trigger a merge. Failures are silently
   /// swallowed — this is best-effort.
+  ///
+  /// Pages choose the URLs probed here, so [includeCookies] must stay false
+  /// unless the URL is a video that was opened itself or that belongs to the
+  /// page's own site. Otherwise any page could make a logged-in request to
+  /// another site, which the browser's SameSite rules prevent.
   void _fetchMetadataInBackground(
-    String key,
     String url,
-    Map<String, String>? headers,
-  ) {
-    unawaited(_headRequest(key, url, headers));
+    Map<String, String>? headers, {
+    required bool includeCookies,
+  }) {
+    unawaited(_headRequest(url, headers, includeCookies: includeCookies));
+  }
+
+  static bool _isSameHost(String url, String? referer) {
+    final String? host = Uri.tryParse(url)?.host;
+    return referer != null &&
+        host != null &&
+        host.isNotEmpty &&
+        host == Uri.tryParse(referer)?.host;
   }
 
   Future<void> _headRequest(
-    String key,
     String url,
-    Map<String, String>? headers,
-  ) async {
+    Map<String, String>? headers, {
+    required bool includeCookies,
+  }) async {
     try {
+      // CDNs answer a bare client with 403, which would hide extensionless
+      // videos entirely, so the probe looks like the page's own request.
+      final Map<String, String> probeHeaders = <String, String>{
+        ...await WebViewCookieBridge.buildHeaders(
+          url,
+          includeCookies: includeCookies,
+        ),
+        ...?headers,
+      };
       final Response<dynamic> response = await _dio.head<dynamic>(
         url,
         options: Options(
-          headers: headers,
+          headers: probeHeaders,
           followRedirects: true,
           sendTimeout: const Duration(seconds: 6),
           receiveTimeout: const Duration(seconds: 6),
@@ -308,6 +346,28 @@ class WebViewVideoSniffer implements IVideoDetector {
     if (s == null) return null;
     final String t = s.trim();
     return t.isEmpty ? null : t;
+  }
+
+  /// Keeps only the request headers worth replaying outside the WebView.
+  ///
+  /// `Range` and conditional headers would yield partial or empty bodies, and
+  /// cookies are read live from the WebView at download time instead. Returns
+  /// null when nothing is left.
+  static Map<String, String>? _replayableHeaders(
+    Map<String, String>? headers,
+  ) {
+    if (headers == null) return null;
+    const Map<String, String> allowed = <String, String>{
+      'user-agent': 'User-Agent',
+      'referer': 'Referer',
+      'origin': 'Origin',
+    };
+    final Map<String, String> kept = <String, String>{};
+    headers.forEach((String name, String value) {
+      final String? canonical = allowed[name.toLowerCase()];
+      if (canonical != null && value.isNotEmpty) kept[canonical] = value;
+    });
+    return kept.isEmpty ? null : kept;
   }
 
   /// Extracts a quality label from URL patterns like "720p", "1080", etc.

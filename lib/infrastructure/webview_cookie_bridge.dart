@@ -1,20 +1,27 @@
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'package:downloader/domain/browser_user_agent.dart';
+
 /// Bridges WebView session state (cookies, referer) into plain HTTP headers
 /// so downloads issued outside the WebView keep working.
 class WebViewCookieBridge {
   WebViewCookieBridge._();
 
-  /// Builds `Cookie` + `Referer` headers for [url].
+  /// Builds `User-Agent` + `Cookie` + `Referer` headers for [url].
   ///
-  /// Returns an empty map when [url] is invalid or cookies are unavailable.
+  /// Cookies and referer are omitted when unavailable. Pass
+  /// `includeCookies: false` for requests the user did not ask for.
   static Future<Map<String, String>> buildHeaders(
     String url, {
     String? referer,
+    bool includeCookies = true,
   }) async {
     try {
-      final Map<String, String> headers = <String, String>{};
-      final String cookies = await getCookieHeader(url);
+      final Map<String, String> headers = <String, String>{
+        'User-Agent': kChromeMobileUserAgent,
+      };
+      final String cookies =
+          includeCookies ? await getCookieHeader(url) : '';
       if (cookies.isNotEmpty) {
         headers['Cookie'] = cookies;
       }

@@ -96,6 +96,31 @@ Future<void> _run(
 }
 
 void main() {
+  group('DownloadVideoUseCase stream kinds', () {
+    test('DASH manifests fail fast instead of saving the manifest', () async {
+      final _RecordingStorage storage = _RecordingStorage();
+      final DownloadVideoUseCase useCase = DownloadVideoUseCase(
+        _FakeDownloader(tempPath: '/tmp/manifest.tmp'),
+        storage,
+      );
+
+      String? failed;
+      await _run(
+        useCase,
+        DownloadRequest(
+          url: 'https://cdn.example.com/manifest.mpd',
+          suggestedFileName: 'manifest.mp4',
+          detectedAt: DateTime(2026, 1, 1),
+          kind: VideoKind.dash,
+        ),
+        onError: (String e) => failed = e,
+      );
+
+      expect(failed, contains('DASH'));
+      expect(storage.savedTempPath, isNull);
+    });
+  });
+
   group('DownloadVideoUseCase HLS routing', () {
     test('aligns the saved name with the MPEG-TS container', () async {
       final _RecordingStorage storage = _RecordingStorage();
@@ -156,6 +181,26 @@ void main() {
       await _run(useCase, _hlsRequest(), onError: (String e) => failed = e);
 
       expect(failed, 'Stream download unavailable');
+    });
+
+    test('a cancel while the headers are built stops the download', () async {
+      final _RecordingStorage storage = _RecordingStorage();
+      late final DownloadVideoUseCase useCase;
+      useCase = DownloadVideoUseCase(
+        _FakeDownloader(tempPath: '/tmp/unused.tmp'),
+        storage,
+        hlsDownloader: _FakeHlsDownloader(tempPath: '/tmp/vd_hls_5.ts'),
+        headerBuilder: (String url) async {
+          useCase.cancel();
+          return <String, String>{};
+        },
+      );
+
+      String? failed;
+      await _run(useCase, _hlsRequest(), onError: (String e) => failed = e);
+
+      expect(failed, 'Download cancelled');
+      expect(storage.savedFileName, isNull);
     });
 
     test('surfaces HLS downloader errors', () async {
