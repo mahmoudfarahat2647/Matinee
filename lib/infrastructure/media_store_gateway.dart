@@ -95,6 +95,18 @@ class MediaStoreGateway implements IStorageGateway {
     if (lower.endsWith('.ts')) {
       return 'video/mp2t';
     }
+    if (lower.endsWith('.mkv')) {
+      return 'video/x-matroska';
+    }
+    if (lower.endsWith('.m4a')) {
+      return 'audio/mp4';
+    }
+    if (lower.endsWith('.mp3')) {
+      return 'audio/mpeg';
+    }
+    if (lower.endsWith('.opus') || lower.endsWith('.ogg')) {
+      return 'audio/ogg';
+    }
     return 'application/octet-stream';
   }
 
