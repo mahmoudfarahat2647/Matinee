@@ -93,3 +93,39 @@ jobs:
           name: smoke-test-failure
           path: smoke-*
           retention-days: 7
+
+  release:
+    name: Publish release
+    # Publishes the tested APKs once per pubspec.yaml version.
+    needs: [check, smoke]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: downloader-apk
+          path: apk
+      - name: Publish the version unless it is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -nE 's/^version: *([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' pubspec.yaml)
+          test -n "$version"
+          tag="v$version"
+          if gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' | grep -Fxq "$tag"; then
+            echo "::notice::$tag is already released; raise the version in pubspec.yaml to publish a new one"
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          Install `app-arm64-v8a-release.apk` on most phones, or `app-armeabi-v7a-release.apk` on older 32-bit ones. `app-x86_64-release.apk` is for emulators.
+
+          Builds are signed with a temporary key. If Android refuses to install over an older copy, uninstall that copy first.
+          EOF
+          gh release create "$tag" apk/app-*-release.apk --target "$GITHUB_SHA" --title "Video Downloader $version" --notes-file notes.md --generate-notes
