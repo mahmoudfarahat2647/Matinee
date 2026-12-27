@@ -96,8 +96,13 @@ def on_screen(text):
     return next((n for n in nodes() if text in n[0]), None)
 
 
-def tap(bounds):
-    left, top, right, bottom = bounds
+def tap(node):
+    label, (left, top, right, bottom), _ = node
+    print(
+        f"tap: '{label}' at {(left + right) // 2},{(top + bottom) // 2} "
+        f"in {(left, top, right, bottom)}",
+        flush=True,
+    )
     adb("shell", f"input tap {(left + right) // 2} {(top + bottom) // 2}")
 
 
@@ -117,10 +122,11 @@ def open_picker():
     if paste is None:
         return None
     left, _, right, bottom = paste[1]
-    for _, bounds, clickable in screen:
+    for node in screen:
+        _, bounds, clickable = node
         overlaps = bounds[0] < right and bounds[2] > left
         if clickable and overlaps and bounds[1] >= bottom:
-            tap(bounds)
+            tap(node)
             time.sleep(1)
             return next((n for n in nodes() if n[0] == "Save"), None)
     return None
@@ -171,7 +177,7 @@ def main(apk):
 
         # 10.0.2.2 is the host machine as seen from the emulator.
         share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")
-        tap(wait_for("the shared video is offered", open_picker)[1])
+        tap(wait_for("the shared video is offered", open_picker))
 
         expected = hashlib.sha256(clip).hexdigest()
         wait_for(
@@ -182,6 +188,24 @@ def main(apk):
         assert_single_instance()
 
 
+def report_failure():
+    """Prints what the device was doing; job logs outlive the artifacts."""
+    commands = {
+        "resumed activity": "dumpsys activity activities"
+        " | grep -E 'ResumedActivity|topResumedActivity'",
+        "crash log": "logcat -d -b crash",
+        "activity events": "logcat -d -b events"
+        " | grep -E 'wm_|am_(proc|kill|crash|anr)' | tail -n 80",
+        "last log lines": "logcat -d | tail -n 200",
+    }
+    for title, command in commands.items():
+        print(f"--- {title}", flush=True)
+        try:
+            print(adb("shell", command, check=False), flush=True)
+        except Exception as error:
+            print(f"unavailable: {error}", flush=True)
+
+
 if __name__ == "__main__":
     try:
         main(sys.argv[1])
@@ -190,4 +214,5 @@ if __name__ == "__main__":
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
         with open("smoke-logcat.txt", "wb") as log:
             subprocess.run(["adb", "logcat", "-d"], stdout=log)
+        report_failure()
         raise
