@@ -7,6 +7,7 @@ import 'package:downloader/infrastructure/dio_download_service.dart';
 import 'package:downloader/infrastructure/hls_download_service.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Serves canned bodies by URL and records the headers of every request.
@@ -56,11 +57,46 @@ class _Reply {
   final String? redirectedTo;
 }
 
+/// Cookie store double: returns the cookies set for a URL's host.
+class _FakeCookiePlatform extends InAppWebViewPlatform {
+  _FakeCookiePlatform(this.byHost);
+
+  final Map<String, Map<String, String>> byHost;
+
+  @override
+  PlatformCookieManager createPlatformCookieManager(
+    PlatformCookieManagerCreationParams params,
+  ) => _FakeCookieManager(params, byHost);
+}
+
+class _FakeCookieManager extends PlatformCookieManager {
+  _FakeCookieManager(super.params, this._byHost) : super.implementation();
+
+  final Map<String, Map<String, String>> _byHost;
+
+  @override
+  Future<List<Cookie>> getCookies({
+    required WebUri url,
+    PlatformInAppWebViewController? iosBelow11WebViewController,
+    PlatformInAppWebViewController? webViewController,
+  }) async => <Cookie>[
+    for (final MapEntry<String, String> c
+        in (_byHost[url.host] ?? const <String, String>{}).entries)
+      Cookie(name: c.key, value: c.value),
+  ];
+}
+
 const String _playlistType = 'application/vnd.apple.mpegurl';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory temp;
+
+  /// The app's cookie manager is a singleton, so the tests share one store.
+  final Map<String, Map<String, String>> cookies =
+      <String, Map<String, String>>{};
+  InAppWebViewPlatform.instance = _FakeCookiePlatform(cookies);
+  setUp(cookies.clear);
 
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('downloader_test');
@@ -204,6 +240,84 @@ void main() {
       expect(result.error, contains('byte-range'));
     });
 
+    test('a cancel after the last segment discards the file', () async {
+      final HlsDownloadService service = HlsDownloadService(
+        dio: Dio()
+          ..httpClientAdapter = _FakeServer(<String, _Reply>{
+            'https://cdn.example.com/p.m3u8': _Reply.text(
+              media('', <String>['0.ts']),
+              _playlistType,
+            ),
+            'https://cdn.example.com/0.ts': _Reply(<int>[9], 'video/mp2t'),
+          }),
+      );
+      int finished = 0;
+      String? path;
+      String? error;
+      await service.download(
+        playlistUrl: 'https://cdn.example.com/p.m3u8',
+        headers: <String, String>{},
+        onProgress: (double p) {
+          // The second 100% report comes once the file is complete.
+          if (p == 1.0 && ++finished == 2) service.cancel();
+        },
+        onComplete: (String p) => path = p,
+        onError: (String e) => error = e,
+      );
+
+      expect(path, isNull);
+      expect(error, 'Download cancelled');
+      expect(temp.listSync(), isEmpty);
+    });
+
+    test('sends other hosts only the cookies they share with the site', () async {
+      cookies['site.example.com'] = <String, String>{
+        'login': 'secret',
+        'shared': 'ok',
+      };
+      cookies['media.example.com'] = <String, String>{
+        'shared': 'ok',
+        'own': 'private',
+      };
+      final _FakeServer server = _FakeServer(<String, _Reply>{
+        'https://site.example.com/p.m3u8': _Reply.text(
+          media('', <String>[
+            '0.ts',
+            'https://media.example.com/1.ts',
+            'https://cdn.example.net/2.ts',
+          ]),
+          _playlistType,
+        ),
+        'https://site.example.com/0.ts': _Reply(<int>[1], 'video/mp2t'),
+        'https://media.example.com/1.ts': _Reply(<int>[2], 'video/mp2t'),
+        'https://cdn.example.net/2.ts': _Reply(<int>[3], 'video/mp2t'),
+      });
+      String? error;
+      await HlsDownloadService(dio: Dio()..httpClientAdapter = server).download(
+        playlistUrl: 'https://site.example.com/p.m3u8',
+        headers: <String, String>{
+          'Cookie': 'login=secret; shared=ok',
+          'Referer': 'https://site.example.com/',
+        },
+        onProgress: (_) {},
+        onComplete: (_) {},
+        onError: (String e) => error = e,
+      );
+
+      Object? cookieSentTo(String url) => server.seenHeaders[url]!['Cookie'];
+      expect(error, isNull);
+      expect(
+        cookieSentTo('https://site.example.com/0.ts'),
+        'login=secret; shared=ok',
+      );
+      expect(cookieSentTo('https://media.example.com/1.ts'), 'shared=ok');
+      expect(cookieSentTo('https://cdn.example.net/2.ts'), isNull);
+      expect(
+        server.seenHeaders['https://cdn.example.net/2.ts']!['Referer'],
+        'https://site.example.com/',
+      );
+    });
+
     test(
       'reports progress while segments download, not only at the end',
       () async {
@@ -259,5 +373,58 @@ void main() {
         sniffer.dispose();
       },
     );
+
+    /// Returns the headers of the background probe of [url].
+    Future<Map<String, dynamic>> probe(
+      String url, {
+      String source = 'intercept',
+      String? referer,
+    }) async {
+      final _FakeServer server = _FakeServer(<String, _Reply>{});
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(
+        dio: Dio()..httpClientAdapter = server,
+      );
+      sniffer.handleUrl(
+        url,
+        source: source,
+        headers: referer == null ? null : <String, String>{'Referer': referer},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      sniffer.dispose();
+      return server.seenHeaders[url]!;
+    }
+
+    test('never sends cookies to an address that may be an action', () async {
+      cookies['bank.example.com'] = <String, String>{'login': 'secret'};
+      final Map<String, dynamic> sent = await probe(
+        'https://bank.example.com/transfer',
+        referer: 'https://bank.example.com/',
+      );
+
+      expect(sent['Cookie'], isNull);
+      expect(sent['User-Agent'], contains('Chrome/'));
+    });
+
+    test('never sends cookies for a video embedded by another site', () async {
+      cookies['cdn.example.com'] = <String, String>{'login': 'secret'};
+      const String url = 'https://cdn.example.com/a.mp4';
+
+      expect(
+        (await probe(url, referer: 'https://evil.example.net/'))['Cookie'],
+        isNull,
+      );
+      expect((await probe(url))['Cookie'], isNull);
+    });
+
+    test("keeps cookies for the site's own and the user's own videos", () async {
+      cookies['cdn.example.com'] = <String, String>{'login': 'secret'};
+      const String url = 'https://cdn.example.com/a.mp4';
+
+      expect(
+        (await probe(url, referer: 'https://cdn.example.com/watch'))['Cookie'],
+        'login=secret',
+      );
+      expect((await probe(url, source: 'manual'))['Cookie'], 'login=secret');
+    });
   });
 }

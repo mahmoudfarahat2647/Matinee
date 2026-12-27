@@ -183,6 +183,26 @@ void main() {
       expect(failed, 'Stream download unavailable');
     });
 
+    test('a cancel while the headers are built stops the download', () async {
+      final _RecordingStorage storage = _RecordingStorage();
+      late final DownloadVideoUseCase useCase;
+      useCase = DownloadVideoUseCase(
+        _FakeDownloader(tempPath: '/tmp/unused.tmp'),
+        storage,
+        hlsDownloader: _FakeHlsDownloader(tempPath: '/tmp/vd_hls_5.ts'),
+        headerBuilder: (String url) async {
+          useCase.cancel();
+          return <String, String>{};
+        },
+      );
+
+      String? failed;
+      await _run(useCase, _hlsRequest(), onError: (String e) => failed = e);
+
+      expect(failed, 'Download cancelled');
+      expect(storage.savedFileName, isNull);
+    });
+
     test('surfaces HLS downloader errors', () async {
       final _RecordingStorage storage = _RecordingStorage();
       final DownloadVideoUseCase useCase = DownloadVideoUseCase(

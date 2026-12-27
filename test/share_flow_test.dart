@@ -27,12 +27,24 @@ class _FakeWebViewPlatform extends InAppWebViewPlatform {
   void completeCreation() => params.onWebViewCreated?.call(controller);
 
   /// Simulates the page requesting [url].
-  Future<void> request(String url, {Map<String, String>? headers}) async {
+  Future<void> request(
+    String url, {
+    Map<String, String>? headers,
+    bool isForMainFrame = false,
+  }) async {
     await params.shouldInterceptRequest?.call(
       controller,
-      WebResourceRequest(url: WebUri(url), headers: headers),
+      WebResourceRequest(
+        url: WebUri(url),
+        headers: headers,
+        isForMainFrame: isForMainFrame,
+      ),
     );
   }
+
+  /// Simulates the page at [url] replacing the previous one.
+  void showPage(String url) =>
+      params.onLoadStart?.call(controller, WebUri(url));
 
   /// Simulates a main-frame navigation attempt and returns the app's verdict.
   Future<NavigationActionPolicy?> navigate(
@@ -107,6 +119,9 @@ class _FakeShareGateway implements IReceiveShareGateway {
 class _FakeDownloader implements IFileDownloader {
   final List<DownloadRequest> requests = <DownloadRequest>[];
 
+  /// Reported instead of a finished download when set.
+  String? error;
+
   @override
   Future<void> download(
     DownloadRequest request, {
@@ -115,6 +130,8 @@ class _FakeDownloader implements IFileDownloader {
     required void Function(String error) onError,
   }) async {
     requests.add(request);
+    final String? failure = error;
+    if (failure != null) return onError(failure);
     onComplete('/tmp/vd.tmp');
   }
 
@@ -123,9 +140,14 @@ class _FakeDownloader implements IFileDownloader {
 }
 
 class _FakeStorage implements IStorageGateway {
+  /// Holds the copy into Downloads open until completed, when set.
+  Completer<void>? gate;
+
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async =>
-      '/Download/$fileName';
+  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+    await gate?.future;
+    return '/Download/$fileName';
+  }
 }
 
 SharedMediaFile _sharedText(String text) =>
@@ -176,6 +198,7 @@ void main() {
     late _FakeWebViewPlatform platform;
     late _FakeShareGateway share;
     late _FakeDownloader downloader;
+    late _FakeStorage storage;
     late WebViewVideoSniffer sniffer;
 
     Future<void> pumpPage(
@@ -186,13 +209,14 @@ void main() {
       InAppWebViewPlatform.instance = platform;
       share = _FakeShareGateway();
       downloader = _FakeDownloader();
+      storage = _FakeStorage();
       sniffer = WebViewVideoSniffer();
       await tester.pumpWidget(
         MaterialApp(
           home: BrowserPage(
             detector: sniffer,
             detectUseCase: DetectVideoUseCase(sniffer),
-            downloadUseCase: DownloadVideoUseCase(downloader, _FakeStorage()),
+            downloadUseCase: DownloadVideoUseCase(downloader, storage),
             receiveShareGateway: gateway ?? share,
           ),
         ),
@@ -257,6 +281,7 @@ void main() {
       platform.completeCreation();
       for (int i = 0; i < 2; i++) {
         await shareLink(tester, 'https://site.example.com/watch/1');
+        platform.showPage('https://site.example.com/watch/1');
         await platform.request('https://cdn.example.com/first.mp4');
         await tester.pump(const Duration(seconds: 26));
         await tester.pumpAndSettle();
@@ -356,6 +381,7 @@ void main() {
       await pumpPage(tester);
       platform.completeCreation();
       await shareLink(tester, 'https://site.example.com/watch/1');
+      platform.showPage('https://site.example.com/watch/1');
       await platform.request('https://cdn.example.com/first.mp4');
       await tester.pumpAndSettle();
 
@@ -363,6 +389,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(fabScale(tester), 0.0);
 
+      platform.showPage('https://site.example.com/watch/2');
       await platform.request('https://cdn.example.com/second.mp4');
       await tester.pumpAndSettle();
       await downloadFirst(tester);
@@ -429,6 +456,168 @@ void main() {
         NavigationActionPolicy.CANCEL,
       );
       expect(platform.loadedUrls, <String>['https://site.example.com/v/1']);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a shared web page named like a video is opened and scanned', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/s/clip.mp4?dl=0';
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, url);
+      // The background probe learns what the server really sends.
+      sniffer.handleUrl(url, contentType: 'text/html; charset=utf-8');
+      await tester.pumpAndSettle();
+
+      expect(platform.loadedUrls, <String>[url]);
+      platform.showPage(url);
+      await platform.request(url, isForMainFrame: true);
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 0.0);
+
+      await platform.request('https://cdn.example.com/real.mp4');
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 1.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a shared link that downloads as a web page is opened', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/s/clip.mp4?dl=0';
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, url);
+      await tester.pumpAndSettle();
+      downloader.error = 'The server returned a web page instead of the video';
+      await downloadFirst(tester);
+
+      expect(platform.loadedUrls, <String>[url]);
+      expect(find.textContaining('Download failed'), findsNothing);
+      // Sharing it again goes straight to the page.
+      await shareLink(tester, url);
+      expect(platform.loadedUrls, <String>[url, url]);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('the old page cannot offer videos while the new one loads', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      platform.showPage('https://site.example.com/watch/1');
+      await platform.request('https://cdn.example.com/first.mp4');
+      await tester.pumpAndSettle();
+
+      await shareLink(tester, 'https://site.example.com/article');
+      await platform.request('https://cdn.example.com/first.mp4');
+      await platform.request('https://cdn.example.com/next.mp4');
+      await tester.pumpAndSettle();
+      expect(fabScale(tester), 0.0);
+
+      platform.showPage('https://site.example.com/article');
+      await tester.pump(const Duration(seconds: 26));
+      await tester.pumpAndSettle();
+      expect(find.text('No downloadable video found'), findsOneWidget);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('late details about an old video do not offer it again', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://cdn.example.com/v/12345';
+      await pumpPage(tester);
+      platform.completeCreation();
+      platform.showPage('https://site.example.com/watch/1');
+      await platform.request(url);
+      await shareLink(tester, 'https://site.example.com/article');
+      platform.showPage('https://site.example.com/article');
+      sniffer.handleUrl(url, contentType: 'video/mp4');
+      await tester.pumpAndSettle();
+
+      expect(fabScale(tester), 0.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a shared video is offered without those of the open page', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      platform.showPage('https://site.example.com/watch/1');
+      await platform.request('https://cdn.example.com/first.mp4');
+      await tester.pumpAndSettle();
+
+      await shareLink(tester, 'https://cdn.example.com/movie.mp4');
+      await platform.request('https://cdn.example.com/first.mp4');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.download));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Videos found (1)'), findsOneWidget);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a shared link that redirects to a video offers it', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, 'https://site.example.com/get/1');
+      await platform.request(
+        'https://cdn.example.com/movie.mp4',
+        isForMainFrame: true,
+      );
+      await tester.pumpAndSettle();
+
+      expect(fabScale(tester), 1.0);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('an intent fallback that loops is opened only once', (
+      WidgetTester tester,
+    ) async {
+      const String intent =
+          'intent://v/1#Intent;scheme=app;package=com.x;'
+          'S.browser_fallback_url=https%3A%2F%2Fsite.example.com%2Fv%2F1;end';
+      const String page = 'https://site.example.com/v/1';
+      await pumpPage(tester);
+      platform.completeCreation();
+
+      await platform.navigate(intent, isRedirect: true);
+      await platform.navigate(intent, isRedirect: true);
+      await tester.pump();
+      expect(platform.loadedUrls, <String>[page]);
+      expect(find.textContaining('only opens in its own app'), findsOneWidget);
+
+      // Once a page did open, the same link may be followed again.
+      platform.showPage('https://site.example.com/other');
+      await platform.navigate(intent, isRedirect: true);
+      expect(platform.loadedUrls, <String>[page, page]);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('cancel is not offered once the file is being saved', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      storage.gate = Completer<void>();
+      await shareLink(tester, 'https://cdn.example.com/movie.mp4');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.download));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save').first);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('Saving…'), findsOneWidget);
+      expect(find.byTooltip('Cancel download'), findsNothing);
+
+      storage.gate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Saving…'), findsNothing);
       await tearDownPage(tester);
     });
   });

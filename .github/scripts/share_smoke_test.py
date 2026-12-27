@@ -43,6 +43,27 @@ def share(text):
     )
 
 
+def kill_in_background():
+    """Kills the app as Android does to free memory, keeping its task."""
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(5)
+    adb("shell", f"am kill {PACKAGE}")
+    wait_for(
+        "the app is killed in the background",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
+    )
+
+
+def reopen():
+    """Opens the app the way its launcher icon does."""
+    adb(
+        "shell",
+        "am start -a android.intent.action.MAIN "
+        f"-c android.intent.category.LAUNCHER -n {ACTIVITY}",
+    )
+
+
 def nodes():
     """Returns (label, bounds, clickable) for everything on screen."""
     adb("shell", "uiautomator dump /sdcard/ui.xml", check=False)
@@ -130,6 +151,21 @@ def main(apk):
         wait_for(
             "a share while running opens the link",
             lambda: on_screen("example.com/while-running"),
+        )
+        assert_single_instance()
+
+        kill_in_background()
+        reopen()
+        wait_for("the app reopens", lambda: on_screen("Paste video URL"))
+        time.sleep(10)
+        assert on_screen("google.com"), f"unexpected page: {nodes()}"
+        print("ok: reopening does not replay an old share", flush=True)
+
+        kill_in_background()
+        share("Look https://example.com/after-kill")
+        wait_for(
+            "a share after the app was killed opens the link",
+            lambda: on_screen("example.com/after-kill"),
         )
         assert_single_instance()
 
