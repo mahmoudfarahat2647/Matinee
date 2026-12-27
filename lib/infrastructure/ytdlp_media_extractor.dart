@@ -20,6 +20,8 @@ class YtDlpMediaExtractor implements IMediaExtractor {
   /// Saved details and abandoned partial downloads are kept this long.
   static const Duration _keepFiles = Duration(days: 2);
 
+  static final RegExp _http = RegExp('^http://', caseSensitive: false);
+
   final YtDlpProcess _process;
   final Future<Directory> Function() _cacheDir;
 
@@ -42,9 +44,22 @@ class YtDlpMediaExtractor implements IMediaExtractor {
     await _deleteOldFiles(folder);
     checkCancelled();
 
-    final YtDlpResult result =
-        await _process.run(YtDlpArgs.extract(url, cacheDir: cache.path));
-    checkCancelled();
+    Future<YtDlpResult> read(String address) async {
+      final YtDlpResult result =
+          await _process.run(YtDlpArgs.extract(address, cacheDir: cache.path));
+      checkCancelled();
+      return result;
+    }
+
+    // yt-dlp is a program of its own, so Android's ban on plain HTTP does not
+    // cover it. Only sites without HTTPS are read as they were shared.
+    final String secureUrl = url.replaceFirst(_http, 'https://');
+    YtDlpResult result = await read(secureUrl);
+    if (secureUrl != url &&
+        result.exitCode != 0 &&
+        isHttpsUnavailable(result.stderr)) {
+      result = await read(url);
+    }
     if (result.exitCode != 0) {
       throw MediaExtractionException(
         classifyYtDlpError(result.stderr),

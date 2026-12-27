@@ -53,6 +53,21 @@ const List<(MediaFailure, List<String>)> _rules =
   ),
 ];
 
+/// Phrases of the errors of a site that does not answer over HTTPS.
+const List<String> _noHttpsPhrases = <String>[
+  'caused by sslerror',
+  'caused by certificateverifyerror',
+  'connection refused',
+  'connection reset',
+  'timed out',
+];
+
+/// Whether yt-dlp failed because the site has no working HTTPS.
+bool isHttpsUnavailable(String stderr) {
+  final String text = ytDlpErrorLine(stderr).toLowerCase();
+  return _noHttpsPhrases.any(text.contains);
+}
+
 /// Finds out why yt-dlp failed from what it wrote to [stderr].
 MediaFailure classifyYtDlpError(String stderr) {
   final String text =
