@@ -138,7 +138,8 @@ private object YtDlpEngine {
             return reply(response.exitCode, response.out, response.err)
         } catch (_: YoutubeDL.CanceledException) {
             return reply(EXIT_CANCELLED, "", "")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Errors too: the browser works without yt-dlp.
             return if (id in cancelledIds) {
                 reply(EXIT_CANCELLED, "", "")
             } else {
