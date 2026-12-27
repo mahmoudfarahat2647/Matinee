@@ -68,6 +68,17 @@ bool isHttpsUnavailable(String stderr) {
   return _noHttpsPhrases.any(text.contains);
 }
 
+/// Whether YouTube, read without JavaScript, may still work with it.
+bool mayNeedJavaScript(String stderr) =>
+    ytDlpErrorLine(stderr).startsWith('[youtube') &&
+    switch (classifyYtDlpError(stderr)) {
+      MediaFailure.privateVideo ||
+      MediaFailure.liveStream ||
+      MediaFailure.network ||
+      MediaFailure.noSpace => false,
+      _ => true,
+    };
+
 /// Finds out why yt-dlp failed from what it wrote to [stderr].
 MediaFailure classifyYtDlpError(String stderr) {
   final String text =

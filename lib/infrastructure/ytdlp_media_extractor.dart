@@ -44,11 +44,26 @@ class YtDlpMediaExtractor implements IMediaExtractor {
     await _deleteOldFiles(folder);
     checkCancelled();
 
-    Future<YtDlpResult> read(String address) async {
-      final YtDlpResult result =
-          await _process.run(YtDlpArgs.extract(address, cacheDir: cache.path));
+    Future<YtDlpResult> run(String address, {required bool javaScript}) async {
+      final YtDlpResult result = await _process.run(
+        YtDlpArgs.extract(
+          address,
+          cacheDir: cache.path,
+          javaScript: javaScript,
+        ),
+      );
       checkCancelled();
       return result;
+    }
+
+    // YouTube's JavaScript challenge kept the bundled QuickJS version busy for
+    // 30 to 50 seconds on a computer; without it, the qualities are the same
+    // for nearly every video.
+    Future<YtDlpResult> read(String address) async {
+      final YtDlpResult quick = await run(address, javaScript: false);
+      return quick.exitCode != 0 && mayNeedJavaScript(quick.stderr)
+          ? run(address, javaScript: true)
+          : quick;
     }
 
     // yt-dlp is a program of its own, so Android's ban on plain HTTP does not

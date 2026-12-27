@@ -160,13 +160,17 @@ void main() {
     });
 
     test('is not followed by anything once cancelled', () async {
+      final Completer<void> started = Completer<void>();
       final Completer<YtDlpResult> gate = Completer<YtDlpResult>();
-      process.onRun = (_, _) => gate.future;
+      process.onRun = (_, _) {
+        if (!started.isCompleted) started.complete();
+        return gate.future;
+      };
       final Future<void> done = expectLater(
         extractor.extract('https://youtu.be/a'),
         _fails(MediaFailure.cancelled),
       );
-      await pumpEventQueue();
+      await started.future;
       extractor.cancel();
       gate.complete(
         FakeYtDlpProcess.failed('ERROR: [youtube] a: This video is not available'),

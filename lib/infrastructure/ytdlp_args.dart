@@ -19,16 +19,23 @@ class YtDlpArgs {
   ];
 
   /// Prints the details of the video at [url] as JSON.
-  static List<String> extract(String url, {required String cacheDir}) =>
-      <String>[
-        '--ignore-config',
-        '--no-playlist',
-        '--playlist-items', '1',
-        '--dump-single-json',
-        ..._network(cacheDir),
-        '--',
-        url,
-      ];
+  ///
+  /// Without [javaScript], yt-dlp reads YouTube as an app that needs none.
+  static List<String> extract(
+    String url, {
+    required String cacheDir,
+    required bool javaScript,
+  }) => <String>[
+    '--ignore-config',
+    '--no-playlist',
+    '--playlist-items', '1',
+    '--dump-single-json',
+    ..._network(cacheDir),
+    // Undoes the `--js-runtimes` that youtubedl-android puts before these.
+    if (!javaScript) '--no-js-runtimes',
+    '--',
+    url,
+  ];
 
   /// Downloads [job] into [outputDir] as `media.<extension>`.
   ///
