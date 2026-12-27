@@ -122,21 +122,14 @@ def assert_single_instance():
 
 
 def open_picker():
-    """Taps the download button, which sits below the paste button."""
-    screen = nodes()
-    paste = next((n for n in screen if "Paste video URL" in n[0]), None)
-    if paste is None:
+    """Opens the list of videos and returns its first Save button."""
+    button = on_screen("Download video")
+    # A hidden button is still listed, with no size.
+    if button is None or button[1][0] >= button[1][2]:
         return None
-    left, _, right, bottom = paste[1]
-    for node in screen:
-        _, bounds, clickable = node
-        overlaps = bounds[0] < right and bounds[2] > left
-        # A hidden button is still listed, with no size.
-        if clickable and overlaps and bounds[1] >= bottom and bounds[2] > bounds[0]:
-            tap(node)
-            time.sleep(1)
-            return next((n for n in nodes() if n[0] == "Save"), None)
-    return None
+    tap(button)
+    time.sleep(1)
+    return next((n for n in nodes() if n[0] == "Save"), None)
 
 
 class SlowServer(http.server.SimpleHTTPRequestHandler):
@@ -250,6 +243,26 @@ def tap_text(text, timeout=90):
     tap(node)
 
 
+def tap_cancel():
+    """Taps Cancel in the open notification shade, unfolding what hides it."""
+    screen = nodes()
+    cancel = next((n for n in screen if n[0] == "Cancel"), None)
+    if cancel:
+        tap(cancel)
+        return True
+    folded = [n for n in screen if n[0] == "Expand"]
+    # The status bar shows the battery in percent too.
+    row = next(
+        (n[1] for n in screen if re.match(r"\d+%", n[0]) and n[1][1] > 48), None
+    )
+    if row:
+        folded = [n for n in folded if n[1][1] <= row[1] < n[1][3]] or folded
+    if folded:
+        tap(folded[0])
+        time.sleep(1)
+    return False
+
+
 def pull(pattern, folder):
     """Copies the single saved file matching [pattern] here."""
     listing = adb("shell", f"ls {DOWNLOADS}/{pattern}", check=False)
@@ -316,9 +329,7 @@ def check_background_downloads(server, folder, expected):
     )
     adb("shell", "cmd statusbar expand-notifications")
     time.sleep(2)
-    if not on_screen("Cancel"):
-        tap(wait_for("the notification can be expanded", lambda: on_screen("Expand")))
-    tap_text("Cancel")
+    wait_for("the notification has a Cancel button", tap_cancel, timeout=40)
     wait_for("the notification is gone", lambda: not is_downloading(), timeout=30)
     adb("shell", "cmd statusbar collapse")
     assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
@@ -438,8 +449,8 @@ def main(apk):
         assert_single_instance()
         adb("shell", f"rm {SAVED}")
 
-        check_background_downloads(server, folder, expected)
         check_ytdlp(server, folder)
+        check_background_downloads(server, folder, expected)
 
 
 def report_failure():
