@@ -11,7 +11,7 @@
 - Language: Dart (SDK constraint `^3.13.5`; verified `3.13.5`); UI: Flutter (verified `3.47.7`, stable).
 - Key packages (`pubspec.yaml`): `flutter_inappwebview ^6.1.5`, `dio ^5.7.0`, `path_provider ^2.1.4`, `permission_handler ^11.3.1`, `receive_sharing_intent ^1.8.0`, `cupertino_icons ^1.0.8`; dev: `flutter_test`, `flutter_lints ^6.0.0`.
 - Version-sensitive: `dependency_overrides: path_provider_android: 2.2.15` — do not bump without testing. Android: app `compileSdk 36`, `targetSdk 34`, Java/Kotlin JVM 17 (`android/app/build.gradle.kts`); SDK platform `android-36` must be installed (see build workaround below). HTTPS-only (no cleartext override).
-- Package manager: `flutter pub` (pub.dev). No backend/database. Native bridge: Kotlin `MediaStoreHelper.kt` + `MainActivity.kt` (`MethodChannel "com.example.downloader/mediastore"`). No CI config in repo (see TODO).
+- Package manager: `flutter pub` (pub.dev). No backend/database. Native bridge: Kotlin `MediaStoreHelper.kt` + `MainActivity.kt` (`MethodChannel "com.example.downloader/mediastore"`). CI: GitHub Actions (`.github/workflows/android.yml`).
 
 ## Repository structure
 
@@ -81,7 +81,7 @@ Environment variables: none required by the app (no `.env`, no `--dart-define`).
 - Branches: `main` + `feature/<short-slug>` (observed: `feature/video-metadata-and-share-intent`). Branch from and target `main` unless told otherwise.
 - Commits: Conventional Commits style as observed (`feat: ...`, `fix: ...`). Keep messages imperative, scope to the diff; do not amend pushed commits.
 - PRs: title mirrors the head commit summary; description links the task/spec and lists verification (`flutter analyze`, `flutter test`). No PR template, signed commits, or labels observed — follow maintainer direction when opening.
-- Required checks: no CI in repo (see TODO) — locally run analyze + tests and paste results into the PR. Stage only intended files (`git status`/`git diff` first); never commit `build/`, `.dart_tool/`, or IDE output.
+- Required checks: `.github/workflows/android.yml` runs on every push (analyze + test, and a release APK uploaded as the `downloader-apk` artifact); keep its `FLUTTER_VERSION` in step with the version above. Also run analyze + tests locally before pushing. Stage only intended files (`git status`/`git diff` first); never commit `build/`, `.dart_tool/`, or IDE output.
 
 ## Safety and boundaries
 
@@ -137,7 +137,6 @@ Debugging failures:
 
 ## TODO (genuinely unknown — do not guess)
 
-- TODO: No CI/workflows found (no `.github/`); confirm required checks (analyze/test/build APK) and where they run.
 - TODO: No coverage threshold or coverage tooling configured; confirm whether one is wanted.
 - TODO: `README.md` is the default Flutter stub; confirm whether a real setup/usage section should be written.
 - TODO: Release signing uses debug keys (`android/app/build.gradle.kts` TODO); confirm proper signing story before store release.
