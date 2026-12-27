@@ -100,6 +100,38 @@ class DownloadRequest {
     this.needsResolve = false,
   });
 
+  /// Restores a request written by [toJson].
+  factory DownloadRequest.fromJson(Map<String, dynamic> json) {
+    final Object? kind = json['kind'];
+    return DownloadRequest(
+      url: json['url'] as String,
+      suggestedFileName: json['suggestedFileName'] as String,
+      detectedAt: DateTime.parse(json['detectedAt'] as String),
+      headers: (json['headers'] as Map<String, dynamic>?)
+          ?.cast<String, String>(),
+      title: json['title'] as String?,
+      contentLength: json['contentLength'] as int?,
+      qualityLabel: json['qualityLabel'] as String?,
+      kind: kind == null ? null : VideoKind.values.byName(kind as String),
+      contentType: json['contentType'] as String?,
+      needsResolve: json['needsResolve'] as bool? ?? false,
+    );
+  }
+
+  /// Returns a JSON form for [DownloadRequest.fromJson].
+  Map<String, Object?> toJson() => <String, Object?>{
+    'url': url,
+    'suggestedFileName': suggestedFileName,
+    'detectedAt': detectedAt.toIso8601String(),
+    'headers': headers,
+    'title': title,
+    'contentLength': contentLength,
+    'qualityLabel': qualityLabel,
+    'kind': kind?.name,
+    'contentType': contentType,
+    'needsResolve': needsResolve,
+  };
+
   /// Creates a copy with the given fields replaced.
   DownloadRequest copyWith({
     String? url,

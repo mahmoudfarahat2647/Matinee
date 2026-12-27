@@ -1,0 +1,71 @@
+import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/media_info.dart';
+
+/// Every yt-dlp command line the app uses.
+class YtDlpArgs {
+  YtDlpArgs._();
+
+  /// Starts the download progress lines.
+  static const String downloadMark = 'VDL';
+
+  /// Starts the lines about merging and converting.
+  static const String postprocessMark = 'VPP';
+
+  static List<String> _network(String cacheDir) => <String>[
+    '--socket-timeout', '20',
+    '--cache-dir', '$cacheDir/yt-dlp',
+    // Splits YouTube files into pieces, which `-N` then fetches together.
+    '--extractor-args', 'youtube:formats=dashy',
+  ];
+
+  /// Prints the details of the video at [url] as JSON.
+  static List<String> extract(String url, {required String cacheDir}) =>
+      <String>[
+        '--ignore-config',
+        '--no-playlist',
+        '--playlist-items', '1',
+        '--dump-single-json',
+        ..._network(cacheDir),
+        '--',
+        url,
+      ];
+
+  /// Downloads [job] into [outputDir] as `media.<extension>`.
+  ///
+  /// Uses the details saved by the extraction when [infoExists], and reads the
+  /// page again otherwise.
+  static List<String> download(
+    MediaDownloadJob job, {
+    required String cacheDir,
+    required String outputDir,
+    required bool infoExists,
+  }) => <String>[
+    '--ignore-config',
+    '--no-playlist',
+    '-f', job.formatSelector,
+    '-N', '4',
+    '--no-mtime',
+    '--newline',
+    ..._network(cacheDir),
+    '--progress-template',
+    'download:$downloadMark|%(progress.status)s|%(progress.downloaded_bytes)s'
+        '|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s'
+        '|%(info.format_id)s',
+    '--progress-template',
+    'postprocess:$postprocessMark|%(progress.status)s'
+        '|%(progress.postprocessor)s',
+    '-o', '$outputDir/media.%(ext)s',
+    ...switch (job.kind) {
+      MediaOptionKind.video => <String>['--merge-output-format', 'mp4/webm/mkv'],
+      MediaOptionKind.audio => <String>['-x', '--audio-format', 'm4a'],
+    },
+    if (infoExists) ...<String>[
+      '--load-info-json',
+      job.infoFilePath,
+    ] else ...<String>[
+      '--playlist-items', '1',
+      '--',
+      job.pageUrl,
+    ],
+  ];
+}
