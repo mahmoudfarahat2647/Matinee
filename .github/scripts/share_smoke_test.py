@@ -1,0 +1,153 @@
+"""Emulator smoke test: shares links into the installed app and downloads one.
+
+Usage: share_smoke_test.py <apk>. Needs one booted emulator on adb.
+"""
+
+import functools
+import hashlib
+import http.server
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = "com.example.downloader"
+ACTIVITY = f"{PACKAGE}/.MainActivity"
+SAVED = "/sdcard/Download/smoke_clip.mp4"
+
+
+def adb(*args, check=True):
+    result = subprocess.run(
+        ["adb", *args], capture_output=True, text=True, timeout=120
+    )
+    if check and result.returncode != 0:
+        raise RuntimeError(f"adb {args} failed: {result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def share(text):
+    # MULTIPLE_TASK asks for a new copy, as a share from another app does with
+    # a standard/singleTop activity. Only singleTask keeps a single instance.
+    adb(
+        "shell",
+        f"am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
+        f"--es android.intent.extra.TEXT '{text}' -n {ACTIVITY}",
+    )
+
+
+def nodes():
+    """Returns (label, bounds, clickable) for everything on screen."""
+    adb("shell", "uiautomator dump /sdcard/ui.xml", check=False)
+    xml = adb("shell", "cat /sdcard/ui.xml", check=False)
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return []
+    found = []
+    for node in root.iter("node"):
+        label = f"{node.get('text', '')} {node.get('content-desc', '')}".strip()
+        bounds = tuple(map(int, re.findall(r"\d+", node.get("bounds", ""))))
+        if len(bounds) == 4:
+            found.append((label, bounds, node.get("clickable") == "true"))
+    return found
+
+
+def wait_for(what, probe, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            print(f"ok: {what}", flush=True)
+            return value
+        time.sleep(1)
+    raise AssertionError(f"timed out: {what}\non screen: {nodes()}")
+
+
+def on_screen(text):
+    return next((n for n in nodes() if text in n[0]), None)
+
+
+def tap(bounds):
+    left, top, right, bottom = bounds
+    adb("shell", f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+
+
+def assert_single_instance():
+    dump = adb("shell", "dumpsys activity activities")
+    records = set(
+        re.findall(r"ActivityRecord\{(\w+) u0 " + re.escape(ACTIVITY), dump)
+    )
+    assert len(records) == 1, f"expected one app instance, found {records}"
+    print("ok: single app instance", flush=True)
+
+
+def open_picker():
+    """Taps the download button, which sits below the paste button."""
+    screen = nodes()
+    paste = next((n for n in screen if "Paste video URL" in n[0]), None)
+    if paste is None:
+        return None
+    left, _, right, bottom = paste[1]
+    for _, bounds, clickable in screen:
+        overlaps = bounds[0] < right and bounds[2] > left
+        if clickable and overlaps and bounds[1] >= bottom:
+            tap(bounds)
+            time.sleep(1)
+            return next((n for n in nodes() if n[0] == "Save"), None)
+    return None
+
+
+def main(apk):
+    with tempfile.TemporaryDirectory() as folder:
+        clip = os.urandom(8 * 1024 * 1024)
+        with open(os.path.join(folder, "smoke_clip.mp4"), "wb") as handle:
+            handle.write(clip)
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            functools.partial(
+                http.server.SimpleHTTPRequestHandler, directory=folder
+            ),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        adb("install", "-r", apk)
+
+        share("Look https://example.com/cold-start")
+        wait_for(
+            "a share that launches the app opens the link",
+            lambda: on_screen("example.com/cold-start"),
+        )
+
+        share("Look https://example.com/while-running")
+        wait_for(
+            "a share while running opens the link",
+            lambda: on_screen("example.com/while-running"),
+        )
+        assert_single_instance()
+
+        # 10.0.2.2 is the host machine as seen from the emulator.
+        share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")
+        tap(wait_for("the shared video is offered", open_picker)[1])
+
+        expected = hashlib.sha256(clip).hexdigest()
+        wait_for(
+            "the video is saved intact to Downloads",
+            lambda: expected
+            in adb("shell", f"sha256sum {SAVED}", check=False),
+        )
+        assert_single_instance()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except BaseException:
+        with open("smoke-screen.png", "wb") as shot:
+            subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
+        with open("smoke-logcat.txt", "wb") as log:
+            subprocess.run(["adb", "logcat", "-d"], stdout=log)
+        raise
