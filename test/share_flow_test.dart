@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
@@ -13,6 +15,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+
+import 'support/in_process_download_queue.dart';
 
 /// WebView platform double: never touches a real WebView, records loads, and
 /// lets the test decide when the native view finishes being created.
@@ -200,10 +204,12 @@ void main() {
     late _FakeDownloader downloader;
     late _FakeStorage storage;
     late WebViewVideoSniffer sniffer;
+    late InProcessDownloadQueue queue;
 
     Future<void> pumpPage(
       WidgetTester tester, {
       IReceiveShareGateway? gateway,
+      void Function(InProcessDownloadQueue queue)? setUpQueue,
     }) async {
       platform = _FakeWebViewPlatform();
       InAppWebViewPlatform.instance = platform;
@@ -211,12 +217,17 @@ void main() {
       downloader = _FakeDownloader();
       storage = _FakeStorage();
       sniffer = WebViewVideoSniffer();
+      queue = InProcessDownloadQueue(
+        direct: DownloadVideoUseCase(downloader, storage),
+        storage: storage,
+      );
+      setUpQueue?.call(queue);
       await tester.pumpWidget(
         MaterialApp(
           home: BrowserPage(
             detector: sniffer,
             detectUseCase: DetectVideoUseCase(sniffer),
-            downloadUseCase: DownloadVideoUseCase(downloader, storage),
+            downloadQueue: queue,
             receiveShareGateway: gateway ?? share,
           ),
         ),
@@ -694,6 +705,107 @@ void main() {
       storage.gate!.complete();
       await tester.pumpAndSettle();
       expect(find.text('Saving…'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download already running is shown when the page opens', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) => queue.publish(
+          const DownloadSnapshot(
+            jobId: 'old',
+            name: 'running.mp4',
+            phase: DownloadPhase.downloading,
+            progress: 0.42,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('running.mp4'), findsOneWidget);
+      expect(find.text('42%'), findsOneWidget);
+      queue.publish(
+        const DownloadSnapshot(
+          jobId: 'old',
+          name: 'running.mp4',
+          phase: DownloadPhase.merging,
+          waiting: 1,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Merging… · 1 waiting'), findsOneWidget);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a second download can be started while one runs', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      storage.gate = Completer<void>();
+      platform.completeCreation();
+      await platform.request('https://cdn.example.com/one.mp4');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.download));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save').first);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('Saving…'), findsOneWidget);
+      expect(fabScale(tester), 1.0);
+      storage.gate!.complete();
+      await tester.pumpAndSettle();
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download cut short earlier can be retried', (
+      WidgetTester tester,
+    ) async {
+      final DirectDownloadJob job = DirectDownloadJob(
+        id: 'cut',
+        request: DownloadRequest(
+          url: 'https://cdn.example.com/cut.mp4',
+          suggestedFileName: 'cut.mp4',
+          detectedAt: DateTime(2026),
+        ),
+      );
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) =>
+            queue.interrupted = <DownloadJob>[job],
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('cut.mp4 did not finish'), findsOneWidget);
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+
+      expect(downloader.requests.single.url, job.request.url);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download that cannot be queued says why', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) =>
+            queue.refusal = StateError('Storage permission denied'),
+      );
+      platform.completeCreation();
+      await shareLink(tester, 'https://cdn.example.com/movie.mp4');
+      await tester.pumpAndSettle();
+      await downloadFirst(tester);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(BrowserPage)),
+      ).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Download failed: Storage permission denied'),
+        findsOneWidget,
+      );
       await tearDownPage(tester);
     });
   });

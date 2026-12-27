@@ -3,8 +3,10 @@ import 'dart:convert';
 
 import 'package:downloader/domain/browser_user_agent.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
-import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/download_snapshot.dart';
+import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
@@ -40,14 +42,14 @@ String? facebookMobileFallback(String url) {
 /// Single-screen in-app browser with best-effort video detection + download.
 ///
 /// Follows Clean Architecture: depends only on domain abstractions
-/// ([IVideoDetector], [DetectVideoUseCase], [DownloadVideoUseCase],
+/// ([IVideoDetector], [DetectVideoUseCase], [IDownloadQueue],
 /// [IReceiveShareGateway]) injected via the constructor.
 class BrowserPage extends StatefulWidget {
   const BrowserPage({
     super.key,
     required this.detector,
     required this.detectUseCase,
-    required this.downloadUseCase,
+    required this.downloadQueue,
     required this.receiveShareGateway,
     this.engineUpdater,
   });
@@ -58,8 +60,8 @@ class BrowserPage extends StatefulWidget {
   /// Domain use case filtering genuine downloadable videos.
   final DetectVideoUseCase detectUseCase;
 
-  /// Domain use case executing downloads and saving to storage.
-  final DownloadVideoUseCase downloadUseCase;
+  /// Runs downloads, which continue when this page is closed.
+  final IDownloadQueue downloadQueue;
 
   /// Gateway that surfaces URLs shared into the app from external apps.
   final IReceiveShareGateway receiveShareGateway;
@@ -127,11 +129,13 @@ class _BrowserPageState extends State<BrowserPage> {
   /// Covers blocked responses (e.g. Facebook rejecting the default WebView
   /// UA) and HTTP errors. Cleared when a new navigation starts.
   String? _pageError;
-  double _dlProgress = 0;
-  bool _downloading = false;
-  bool _saving = false;
-  String _dlName = '';
-  int _dlGen = 0;
+
+  /// The download shown in the progress bar, if one is running.
+  DownloadSnapshot? _download;
+
+  /// Jobs started from this page, so a failed one can be retried.
+  final Map<String, DownloadJob> _jobs = <String, DownloadJob>{};
+  StreamSubscription<DownloadSnapshot>? _downloadSub;
   Timer? _scanTimer;
   Timer? _pasteScanTimeout;
   bool _canGoBack = false;
@@ -147,6 +151,10 @@ class _BrowserPageState extends State<BrowserPage> {
     // Subscribe to URLs shared from external apps (YouTube, browsers, etc.).
     _shareSub =
         widget.receiveShareGateway.incomingUrls.listen(_onSharedUrlReceived);
+
+    _downloadSub =
+        widget.downloadQueue.snapshots.listen(_onDownloadChanged);
+    unawaited(_offerInterrupted());
   }
 
   @override
@@ -155,6 +163,8 @@ class _BrowserPageState extends State<BrowserPage> {
     _detectSub = null;
     _shareSub?.cancel();
     _shareSub = null;
+    _downloadSub?.cancel();
+    _downloadSub = null;
     _scanTimer?.cancel();
     _scanTimer = null;
     _pasteScanTimeout?.cancel();
@@ -636,71 +646,98 @@ class _BrowserPageState extends State<BrowserPage> {
 
   Future<void> _startDownload(DownloadRequest req) async {
     if (req.kind == VideoKind.hls && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Downloading stream…')),
+      _showMessage('Downloading stream…');
+    }
+    await _enqueue(DirectDownloadJob(id: _newJobId(), request: req));
+  }
+
+  static String _newJobId() =>
+      DateTime.now().microsecondsSinceEpoch.toString();
+
+  Future<void> _enqueue(DownloadJob job) async {
+    _jobs[job.id] = job;
+    // Shown at once; the service takes a moment to start.
+    if (_download == null) {
+      setState(
+        () => _download = DownloadSnapshot(
+          jobId: job.id,
+          name: job.displayName,
+          phase: DownloadPhase.downloading,
+        ),
       );
     }
-    setState(() {
-      _downloading = true;
-      _saving = false;
-      _dlProgress = 0;
-      _dlName = req.suggestedFileName;
-    });
-    final int gen = ++_dlGen;
     try {
-      await widget.downloadUseCase.execute(
-        req,
-        onProgress: (p) {
-          if (gen == _dlGen && mounted) {
-            setState(() => _dlProgress = p);
-          }
-        },
-        onSaving: () {
-          if (gen == _dlGen && mounted) setState(() => _saving = true);
-        },
-        onComplete: (saved) {
-          if (gen != _dlGen || !mounted) return;
-          setState(() => _downloading = false);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Saved: $saved')),
-          );
-        },
-        onError: (e) {
-          if (gen != _dlGen || !mounted) return;
-          setState(() => _downloading = false);
-          final String key = _candidateKey(req.url);
-          if (e == kWebPageInsteadOfVideo) {
-            // The background probe may already have opened the page.
-            if (_webPageKeys.contains(key)) return;
-            if (key == _openedVideoLink) {
-              _openAsWebPage(req.url);
-              return;
-            }
-          }
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Download failed: $e'),
-              action: SnackBarAction(
-                label: 'Retry',
-                onPressed: () => unawaited(_startDownload(req)),
-              ),
-            ),
-          );
-        },
-      );
+      await widget.downloadQueue.enqueue(job);
     } catch (e) {
-      if (gen != _dlGen || !mounted) return;
-      setState(() => _downloading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Download failed: $e')),
-      );
+      if (!mounted) return;
+      if (_download?.jobId == job.id) setState(() => _download = null);
+      _showDownloadFailure(e is StateError ? e.message : e, job);
     }
   }
 
-  void _cancelDownload() {
-    widget.downloadUseCase.cancel();
+  /// Offers downloads that ended with the app or the phone itself.
+  Future<void> _offerInterrupted() async {
+    try {
+      final List<DownloadJob> jobs =
+          await widget.downloadQueue.takeInterrupted();
+      if (!mounted) return;
+      for (final DownloadJob job in jobs) {
+        _showWithRetry('${job.displayName} did not finish', job);
+      }
+    } catch (_) {}
+  }
+
+  void _onDownloadChanged(DownloadSnapshot snapshot) {
     if (!mounted) return;
-    setState(() => _downloading = false);
+    if (!snapshot.phase.isFinal) {
+      setState(() => _download = snapshot);
+      return;
+    }
+    if (_download?.jobId == snapshot.jobId) {
+      setState(() => _download = null);
+    }
+    final DownloadJob? job = _jobs.remove(snapshot.jobId);
+    switch (snapshot.phase) {
+      case DownloadPhase.done:
+        _showMessage('Saved: ${snapshot.message}');
+      case DownloadPhase.failed:
+        if (job is DirectDownloadJob &&
+            snapshot.message == kWebPageInsteadOfVideo) {
+          final String key = _candidateKey(job.request.url);
+          // The background probe may already have opened the page.
+          if (_webPageKeys.contains(key)) return;
+          if (key == _openedVideoLink) {
+            _openAsWebPage(job.request.url);
+            return;
+          }
+        }
+        _showDownloadFailure(snapshot.message, job);
+      default:
+        break;
+    }
+  }
+
+  void _showDownloadFailure(Object? reason, DownloadJob? job) =>
+      _showWithRetry('Download failed: $reason', job);
+
+  void _showWithRetry(String message, DownloadJob? job) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: job == null
+            ? null
+            : SnackBarAction(
+                label: 'Retry',
+                onPressed: () => unawaited(_enqueue(job)),
+              ),
+      ),
+    );
+  }
+
+  void _cancelDownload() {
+    final DownloadSnapshot? download = _download;
+    if (download == null) return;
+    unawaited(widget.downloadQueue.cancel(download.jobId));
   }
 
   /// Banner shown when the main frame fails to load (blocked response,
@@ -894,11 +931,8 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
             ),
             DownloadProgressBar(
-              visible: _downloading,
-              progress: _dlProgress,
-              fileName: _dlName,
+              download: _download,
               onCancel: _cancelDownload,
-              saving: _saving,
             ),
           ],
         ),
@@ -914,7 +948,7 @@ class _BrowserPageState extends State<BrowserPage> {
           ),
           const SizedBox(height: 12),
           AnimatedDownloadFab(
-            visible: _candidateOrder.isNotEmpty && !_downloading,
+            visible: _candidateOrder.isNotEmpty,
             count: _candidateOrder.length,
             onPressed: _showCandidates,
           ),
