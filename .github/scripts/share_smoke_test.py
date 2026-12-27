@@ -30,6 +30,10 @@ def adb(*args, check=True):
 
 
 def share(text):
+    # Shares come from another app, so ours is never the one on screen; Android
+    # would otherwise reuse the visible activity whatever its launch mode.
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(2)
     # MULTIPLE_TASK asks for a new copy, as a share from another app does with
     # a standard/singleTop activity. Only singleTask keeps a single instance.
     adb(
