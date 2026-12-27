@@ -19,6 +19,9 @@ object DownloadHub : EventChannel.StreamHandler {
     private var uiMessenger: BinaryMessenger? = null
     private var sink: EventChannel.EventSink? = null
 
+    /** Whether a screen is there to show what happens. */
+    val isWatched get() = sink != null
+
     /** State of the running download, for a screen that opens later. */
     private var latest: String? = null
 

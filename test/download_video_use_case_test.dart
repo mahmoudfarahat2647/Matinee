@@ -96,6 +96,34 @@ Future<void> _run(
 }
 
 void main() {
+  test('a file that cannot be saved is deleted', () async {
+    final _RecordingStorage storage = _RecordingStorage()..failMessage = 'full';
+    final List<String> deleted = <String>[];
+    final DownloadVideoUseCase useCase = DownloadVideoUseCase(
+      _FakeDownloader(tempPath: '/tmp/direct.tmp'),
+      storage,
+      hlsDownloader: _FakeHlsDownloader(tempPath: '/tmp/stream.ts'),
+      deleteTemp: (String path) async => deleted.add(path),
+    );
+    final List<String> errors = <String>[];
+    await _run(
+      useCase,
+      DownloadRequest(
+        url: 'https://cdn.example.com/a.mp4',
+        suggestedFileName: 'a.mp4',
+        detectedAt: DateTime(2026),
+      ),
+      onError: errors.add,
+    );
+    await _run(useCase, _hlsRequest(), onError: errors.add);
+    expect(deleted, <String>['/tmp/direct.tmp', '/tmp/stream.ts']);
+    expect(errors, hasLength(2));
+
+    storage.failMessage = null;
+    await _run(useCase, _hlsRequest());
+    expect(deleted, hasLength(2));
+  });
+
   group('DownloadVideoUseCase stream kinds', () {
     test('DASH manifests fail fast instead of saving the manifest', () async {
       final _RecordingStorage storage = _RecordingStorage();

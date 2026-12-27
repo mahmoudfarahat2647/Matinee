@@ -45,6 +45,9 @@ class DownloadVideoUseCase {
   /// WebView-backed implementation.
   final Future<Map<String, String>> Function(String url)? headerBuilder;
 
+  /// Deletes a temp file that could not be saved, which nothing else would.
+  final Future<void> Function(String path)? deleteTemp;
+
   /// Tracks the active HLS download so [cancel] can abort it.
   IHlsDownloader? _activeHls;
 
@@ -61,6 +64,7 @@ class DownloadVideoUseCase {
     this.storage, {
     this.hlsDownloader,
     this.headerBuilder,
+    this.deleteTemp,
   });
 
   /// Executes the download-then-save flow for [request].
@@ -106,6 +110,7 @@ class DownloadVideoUseCase {
                 await storage.saveToDownloads(tempPath, request.suggestedFileName);
             onComplete(saved);
           } catch (e) {
+            await deleteTemp?.call(tempPath);
             onError('Save failed: $e');
           }
         },
@@ -166,6 +171,7 @@ class DownloadVideoUseCase {
             );
             onComplete(saved);
           } catch (e) {
+            await deleteTemp?.call(tempPath);
             onError('Save failed: $e');
           }
         },

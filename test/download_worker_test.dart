@@ -293,6 +293,61 @@ void main() {
     expect(media.discarded, <String>['a']);
   });
 
+  test('a full disk is explained for direct files too', () async {
+    await worker.add(file('a'));
+    await pumpEventQueue();
+    direct.fail(
+      'Download failed — FileSystemException: writeFrom failed, path = '
+      "'/c/vd_1.tmp' (OS Error: No space left on device, errno = 28)",
+    );
+    await pumpEventQueue();
+    expect(seen.last.message, 'Not enough free space on this phone.');
+
+    storage.error = Exception('write failed: ENOSPC (No space left on device)');
+    await worker.add(file('b'));
+    await pumpEventQueue();
+    direct.complete('/tmp/b');
+    await pumpEventQueue();
+    expect(seen.last.message, 'Not enough free space on this phone.');
+  });
+
+  test('a failure nobody saw is kept for the next time', () async {
+    bool watched = false;
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      pending: pending,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+      isWatched: () async => watched,
+    );
+    await worker.add(file('unseen'));
+    await pumpEventQueue();
+    direct.fail('x');
+    await pumpEventQueue();
+    expect(idles, 1);
+
+    watched = true;
+    await worker.add(file('seen'));
+    await pumpEventQueue();
+    direct.fail('x');
+    await pumpEventQueue();
+    expect(pending.jobs.map((DownloadJob j) => j.id), <String>['unseen']);
+  });
+
+  test('a failed snapshot carries its job, so any screen can retry', () async {
+    await worker.add(video('a'));
+    await pumpEventQueue();
+    expect(seen.last.job, isNull);
+    media.answer.completeError(StateError('x'));
+    await pumpEventQueue();
+    final DownloadSnapshot copy = DownloadSnapshot.fromJson(
+      seen.last.toJson().cast<String, dynamic>(),
+    );
+    expect(copy.job!.toJson(), video('a').toJson());
+  });
+
   test('a snapshot survives being sent as JSON', () {
     const DownloadSnapshot snapshot = DownloadSnapshot(
       jobId: 'a',

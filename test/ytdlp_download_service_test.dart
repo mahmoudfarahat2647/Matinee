@@ -70,6 +70,8 @@ void main() {
       '-N', '4',
       '--no-mtime',
       '--newline',
+      '--abort-on-error',
+      '--verbose',
       '--socket-timeout', '20',
       '--cache-dir', '${cache.path}/yt-dlp',
       '--extractor-args', 'youtube:formats=dashy',
@@ -202,6 +204,20 @@ void main() {
       produce('media.mp4.part');
       return FakeYtDlpProcess.failed(
         'ERROR: unable to write data: [Errno 28] No space left on device',
+      );
+    };
+    await expectLater(download(job()), _fails(MediaFailure.noSpace));
+    expect(folder().existsSync(), isFalse);
+  });
+
+  test('a disk that fills up while merging is recognised', () async {
+    process.onRun = (_, _) {
+      produce('media.f137.mp4');
+      return FakeYtDlpProcess.failed(
+        '[debug] ffmpeg version 7.1\n'
+        'av_interleaved_write_frame(): No space left on device\n'
+        'Conversion failed!\n'
+        'ERROR: Postprocessing: Conversion failed!\n',
       );
     };
     await expectLater(download(job()), _fails(MediaFailure.noSpace));

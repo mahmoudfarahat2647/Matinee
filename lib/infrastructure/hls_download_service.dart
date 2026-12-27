@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:downloader/domain/i_hls_downloader.dart';
 
+import 'download_dio.dart';
 import 'hls_playlist_parser.dart';
 import 'webview_cookie_bridge.dart';
 
@@ -22,7 +23,7 @@ import 'webview_cookie_bridge.dart';
 /// (no init segment) is written as `.ts`. No transcode is performed.
 class HlsDownloadService implements IHlsDownloader {
   /// Creates a service, optionally sharing a [dio] instance (for tests).
-  HlsDownloadService({Dio? dio}) : _dio = dio ?? Dio();
+  HlsDownloadService({Dio? dio}) : _dio = dio ?? createDownloadDio();
 
   final Dio _dio;
   CancelToken? _cancelToken;

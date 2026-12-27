@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -36,6 +37,11 @@ Future<void> downloadServiceMain() async {
       storage,
       hlsDownloader: HlsDownloadService(),
       headerBuilder: WebViewCookieBridge.buildHeaders,
+      deleteTemp: (String path) async {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+      },
     ),
     media: YtDlpDownloadService(ChannelYtDlpProcess()),
     storage: storage,
@@ -43,6 +49,13 @@ Future<void> downloadServiceMain() async {
     onSnapshot: (DownloadSnapshot snapshot) => unawaited(
       channel.invokeMethod<void>('snapshot', jsonEncode(snapshot.toJson())),
     ),
+    isWatched: () async {
+      try {
+        return await channel.invokeMethod<bool>('isWatched') ?? false;
+      } catch (_) {
+        return false;
+      }
+    },
     // The count tells the service whether a newer job is still on its way.
     onIdle: () => unawaited(channel.invokeMethod<void>('idle', added)),
   );

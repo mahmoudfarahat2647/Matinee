@@ -49,7 +49,7 @@ class YtDlpDownloadService implements IMediaDownloader {
       if (_cancelCount != cancelsBefore) throw _cancelled;
       if (result.exitCode != 0) {
         throw MediaExtractionException(
-          classifyYtDlpError(result.stderr),
+          _failureOf(result.stderr),
           ytDlpErrorLine(result.stderr),
         );
       }
@@ -81,6 +81,15 @@ class YtDlpDownloadService implements IMediaDownloader {
     } catch (_) {
       // Already gone, or removed with the next cleanup of old files.
     }
+  }
+
+  /// yt-dlp's own error does not say why FFmpeg failed.
+  static MediaFailure _failureOf(String stderr) {
+    final MediaFailure failure = classifyYtDlpError(stderr);
+    return failure == MediaFailure.unknown &&
+            stderr.contains('No space left on device')
+        ? MediaFailure.noSpace
+        : failure;
   }
 
   static const MediaExtractionException _cancelled =

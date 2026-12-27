@@ -685,6 +685,37 @@ void main() {
       await tearDownPage(tester);
     });
 
+    testWidgets('a failure from before the app was reopened can be retried', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      queue.publish(
+        DownloadSnapshot(
+          jobId: 'old',
+          name: 'old.mp4',
+          phase: DownloadPhase.failed,
+          message: 'broken',
+          job: DirectDownloadJob(
+            id: 'old',
+            request: DownloadRequest(
+              url: 'https://cdn.example.com/old.mp4',
+              suggestedFileName: 'old.mp4',
+              detectedAt: DateTime(2026),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Download failed: broken'), findsOneWidget);
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(
+        downloader.requests.single.url,
+        'https://cdn.example.com/old.mp4',
+      );
+      await tearDownPage(tester);
+    });
+
     testWidgets('a download that cannot be queued says why', (
       WidgetTester tester,
     ) async {

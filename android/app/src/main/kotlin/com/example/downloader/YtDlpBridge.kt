@@ -62,6 +62,8 @@ class YtDlpBridge(context: Context, messenger: BinaryMessenger) :
             } else {
                 null
             }
+        // Known from here on, so that a cancel sent right after is not lost.
+        YtDlpEngine.register(id)
         executor.execute {
             val reply = YtDlpEngine.run(appContext, id, args, onLine)
             post { result.success(reply) }
@@ -115,13 +117,17 @@ private object YtDlpEngine {
     private val activeIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val cancelledIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /** Announces the run [id]; [run] must follow. */
+    fun register(id: String) {
+        activeIds.add(id)
+    }
+
     fun run(
         context: Context,
         id: String,
         args: List<String>,
         onLine: ((String) -> Unit)?
     ): Map<String, Any> {
-        activeIds.add(id)
         var started = false
         try {
             synchronized(lock) {

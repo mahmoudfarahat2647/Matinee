@@ -46,6 +46,11 @@ class YtDlpArgs {
     '-N', '4',
     '--no-mtime',
     '--newline',
+    // Without it, yt-dlp does not read the page again when the links saved in
+    // the info file have expired.
+    '--abort-on-error',
+    // Shows FFmpeg's own words, such as those about a full disk.
+    '--verbose',
     ..._network(cacheDir),
     '--progress-template',
     'download:$downloadMark|%(progress.status)s|%(progress.downloaded_bytes)s'

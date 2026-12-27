@@ -1,3 +1,5 @@
+import 'download_job.dart';
+
 /// Stage of a download.
 enum DownloadPhase {
   /// Fetching the file.
@@ -35,6 +37,7 @@ class DownloadSnapshot {
     this.progress,
     this.waiting = 0,
     this.message,
+    this.job,
   });
 
   /// Restores a snapshot written by [toJson].
@@ -46,6 +49,9 @@ class DownloadSnapshot {
         progress: (json['progress'] as num?)?.toDouble(),
         waiting: json['waiting'] as int? ?? 0,
         message: json['message'] as String?,
+        job: json['job'] == null
+            ? null
+            : DownloadJob.fromJson(json['job'] as Map<String, dynamic>),
       );
 
   /// Id of the job.
@@ -66,6 +72,9 @@ class DownloadSnapshot {
   /// Saved path when done, error text when failed.
   final String? message;
 
+  /// The job itself when it failed, so that it can be tried again.
+  final DownloadJob? job;
+
   /// Returns a JSON form for [DownloadSnapshot.fromJson].
   Map<String, Object?> toJson() => <String, Object?>{
     'jobId': jobId,
@@ -74,5 +83,6 @@ class DownloadSnapshot {
     'progress': progress,
     'waiting': waiting,
     'message': message,
+    'job': job?.toJson(),
   };
 }

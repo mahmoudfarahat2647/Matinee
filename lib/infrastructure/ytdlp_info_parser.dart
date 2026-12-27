@@ -55,11 +55,16 @@ class YtDlpInfoParser {
     List<_Format> sounds,
   ) {
     // yt-dlp lists the worst format first, so the later one wins a tie.
+    final int originalLanguage = formats
+        .where((_Format f) => f.hasAudio)
+        .map((_Format f) => f.languagePreference)
+        .fold(-1, max);
     final Map<String, _Format> bestByLabel = <String, _Format>{};
     for (final _Format format in formats.reversed) {
       if (!format.hasVideo) continue;
       final _Format? current = bestByLabel[format.label];
-      if (current == null || format.isBetterVideoThan(current)) {
+      if (current == null ||
+          format.isBetterVideoThan(current, originalLanguage)) {
         bestByLabel[format.label] = format;
       }
     }
@@ -193,11 +198,21 @@ class _Format {
     return width == null ? lines : min(width, lines);
   }
 
-  /// Prefers H.264, which every phone plays, then the higher bitrate.
-  bool isBetterVideoThan(_Format other) {
+  /// Avoids dubs and damaged streams, then prefers H.264, which every phone
+  /// plays, then the higher bitrate.
+  bool isBetterVideoThan(_Format other, int originalLanguage) {
+    bool isDub(_Format f) =>
+        f.hasAudio && f.languagePreference < originalLanguage;
+    if (isDub(this) != isDub(other)) return isDub(other);
+    if (_preference != other._preference) {
+      return _preference > other._preference;
+    }
     if (_isH264 != other._isH264) return _isH264;
     return (_number('tbr') ?? 0) > (other._number('tbr') ?? 0);
   }
+
+  /// yt-dlp's own opinion, low for damaged streams.
+  late final num _preference = _number('preference') ?? -1;
 
   late final bool _isH264 =
       _json['vcodec']?.toString().startsWith('avc1') ?? false;

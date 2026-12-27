@@ -56,7 +56,7 @@ class DownloadNotification(private val context: Context) {
     fun showResult(snapshot: JSONObject) {
         val text = when (snapshot.getString("phase")) {
             "done" -> "Saved to Downloads"
-            "failed" -> "Download failed"
+            "failed" -> "Download failed: ${snapshot.optString("message")}"
             else -> return
         }
         manager.notify(
@@ -65,6 +65,7 @@ class DownloadNotification(private val context: Context) {
             builder()
                 .setContentTitle(snapshot.getString("name"))
                 .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
                 .build()

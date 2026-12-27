@@ -28,6 +28,8 @@ Map<String, dynamic> _video(String id, {
   String ext = 'mp4',
   num tbr = 1000,
   String? note,
+  int? language,
+  int? preference,
 }) => <String, dynamic>{
   'format_id': id,
   'ext': ext,
@@ -38,6 +40,8 @@ Map<String, dynamic> _video(String id, {
   'fps': fps,
   'tbr': tbr,
   'format_note': note,
+  'language_preference': language,
+  'preference': preference,
 };
 
 Map<String, dynamic> _audio(String id, {
@@ -164,6 +168,41 @@ void main() {
       ])!.options.first;
       expect(option.formatSelector, startsWith('313+140/'));
       expect(option.container, 'MKV');
+    });
+
+    test('a dub inside the video loses to the original sound', () {
+      final Map<String, dynamic> silent = _video('137', tbr: 4000);
+      final Map<String, dynamic> dubbed =
+          _video('96-0', acodec: 'mp4a', tbr: 4700, language: -1);
+      final Map<String, dynamic> original =
+          _video('96-1', acodec: 'mp4a', tbr: 4690, language: 10);
+      expect(
+        _parseFormats(<Map<String, dynamic>>[
+          _audio('140-1', preference: 10),
+          silent,
+          original,
+          dubbed,
+        ])!.options.first.formatSelector,
+        startsWith('96-1/'),
+      );
+      expect(
+        _parseFormats(<Map<String, dynamic>>[
+          _audio('140-1', preference: 10),
+          silent,
+          dubbed,
+        ])!.options.first.formatSelector,
+        startsWith('137+140-1/'),
+      );
+    });
+
+    test('a damaged stream loses to a whole one', () {
+      expect(
+        _parseFormats(<Map<String, dynamic>>[
+          _video('whole', tbr: 1000),
+          _video('damaged', tbr: 3000, preference: -10),
+        ])!.options.single.formatSelector,
+        startsWith('whole'),
+      );
     });
 
     test('an audio page offers only sound', () {

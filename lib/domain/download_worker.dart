@@ -15,6 +15,9 @@ const String _noSpaceText = 'Not enough free space on this phone.';
 class DownloadWorker {
   /// Creates a worker reporting to [onSnapshot], and to [onIdle] each time
   /// the last job has ended.
+  ///
+  /// [isWatched] tells whether anyone sees a failure right now. Failures that
+  /// nobody saw stay stored, so the app can offer them when it is opened.
   DownloadWorker({
     required this._direct,
     required this._media,
@@ -22,6 +25,7 @@ class DownloadWorker {
     required this._pending,
     required this._onSnapshot,
     required this._onIdle,
+    this._isWatched,
   });
 
   final DownloadVideoUseCase _direct;
@@ -30,9 +34,11 @@ class DownloadWorker {
   final IPendingJobStore _pending;
   final void Function(DownloadSnapshot snapshot) _onSnapshot;
   final void Function() _onIdle;
+  final Future<bool> Function()? _isWatched;
 
   /// Unfinished jobs; the first is running while [_running] is set.
   final List<DownloadJob> _jobs = <DownloadJob>[];
+  final List<DownloadJob> _unseenFailures = <DownloadJob>[];
   _Run? _running;
   bool _looping = false;
   Future<void> _lastSave = Future<void>.value();
@@ -86,6 +92,10 @@ class DownloadWorker {
       _running = run;
       _report();
       final (DownloadPhase phase, String? message) = await _run(run);
+      final bool isFailed = phase == DownloadPhase.failed;
+      if (isFailed && !(await _isWatched?.call() ?? true)) {
+        _unseenFailures.add(run.job);
+      }
       _running = null;
       _jobs.remove(run.job);
       unawaited(_store());
@@ -95,6 +105,7 @@ class DownloadWorker {
           name: run.job.displayName,
           phase: phase,
           message: message,
+          job: isFailed ? run.job : null,
         ),
       );
     }
@@ -118,7 +129,10 @@ class DownloadWorker {
   Future<String> _runDirect(_Run run, DirectDownloadJob job) async {
     final Completer<String> saved = Completer<String>();
     void fail(String error) {
-      if (!saved.isCompleted) saved.completeError(_DirectFailure(error));
+      if (saved.isCompleted) return;
+      saved.completeError(
+        _DirectFailure(_isDiskFull(error) ? _noSpaceText : error),
+      );
     }
 
     unawaited(
@@ -160,7 +174,7 @@ class DownloadWorker {
         mediaFileName(job.title, path.split('.').last),
       );
     } catch (e) {
-      if (e.toString().contains('No space left')) {
+      if (_isDiskFull(e)) {
         await _media.discard(job);
         throw const _DirectFailure(_noSpaceText);
       }
@@ -202,12 +216,15 @@ class DownloadWorker {
   }
 
   Future<void> _store() {
-    final List<DownloadJob> jobs = List<DownloadJob>.of(_jobs);
+    final List<DownloadJob> jobs = <DownloadJob>[..._unseenFailures, ..._jobs];
     return _lastSave = _lastSave
         .then((_) => _pending.save(jobs))
         // Not being able to offer a retry later must not stop a download.
         .catchError((_) {});
   }
+
+  static bool _isDiskFull(Object error) =>
+      error.toString().contains('No space left');
 
   static String _explain(Object error) => switch (error) {
     _DirectFailure(:final String message) => message,

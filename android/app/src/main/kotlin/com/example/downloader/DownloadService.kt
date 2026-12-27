@@ -38,6 +38,9 @@ class DownloadService : Service() {
     private val earlyJobs = mutableListOf<String>()
     private var workerReady = false
     private var jobsSent = 0
+
+    /** Whether the worker has nothing to do and nothing is on its way to it. */
+    private var isIdle = false
     private var lastStartId = 0
 
     private var lastPhase: String? = null
@@ -67,8 +70,9 @@ class DownloadService : Service() {
             if (workerReady) send(job) else earlyJobs.add(job)
         } else {
             intent?.getStringExtra(EXTRA_CANCEL_ID)?.let(::cancelJob)
-            // A stale notification button can start the service with no work.
-            if (engine == null) stopSelf(startId)
+            // A stale notification button can start the service with no work,
+            // or arrive just as it stops, which this start then prevented.
+            if (engine == null || isIdle) stopSelf(startId)
         }
         return START_NOT_STICKY
     }
@@ -104,18 +108,20 @@ class DownloadService : Service() {
         ytDlp = YtDlpBridge(this, messenger)
         worker = MethodChannel(messenger, "com.example.downloader/download_worker").apply {
             setMethodCallHandler { call, result ->
+                var reply: Any? = null
                 when (call.method) {
                     "ready" -> {
                         workerReady = true
                         earlyJobs.forEach(::send)
                         earlyJobs.clear()
                         // Every early job may have been cancelled meanwhile.
-                        if (jobsSent == 0) stopSelfResult(lastStartId)
+                        if (jobsSent == 0) stopIdle()
                     }
                     "snapshot" -> onSnapshot(call.arguments as String)
+                    "isWatched" -> reply = DownloadHub.isWatched
                     "idle" -> onIdle(call.arguments as Int)
                 }
-                result.success(null)
+                result.success(reply)
             }
         }
         created.dartExecutor.executeDartEntrypoint(
@@ -130,6 +136,7 @@ class DownloadService : Service() {
 
     private fun send(job: String) {
         jobsSent++
+        isIdle = false
         worker?.invokeMethod("add", job)
     }
 
@@ -138,7 +145,12 @@ class DownloadService : Service() {
         // A job on its way to the worker will bring another idle report, and
         // one still on its way to this service keeps stopSelfResult from
         // stopping it.
-        if (jobsReceived == jobsSent) stopSelfResult(lastStartId)
+        if (jobsReceived == jobsSent) stopIdle()
+    }
+
+    private fun stopIdle() {
+        isIdle = true
+        stopSelfResult(lastStartId)
     }
 
     private fun onSnapshot(json: String) {

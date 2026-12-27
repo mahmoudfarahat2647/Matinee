@@ -153,8 +153,6 @@ class _BrowserPageState extends State<BrowserPage> {
   /// The download shown in the progress bar, if one is running.
   DownloadSnapshot? _download;
 
-  /// Jobs started from this page, so a failed one can be retried.
-  final Map<String, DownloadJob> _jobs = <String, DownloadJob>{};
   StreamSubscription<DownloadSnapshot>? _downloadSub;
   Timer? _scanTimer;
   Timer? _pasteScanTimeout;
@@ -824,7 +822,6 @@ class _BrowserPageState extends State<BrowserPage> {
       DateTime.now().microsecondsSinceEpoch.toString();
 
   Future<void> _enqueue(DownloadJob job) async {
-    _jobs[job.id] = job;
     // Shown at once; the service takes a moment to start.
     if (_download == null) {
       setState(
@@ -865,7 +862,7 @@ class _BrowserPageState extends State<BrowserPage> {
     if (_download?.jobId == snapshot.jobId) {
       setState(() => _download = null);
     }
-    final DownloadJob? job = _jobs.remove(snapshot.jobId);
+    final DownloadJob? job = snapshot.job;
     switch (snapshot.phase) {
       case DownloadPhase.done:
         _showMessage('Saved: ${snapshot.message}');
