@@ -3,12 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
+import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/infrastructure/pending_job_store.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
 import 'package:downloader/infrastructure/ytdlp_process.dart';
 import 'package:downloader/infrastructure/ytdlp_updater.dart';
 import 'package:downloader/presentation/browser_page.dart';
@@ -30,6 +32,7 @@ void main() {
     downloadQueue: ServiceDownloadQueue(PendingJobStore()),
     receiveShareGateway: receiveShareGateway,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
+    mediaExtractor: YtDlpMediaExtractor(ChannelYtDlpProcess()),
   ));
 }
 
@@ -41,6 +44,7 @@ class VideoDownloaderApp extends StatefulWidget {
     required this.downloadQueue,
     required this.receiveShareGateway,
     this.engineUpdater,
+    this.mediaExtractor,
   });
 
   final IVideoDetector detector;
@@ -48,6 +52,7 @@ class VideoDownloaderApp extends StatefulWidget {
   final IDownloadQueue downloadQueue;
   final IReceiveShareGateway receiveShareGateway;
   final IEngineUpdater? engineUpdater;
+  final IMediaExtractor? mediaExtractor;
 
   @override
   State<VideoDownloaderApp> createState() => _VideoDownloaderAppState();
@@ -74,6 +79,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         downloadQueue: widget.downloadQueue,
         receiveShareGateway: widget.receiveShareGateway,
         engineUpdater: widget.engineUpdater,
+        mediaExtractor: widget.mediaExtractor,
       ),
     );
   }

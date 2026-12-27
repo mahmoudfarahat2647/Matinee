@@ -1,0 +1,107 @@
+import 'dart:async';
+
+import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
+/// WebView platform double: never touches a real WebView, records loads, and
+/// lets the test decide when the native view finishes being created.
+class FakeWebViewPlatform extends InAppWebViewPlatform {
+  late PlatformInAppWebViewWidgetCreationParams params;
+  final List<String> loadedUrls = <String>[];
+  late final _FakeController _platformController = _FakeController(this);
+  late final InAppWebViewController controller =
+      InAppWebViewController.fromPlatform(platform: _platformController);
+
+  /// Simulates the native platform view becoming ready.
+  void completeCreation() => params.onWebViewCreated?.call(controller);
+
+  /// Simulates the page requesting [url].
+  Future<void> request(
+    String url, {
+    Map<String, String>? headers,
+    bool isForMainFrame = false,
+  }) async {
+    await params.shouldInterceptRequest?.call(
+      controller,
+      WebResourceRequest(
+        url: WebUri(url),
+        headers: headers,
+        isForMainFrame: isForMainFrame,
+      ),
+    );
+  }
+
+  /// Simulates the page at [url] replacing the previous one.
+  void showPage(String url) =>
+      params.onLoadStart?.call(controller, WebUri(url));
+
+  /// Simulates a main-frame navigation attempt and returns the app's verdict.
+  Future<NavigationActionPolicy?> navigate(
+    String url, {
+    bool isRedirect = false,
+  }) async => params.shouldOverrideUrlLoading?.call(
+    controller,
+    NavigationAction(
+      request: URLRequest(url: WebUri(url)),
+      isForMainFrame: true,
+      isRedirect: isRedirect,
+    ),
+  );
+
+  @override
+  PlatformInAppWebViewWidget createPlatformInAppWebViewWidget(
+    PlatformInAppWebViewWidgetCreationParams params,
+  ) {
+    this.params = params;
+    return _FakeWebViewWidget(params);
+  }
+}
+
+class _FakeWebViewWidget extends PlatformInAppWebViewWidget {
+  _FakeWebViewWidget(super.params) : super.implementation();
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.expand();
+
+  @override
+  T controllerFromPlatform<T>(PlatformInAppWebViewController controller) =>
+      throw UnimplementedError();
+
+  @override
+  void dispose() {}
+}
+
+class _FakeController extends PlatformInAppWebViewController {
+  _FakeController(this._platform)
+    : super.implementation(
+        const PlatformInAppWebViewControllerCreationParams(id: 1),
+      );
+
+  final FakeWebViewPlatform _platform;
+
+  @override
+  void addJavaScriptHandler({
+    required String handlerName,
+    required JavaScriptHandlerCallback callback,
+  }) {}
+
+  @override
+  Future<void> loadUrl({
+    required URLRequest urlRequest,
+    Uri? iosAllowingReadAccessTo,
+    WebUri? allowingReadAccessTo,
+  }) async {
+    _platform.loadedUrls.add(urlRequest.url.toString());
+  }
+}
+
+class FakeShareGateway implements IReceiveShareGateway {
+  final StreamController<String> ctrl = StreamController<String>.broadcast();
+
+  @override
+  Stream<String> get incomingUrls => ctrl.stream;
+
+  @override
+  void dispose() => ctrl.close();
+}
