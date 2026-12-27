@@ -1,6 +1,7 @@
 """Emulator smoke test: shares links into the installed app and downloads one.
 
-Usage: share_smoke_test.py <apk>. Needs one booted emulator on adb, and ffmpeg.
+Usage: share_smoke_test.py <apk> [link]. Needs one booted emulator on adb, and
+ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
 import functools
@@ -341,6 +342,26 @@ def check_ytdlp(server, folder):
     print("ok: yt-dlp finishes with the app closed", flush=True)
 
 
+def check_link(apk, link):
+    adb("install", "-r", apk)
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+    share(link)
+    wait_for(
+        "yt-dlp is done with the link",
+        lambda: on_screen("Audio only") or on_screen("Dismiss message")
+        or on_screen("Scanning page"),
+        timeout=240,
+    )
+    print(f"on screen: {[n[0] for n in nodes() if n[0]]}", flush=True)
+    tap_text("360p ·", timeout=10)
+    wait_for(
+        "the video is saved",
+        lambda: "Saved to Downloads" in notifications(),
+        timeout=400,
+    )
+    print(adb("shell", f"ls -l {DOWNLOADS}"), flush=True)
+
+
 def main(apk):
     with tempfile.TemporaryDirectory() as folder:
         clip = os.urandom(8 * 1024 * 1024)
@@ -430,7 +451,10 @@ def report_failure():
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        if len(sys.argv) > 2:
+            check_link(sys.argv[1], sys.argv[2])
+        else:
+            main(sys.argv[1])
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
