@@ -123,7 +123,12 @@ def assert_single_instance():
 
 def open_picker():
     """Opens the list of videos and returns its first Save button."""
-    button = on_screen("Download video")
+    screen = nodes()
+    # The message lifts the buttons. When it goes, the button that pastes a link
+    # moves to where this one was, and would get the tap.
+    if any("Video link ready" in n[0] for n in screen):
+        return None
+    button = next((n for n in screen if "Download video" in n[0]), None)
     # A hidden button is still listed, with no size.
     if button is None or button[1][0] >= button[1][2]:
         return None
