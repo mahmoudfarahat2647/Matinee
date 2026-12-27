@@ -1,0 +1,90 @@
+{
+ "title": "فيديو تجريبي",
+ "webpage_url": "https://www.youtube.com/watch?v=abc",
+ "thumbnail": "https://i.ytimg.com/vi/abc/hq.jpg",
+ "duration": 212,
+ "formats": [
+  {
+   "format_id": "sb0",
+   "ext": "mhtml",
+   "vcodec": "none",
+   "acodec": "none",
+   "width": 320,
+   "height": 180
+  },
+  {
+   "format_id": "140-1",
+   "ext": "m4a",
+   "vcodec": "none",
+   "acodec": "mp4a.40.2",
+   "abr": 130,
+   "tbr": 130,
+   "filesize": 3500000,
+   "language_preference": -1
+  },
+  {
+   "format_id": "140",
+   "ext": "m4a",
+   "vcodec": "none",
+   "acodec": "mp4a.40.2",
+   "abr": 129,
+   "tbr": 129,
+   "filesize": 3400000,
+   "language_preference": 10
+  },
+  {
+   "format_id": "251",
+   "ext": "webm",
+   "vcodec": "none",
+   "acodec": "opus",
+   "abr": 140,
+   "tbr": 140,
+   "filesize": 3600000,
+   "language_preference": 10
+  },
+  {
+   "format_id": "18",
+   "ext": "mp4",
+   "vcodec": "avc1.42001E",
+   "acodec": "mp4a.40.2",
+   "width": 640,
+   "height": 360,
+   "fps": 30,
+   "tbr": 500,
+   "filesize_approx": 13000000
+  },
+  {
+   "format_id": "136",
+   "ext": "mp4",
+   "vcodec": "avc1.4d401f",
+   "acodec": "none",
+   "width": 1280,
+   "height": 720,
+   "fps": 30,
+   "tbr": 1500,
+   "filesize": 40000000
+  },
+  {
+   "format_id": "248",
+   "ext": "webm",
+   "vcodec": "vp9",
+   "acodec": "none",
+   "width": 1920,
+   "height": 1080,
+   "fps": 30,
+   "tbr": 3000,
+   "filesize": 70000000
+  },
+  {
+   "format_id": "137",
+   "ext": "mp4",
+   "vcodec": "avc1.640028",
+   "acodec": "none",
+   "width": 1920,
+   "height": 1080,
+   "fps": 30,
+   "tbr": 2500,
+   "filesize": 80000000
+  }
+ ]
+}

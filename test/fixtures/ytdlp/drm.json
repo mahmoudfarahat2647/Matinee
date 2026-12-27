@@ -1,0 +1,15 @@
+{
+ "title": "Film",
+ "webpage_url": "https://tv.example.com/1",
+ "formats": [
+  {
+   "format_id": "1",
+   "ext": "mp4",
+   "vcodec": "avc1",
+   "acodec": "mp4a",
+   "width": 1280,
+   "height": 720,
+   "has_drm": true
+  }
+ ]
+}
