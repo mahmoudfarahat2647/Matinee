@@ -91,6 +91,19 @@ void main() {
       expect(option.sizeBytes, 13000000);
     });
 
+    test('a silent format takes any sound yt-dlp finds before going alone', () {
+      final MediaOption option = _parseFormats(<Map<String, dynamic>>[
+        // Not a type the app offers by itself, so it is not named here.
+        _audio('snd', ext: 'aac'),
+        _video('720', height: 720, width: 1280),
+      ])!.options.first;
+      expect(option.label, '720p');
+      expect(
+        option.formatSelector,
+        '720+ba/720/bv*[height<=720]+ba/b[height<=720]/b',
+      );
+    });
+
     test('never picks a dubbed track over the original', () {
       for (final MediaOption option in _parse(_fixture('youtube'))!.options) {
         expect(option.formatSelector, isNot(contains('140-1')));
