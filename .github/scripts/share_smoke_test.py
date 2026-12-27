@@ -246,7 +246,11 @@ def tap_text(text, timeout=90):
 def tap_cancel():
     """Taps Cancel in the open notification shade, unfolding what hides it."""
     screen = nodes()
-    cancel = next((n for n in screen if n[0] == "Cancel"), None)
+    # Android writes a button's text in capitals next to its description.
+    cancel = next(
+        (n for n in screen if n[2] and re.fullmatch(r"(?i)cancel( cancel)?", n[0])),
+        None,
+    )
     if cancel:
         tap(cancel)
         return True
