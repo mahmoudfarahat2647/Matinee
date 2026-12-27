@@ -93,7 +93,13 @@ class YtDlpInfoParser {
           ? video.ext.toUpperCase()
           : 'MKV',
       formatSelector: <String>[
-        if (sound == null) video.id else '${video.id}+${sound.id}',
+        if (sound != null)
+          '${video.id}+${sound.id}'
+        else ...<String>[
+          // The page may still have sound of a type not offered by itself.
+          if (!video.hasAudio) '${video.id}+ba',
+          video.id,
+        ],
         if (!video.hasAudio) 'bv*$limit+ba',
         if (limit.isNotEmpty) 'b$limit',
         'b',
