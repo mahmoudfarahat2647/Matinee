@@ -123,18 +123,21 @@ def assert_single_instance():
 
 def open_picker():
     """Opens the list of videos and returns its first Save button."""
-    screen = nodes()
-    # The message lifts the buttons. When it goes, the button that pastes a link
-    # moves to where this one was, and would get the tap.
-    if any("Video link ready" in n[0] for n in screen):
-        return None
-    button = next((n for n in screen if "Download video" in n[0]), None)
+    button = on_screen("Download video")
     # A hidden button is still listed, with no size.
     if button is None or button[1][0] >= button[1][2]:
         return None
     tap(button)
     time.sleep(1)
-    return next((n for n in nodes() if n[0] == "Save"), None)
+    screen = nodes()
+    # A message, which is not listed, lifts the buttons. If it goes just before
+    # the tap, the button for pasting a link has come down to that spot.
+    if any(n[0] == "Paste video URL" for n in screen):
+        cancel = next((n for n in screen if n[0] == "Cancel"), None)
+        if cancel:
+            tap(cancel)
+            return None
+    return next((n for n in screen if n[0] == "Save"), None)
 
 
 class SlowServer(http.server.SimpleHTTPRequestHandler):
