@@ -71,7 +71,8 @@ def reopen():
 
 def nodes():
     """Returns (label, bounds, clickable) for everything on screen."""
-    adb("shell", "uiautomator dump /sdcard/ui.xml", check=False)
+    # It fails while something keeps moving, and must not leave the last answer.
+    adb("shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml", check=False)
     xml = adb("shell", "cat /sdcard/ui.xml", check=False)
     try:
         root = ET.fromstring(xml)
@@ -139,20 +140,30 @@ def open_picker():
 
 
 class SlowServer(http.server.SimpleHTTPRequestHandler):
-    """Serves files; paths starting with /slow take their time."""
+    """Serves files; paths starting with /slow take their time.
+
+    With ?pause, they also stop halfway for a while: the screen can only be read
+    when nothing on it moves, such as a progress bar.
+    """
 
     BYTES_PER_SECOND = 400 * 1024
+    PAUSE = 45
 
     def translate_path(self, path):
         return super().translate_path(re.sub(r"^/slow/", "/", path))
 
     def copyfile(self, source, outputfile):
         slow = self.path.startswith("/slow")
+        pause_at = os.fstat(source.fileno()).st_size // 2
+        paused = not self.path.endswith("?pause")
         try:
             while chunk := source.read(self.BYTES_PER_SECOND // 10):
                 outputfile.write(chunk)
                 if slow:
                     time.sleep(0.1)
+                if not paused and source.tell() >= pause_at:
+                    paused = True
+                    time.sleep(self.PAUSE)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The download was cancelled.
 
@@ -294,7 +305,7 @@ def check_background_downloads(server, folder, expected):
     )
     adb("shell", f"rm {SAVED}")
 
-    share(f"{base}/slow/smoke_clip.mp4?cancel")
+    share(f"{base}/slow/smoke_clip.mp4?pause")
     tap(wait_for("a slow video is offered again", open_picker))
     wait_for("the notification shows progress again", is_downloading)
     close_app()
