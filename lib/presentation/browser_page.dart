@@ -5,6 +5,7 @@ import 'package:downloader/domain/browser_user_agent.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
@@ -12,6 +13,7 @@ import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
 import 'package:downloader/presentation/widgets/download_progress_bar.dart';
+import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
 import 'package:downloader/presentation/widgets/manual_url_dialog.dart';
 import 'package:downloader/presentation/widgets/video_picker_tile.dart';
 import 'package:flutter/material.dart';
@@ -47,6 +49,7 @@ class BrowserPage extends StatefulWidget {
     required this.detectUseCase,
     required this.downloadUseCase,
     required this.receiveShareGateway,
+    this.engineUpdater,
   });
 
   /// Abstraction for detecting video candidates from web events.
@@ -60,6 +63,9 @@ class BrowserPage extends StatefulWidget {
 
   /// Gateway that surfaces URLs shared into the app from external apps.
   final IReceiveShareGateway receiveShareGateway;
+
+  /// Reports and updates yt-dlp; null hides the downloader settings.
+  final IEngineUpdater? engineUpdater;
 
   @override
   State<BrowserPage> createState() => _BrowserPageState();
@@ -739,6 +745,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   @override
   Widget build(BuildContext context) {
+    final IEngineUpdater? updater = widget.engineUpdater;
     return Scaffold(
       body: SafeArea(
         child: Column(
@@ -751,6 +758,11 @@ class _BrowserPageState extends State<BrowserPage> {
               onSubmitted: _onAddressSubmitted,
               canGoBack: _canGoBack,
               canGoForward: _canGoForward,
+              onSettings: updater == null
+                  ? null
+                  : () => unawaited(
+                      DownloaderSettingsSheet.show(context, updater: updater),
+                    ),
             ),
             if (_pageProgress < 1)
               LinearProgressIndicator(value: _pageProgress),

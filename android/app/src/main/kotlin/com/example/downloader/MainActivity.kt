@@ -22,6 +22,8 @@ class MainActivity : FlutterActivity() {
     private val earlyIntents = mutableListOf<Intent>()
     private var uiReady = false
 
+    private var ytDlp: YtDlpBridge? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Android starts a killed app again with the intent that first opened
         // it. That share was handled back then, so it must not open again.
@@ -48,6 +50,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        ytDlp = YtDlpBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channel).setMethodCallHandler { call, result ->
             when (call.method) {
                 "saveToDownloads" -> {
@@ -82,6 +85,12 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        ytDlp?.detach()
+        ytDlp = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onDestroy() {

@@ -53,8 +53,12 @@ jobs:
           cache: true
       - name: Install Android SDK platform
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"'
+      - name: Verify the bundled yt-dlp
+        run: sha256sum --check --strict android/ytdlp.sha256
       - run: flutter pub get --enforce-lockfile
       - run: flutter build apk --release --split-per-abi --no-pub
+      - name: Show APK sizes
+        run: ls -l build/app/outputs/flutter-apk/app-*-release.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: downloader-apk

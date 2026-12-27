@@ -29,6 +29,15 @@ android {
         versionName = flutter.versionName
     }
 
+    packaging {
+        jniLibs {
+            // Python, FFmpeg and QuickJS are executed as files, so they must
+            // be extracted on install. The *.zip.so files are archives.
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/*.zip.so"
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
@@ -46,6 +55,12 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // GPL-3.0; see LICENSE.
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 }
 
 // Workaround: receive_sharing_intent 1.9.0 declares `compileSdk 37`, but the

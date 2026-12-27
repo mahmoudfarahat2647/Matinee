@@ -15,6 +15,7 @@ class AddressBar extends StatelessWidget {
     required this.onSubmitted,
     required this.canGoBack,
     required this.canGoForward,
+    this.onSettings,
   });
 
   /// Text controller for the URL field.
@@ -38,6 +39,9 @@ class AddressBar extends StatelessWidget {
   /// Whether forward navigation is available.
   final bool canGoForward;
 
+  /// Called when the settings button is pressed; null hides the button.
+  final VoidCallback? onSettings;
+
   @override
   Widget build(BuildContext context) {
     return Material(
@@ -49,16 +53,19 @@ class AddressBar extends StatelessWidget {
             IconButton(
               icon: const Icon(Icons.arrow_back),
               tooltip: 'Back',
+              visualDensity: VisualDensity.compact,
               onPressed: canGoBack ? onBack : null,
             ),
             IconButton(
               icon: const Icon(Icons.arrow_forward),
               tooltip: 'Forward',
+              visualDensity: VisualDensity.compact,
               onPressed: canGoForward ? onForward : null,
             ),
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: 'Reload',
+              visualDensity: VisualDensity.compact,
               onPressed: onReload,
             ),
             Expanded(
@@ -84,6 +91,13 @@ class AddressBar extends StatelessWidget {
               onPressed: () => onSubmitted(controller.text),
               child: const Text('Go'),
             ),
+            if (onSettings != null)
+              IconButton(
+                icon: const Icon(Icons.settings),
+                tooltip: 'Downloader settings',
+                visualDensity: VisualDensity.compact,
+                onPressed: onSettings,
+              ),
           ],
         ),
       ),

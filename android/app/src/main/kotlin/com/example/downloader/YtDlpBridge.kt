@@ -1,0 +1,223 @@
+package com.example.downloader
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/** Runs, cancels and replaces yt-dlp for one Flutter engine. */
+class YtDlpBridge(context: Context, messenger: BinaryMessenger) :
+    MethodChannel.MethodCallHandler {
+
+    private val appContext = context.applicationContext
+    private val channel = MethodChannel(messenger, "com.example.downloader/ytdlp")
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Only touched on the main thread. */
+    private var attached = true
+
+    init {
+        channel.setMethodCallHandler(this)
+    }
+
+    /** Stops answering; runs already started finish on their own. */
+    fun detach() {
+        attached = false
+        channel.setMethodCallHandler(null)
+    }
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "run" -> run(call, result)
+            "cancel" -> {
+                val id = call.argument<String>("id")
+                if (id != null) executor.execute { YtDlpEngine.cancel(id) }
+                result.success(null)
+            }
+            "install" -> install(call, result)
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun run(call: MethodCall, result: MethodChannel.Result) {
+        val id = call.argument<String>("id")
+        val args = call.argument<List<String>>("args")
+        if (id == null || args == null) {
+            result.error("INVALID_ARGS", "id and args are required", null)
+            return
+        }
+        val onLine: ((String) -> Unit)? =
+            if (call.argument<Boolean>("streamLines") == true) {
+                { line -> post { channel.invokeMethod("onLine", mapOf("id" to id, "line" to line)) } }
+            } else {
+                null
+            }
+        executor.execute {
+            val reply = YtDlpEngine.run(appContext, id, args, onLine)
+            post { result.success(reply) }
+        }
+    }
+
+    private fun install(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.argument<String>("path")
+        val sha256 = call.argument<String>("sha256")
+        val version = call.argument<String>("version")
+        if (path == null || sha256 == null || version == null) {
+            result.error("INVALID_ARGS", "path, sha256 and version are required", null)
+            return
+        }
+        executor.execute {
+            try {
+                YtDlpEngine.install(appContext, File(path), sha256, version)
+                post { result.success(null) }
+            } catch (e: YtDlpEngine.InstallException) {
+                post { result.error(e.code, e.message, null) }
+            } catch (e: Exception) {
+                post { result.error("INSTALL_FAILED", e.message, null) }
+            }
+        }
+    }
+
+    /** Channels may only be used on the main thread, while the engine lives. */
+    private fun post(action: () -> Unit) {
+        mainHandler.post { if (attached) action() }
+    }
+
+    private companion object {
+        val executor = Executors.newCachedThreadPool()
+    }
+}
+
+/** The yt-dlp copy shared by every Flutter engine of the app. */
+private object YtDlpEngine {
+
+    class InstallException(val code: String, message: String) : Exception(message)
+
+    /** Version of `res/raw/ytdlp`; keep in step with `android/ytdlp.sha256`. */
+    private const val BUNDLED = "2026.12.12"
+    private const val PREFS = "ytdlp"
+    private const val VERSION_KEY = "version"
+    private const val EXIT_CANCELLED = 130
+
+    private val lock = Any()
+    private var ready = false
+    private var activeRuns = 0
+    private val activeIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val cancelledIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun run(
+        context: Context,
+        id: String,
+        args: List<String>,
+        onLine: ((String) -> Unit)?
+    ): Map<String, Any> {
+        activeIds.add(id)
+        var started = false
+        try {
+            synchronized(lock) {
+                prepare(context)
+                activeRuns++
+                started = true
+            }
+            if (id in cancelledIds) return reply(EXIT_CANCELLED, "", "")
+            val request = YoutubeDLRequest(emptyList<String>()).addCommands(args)
+            // The library only splits output into lines when given a callback.
+            val callback: ((Float, Long, String) -> Unit)? =
+                onLine?.let { report -> { _, _, line -> report(line) } }
+            val response = YoutubeDL.execute(request, id, false, callback)
+            return reply(response.exitCode, response.out, response.err)
+        } catch (_: YoutubeDL.CanceledException) {
+            return reply(EXIT_CANCELLED, "", "")
+        } catch (e: Exception) {
+            return if (id in cancelledIds) {
+                reply(EXIT_CANCELLED, "", "")
+            } else {
+                reply(1, "", e.message ?: e.toString())
+            }
+        } finally {
+            activeIds.remove(id)
+            cancelledIds.remove(id)
+            if (started) synchronized(lock) { activeRuns-- }
+        }
+    }
+
+    fun cancel(id: String) {
+        if (id !in activeIds) return
+        cancelledIds.add(id)
+        // The process may still be starting, when there is nothing to stop yet.
+        while (id in activeIds && !YoutubeDL.destroyProcessById(id)) {
+            Thread.sleep(100)
+        }
+        if (id !in activeIds) cancelledIds.remove(id)
+    }
+
+    fun install(context: Context, file: File, sha256: String, version: String) {
+        synchronized(lock) {
+            if (activeRuns > 0) throw InstallException("BUSY", "yt-dlp is in use")
+            val target = installedFile(context)
+            val staged = File(target.parentFile, "yt-dlp.new")
+            try {
+                target.parentFile?.mkdirs()
+                file.copyTo(staged, overwrite = true)
+                if (!sha256Of(staged).equals(sha256, ignoreCase = true)) {
+                    throw InstallException("CHECKSUM_MISMATCH", "The file is damaged")
+                }
+                if (!staged.renameTo(target)) throw IOException("Could not replace yt-dlp")
+            } finally {
+                staged.delete()
+            }
+            saveVersion(context, version)
+        }
+    }
+
+    /** Unpacks Python, FFmpeg and yt-dlp. Call with [lock] held. */
+    private fun prepare(context: Context) {
+        if (ready) return
+        val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(VERSION_KEY, null)
+        // Versions are dates, so they sort as text.
+        val useBundled = saved == null || saved < BUNDLED
+        // The library unpacks its bundled copy only when there is none.
+        if (useBundled) installedFile(context).delete()
+        YoutubeDL.init(context)
+        FFmpeg.init(context)
+        if (useBundled) saveVersion(context, BUNDLED)
+        ready = true
+    }
+
+    private fun saveVersion(context: Context, version: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(VERSION_KEY, version).commit()
+    }
+
+    private fun installedFile(context: Context) = File(
+        context.noBackupFilesDir,
+        "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}"
+    )
+
+    private fun sha256Of(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun reply(exitCode: Int, out: String, err: String): Map<String, Any> =
+        mapOf("exitCode" to exitCode, "stdout" to out, "stderr" to err)
+}

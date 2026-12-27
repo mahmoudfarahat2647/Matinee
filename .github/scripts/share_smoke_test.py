@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 PACKAGE = "com.example.downloader"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 SAVED = "/sdcard/Download/smoke_clip.mp4"
+YTDLP_VERSION = "2026.12.12"
 
 
 def adb(*args, check=True):
@@ -174,6 +175,14 @@ def main(apk):
             lambda: on_screen("example.com/after-kill"),
         )
         assert_single_instance()
+
+        # Proves that Python and yt-dlp really run on Android.
+        tap(on_screen("Downloader settings"))
+        wait_for(
+            "yt-dlp runs on the device",
+            lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
+        )
+        adb("shell", "input keyevent KEYCODE_BACK")
 
         # 10.0.2.2 is the host machine as seen from the emulator.
         share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")

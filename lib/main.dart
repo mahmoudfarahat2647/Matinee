@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/infrastructure/dio_download_service.dart';
@@ -10,6 +11,8 @@ import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/webview_cookie_bridge.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/infrastructure/ytdlp_process.dart';
+import 'package:downloader/infrastructure/ytdlp_updater.dart';
 import 'package:downloader/presentation/browser_page.dart';
 
 void main() {
@@ -31,6 +34,7 @@ void main() {
     detectUseCase: detectUseCase,
     downloadUseCase: downloadUseCase,
     receiveShareGateway: receiveShareGateway,
+    engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
   ));
 }
 
@@ -41,12 +45,14 @@ class VideoDownloaderApp extends StatefulWidget {
     required this.detectUseCase,
     required this.downloadUseCase,
     required this.receiveShareGateway,
+    this.engineUpdater,
   });
 
   final IVideoDetector detector;
   final DetectVideoUseCase detectUseCase;
   final DownloadVideoUseCase downloadUseCase;
   final IReceiveShareGateway receiveShareGateway;
+  final IEngineUpdater? engineUpdater;
 
   @override
   State<VideoDownloaderApp> createState() => _VideoDownloaderAppState();
@@ -72,6 +78,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         detectUseCase: widget.detectUseCase,
         downloadUseCase: widget.downloadUseCase,
         receiveShareGateway: widget.receiveShareGateway,
+        engineUpdater: widget.engineUpdater,
       ),
     );
   }
