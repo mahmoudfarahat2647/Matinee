@@ -13,8 +13,10 @@ import 'video_url_matcher.dart';
 /// Routing rules (see [execute]):
 ///   * Unresolved (`needsResolve` or [VideoKind.blob]) fails fast — there is
 ///     no byte-range to fetch yet.
-///   * HLS ([VideoKind.hls], a `.m3u8` URL, or an
-///     `application/x-mpegURL` content type) delegates to the injected
+///   * DASH ([VideoKind.dash] or a `.mpd` URL) fails fast — the URL is only a
+///     manifest, and muxing its tracks is not supported.
+///   * HLS ([VideoKind.hls], a `.m3u8` URL, or an HLS content type)
+///     delegates to the injected
 ///     [IHlsDownloader], which concatenates segments without transcoding.
 ///   * Everything else uses the direct progressive [downloader].
 ///
@@ -73,6 +75,11 @@ class DownloadVideoUseCase {
       onError('Stream is still resolving...');
       return;
     }
+    if (request.kind == VideoKind.dash ||
+        VideoUrlMatcher.isDashUrl(request.url)) {
+      onError('DASH streams are not supported — try another quality or source');
+      return;
+    }
     if (_isHls(request)) {
       await _downloadHls(
         request,
@@ -106,6 +113,7 @@ class DownloadVideoUseCase {
   ///
   /// Merges [DownloadRequest.headers] with the live session headers from
   /// [headerBuilder] (when provided) so protected playlists keep working.
+  /// Headers observed on the request itself (e.g. the page's referer) win.
   /// The service's temp file (`.ts` for MPEG-TS, `.mp4` for fMP4) is
   /// persisted via [storage] exactly like the direct path, with the saved
   /// file name's extension aligned to that container so a TS stream is never
@@ -126,8 +134,8 @@ class DownloadVideoUseCase {
       final Map<String, String> sessionHeaders =
           await headerBuilder?.call(request.url) ?? <String, String>{};
       final Map<String, String> headers = <String, String>{
-        ...?request.headers,
         ...sessionHeaders,
+        ...?request.headers,
       };
       await hls.download(
         playlistUrl: request.url,
@@ -159,9 +167,8 @@ class DownloadVideoUseCase {
   }
 
   /// Returns true for HLS requests: [VideoKind.hls], a `.m3u8` URL path
-  /// (query/fragment ignored, case-insensitive), or an
-  /// `application/x-mpegURL` content type (parameters after `;` ignored,
-  /// case-insensitive).
+  /// (query/fragment ignored, case-insensitive), or an HLS content type (see
+  /// [VideoUrlMatcher.isHlsContentType]).
   bool _isHls(DownloadRequest request) {
     if (request.kind == VideoKind.hls) {
       return true;
@@ -169,13 +176,7 @@ class DownloadVideoUseCase {
     if (VideoUrlMatcher.isHlsUrl(request.url)) {
       return true;
     }
-    final String? contentType = request.contentType;
-    if (contentType != null &&
-        contentType.split(';').first.trim().toLowerCase() ==
-            'application/x-mpegurl') {
-      return true;
-    }
-    return false;
+    return VideoUrlMatcher.isHlsContentType(request.contentType);
   }
 
   /// Cancels the in-flight download, whether direct or HLS.

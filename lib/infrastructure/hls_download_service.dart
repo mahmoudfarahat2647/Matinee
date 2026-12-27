@@ -128,16 +128,17 @@ class HlsDownloadService implements IHlsDownloader {
         partPaths,
         headers,
         effectiveToken,
+        onSegmentDone: () {
+          done++;
+          reportProgress();
+        },
       );
-      done = total - playlist.segments.length;
       for (int i = 0; i < partPaths.length; i++) {
         if (effectiveToken.isCancelled) {
           throw _cancelledException();
         }
         await _appendToOutput(partPaths[i], outputPath, create: false);
         await _deleteQuietly(partPaths[i]);
-        done++;
-        reportProgress();
       }
 
       onProgress(1.0);
@@ -163,13 +164,18 @@ class HlsDownloadService implements IHlsDownloader {
     _cancelToken?.cancel();
   }
 
-  /// Returns the fail-fast message for protected/live playlists, else null.
+  /// Returns the fail-fast message for protected, live or byte-range
+  /// playlists, else null.
   String? _rejectionReason(HlsPlaylist playlist) {
     if (playlist.isEncrypted) {
       return 'Protected stream — encrypted streams cannot be downloaded';
     }
     if (playlist.isLive) {
       return 'Live stream — only completed videos can be downloaded';
+    }
+    if (playlist.usesByteRanges) {
+      // Fetching each entry whole would repeat the full file per segment.
+      return 'Unsupported stream — byte-range segments cannot be downloaded';
     }
     return null;
   }
@@ -195,7 +201,19 @@ class HlsDownloadService implements IHlsDownloader {
         message: 'Empty playlist response',
       );
     }
-    return parseHlsPlaylist(body, url);
+    return parseHlsPlaylist(body, _finalUrl(response));
+  }
+
+  /// Returns the URL [response] was actually served from.
+  ///
+  /// Relative playlist entries resolve against the post-redirect URL. Each
+  /// redirect location may itself be relative to the previous hop.
+  static String _finalUrl(Response<dynamic> response) {
+    Uri uri = response.requestOptions.uri;
+    for (final RedirectRecord redirect in response.redirects) {
+      uri = uri.resolveUri(redirect.location);
+    }
+    return uri.toString();
   }
 
   Future<void> _downloadSegments(
@@ -203,8 +221,9 @@ class HlsDownloadService implements IHlsDownloader {
     String workDirPath,
     List<String> partPaths,
     Map<String, String> headers,
-    CancelToken token,
-  ) async {
+    CancelToken token, {
+    required void Function() onSegmentDone,
+  }) async {
     for (int start = 0; start < urls.length; start += _maxConcurrency) {
       if (token.isCancelled) {
         throw _cancelledException();
@@ -214,7 +233,10 @@ class HlsDownloadService implements IHlsDownloader {
       for (int i = start; i < end; i++) {
         final String partPath = '$workDirPath/seg_$i.part';
         partPaths[i] = partPath;
-        batch.add(_downloadBytes(urls[i], partPath, headers, token));
+        batch.add(
+          _downloadBytes(urls[i], partPath, headers, token)
+              .then((_) => onSegmentDone()),
+        );
       }
       await Future.wait(batch);
     }

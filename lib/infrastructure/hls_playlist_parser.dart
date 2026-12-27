@@ -3,7 +3,7 @@
 /// No Flutter imports — safe to unit test on any platform.
 ///
 /// Rejection rule (enforced by the caller, typically `HlsDownloadService`):
-/// encrypted (`EXT-X-KEY` present) OR live (media playlist without
+/// encrypted (`EXT-X-KEY` with a method other than `NONE`) OR live (media playlist without
 /// `EXT-X-ENDLIST`) streams must fail fast with a user-facing message.
 /// Only unencrypted VOD (`EXT-X-ENDLIST` present) may be downloaded.
 library;
@@ -42,6 +42,7 @@ class HlsPlaylist {
     required this.segments,
     required this.initSegment,
     required this.targetDuration,
+    this.usesByteRanges = false,
   });
 
   /// True when at least one `EXT-X-STREAM-INF` entry was found.
@@ -53,7 +54,11 @@ class HlsPlaylist {
   /// lack `EXT-X-ENDLIST`; liveness only applies to media playlists.
   final bool isLive;
 
-  /// True when any `EXT-X-KEY` tag was found (encrypted/protected stream).
+  /// True when segments are slices of a larger file (`EXT-X-BYTERANGE`).
+  final bool usesByteRanges;
+
+  /// True when any `EXT-X-KEY` tag declares a method other than `NONE`
+  /// (encrypted/protected stream).
   final bool isEncrypted;
 
   /// Renditions declared by a master playlist (empty for media playlists).
@@ -102,6 +107,7 @@ HlsPlaylist parseHlsPlaylist(String content, String baseUrl) {
   final List<String> segments = <String>[];
   String? initSegment;
   bool isEncrypted = false;
+  bool usesByteRanges = false;
   bool hasEndlist = false;
   double targetDuration = 0;
   bool expectVariantUri = false;
@@ -121,7 +127,14 @@ HlsPlaylist parseHlsPlaylist(String content, String baseUrl) {
       continue;
     }
     if (line.startsWith('#EXT-X-KEY')) {
-      isEncrypted = true;
+      final String? method = _attributeValue(line, 'METHOD');
+      if (method?.toUpperCase() != 'NONE') {
+        isEncrypted = true;
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-BYTERANGE')) {
+      usesByteRanges = true;
       continue;
     }
     if (line.startsWith('#EXT-X-MAP:')) {
@@ -187,6 +200,7 @@ HlsPlaylist parseHlsPlaylist(String content, String baseUrl) {
     segments: List<String>.unmodifiable(segments),
     initSegment: initSegment,
     targetDuration: targetDuration,
+    usesByteRanges: usesByteRanges,
   );
 }
 

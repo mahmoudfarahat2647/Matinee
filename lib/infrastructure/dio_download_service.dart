@@ -37,8 +37,10 @@ class DioDownloadService implements IFileDownloader {
     final CancelToken token = _cancelToken!;
 
     final Map<String, String> headers = <String, String>{
-      ...?request.headers,
       ...await WebViewCookieBridge.buildHeaders(request.url),
+      // Headers observed on the page's own request (e.g. its referer) win
+      // over the generic defaults.
+      ...?request.headers,
     };
 
     final Directory tempDir = await getTemporaryDirectory();
@@ -46,7 +48,7 @@ class DioDownloadService implements IFileDownloader {
         '${tempDir.path}/vd_${DateTime.now().millisecondsSinceEpoch}.tmp';
 
     try {
-      await _dio.download(
+      final Response<dynamic> response = await _dio.download(
         request.url,
         tempPath,
         cancelToken: token,
@@ -60,6 +62,18 @@ class DioDownloadService implements IFileDownloader {
           onProgress(total > 0 ? received / total : 0.0);
         },
       );
+
+      final String mime =
+          (response.headers.value(Headers.contentTypeHeader) ?? '')
+              .split(';')
+              .first
+              .trim()
+              .toLowerCase();
+      if (mime == 'text/html') {
+        await _deleteQuietly(tempPath);
+        onError('The server returned a web page instead of the video');
+        return;
+      }
 
       final File file = File(tempPath);
       if (!await file.exists()) {

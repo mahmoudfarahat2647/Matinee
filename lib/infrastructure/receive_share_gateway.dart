@@ -28,8 +28,14 @@ class ReceiveShareGateway implements IReceiveShareGateway {
         .then(_handleFiles, onError: (_) {});
   }
 
-  final StreamController<String> _ctrl =
-      StreamController<String>.broadcast();
+  late final StreamController<String> _ctrl =
+      StreamController<String>.broadcast(onListen: _flushPending);
+
+  /// URLs received before anyone listened to [incomingUrls].
+  ///
+  /// A broadcast stream drops events without listeners, and the cold-start
+  /// intent can be answered before the first frame subscribes.
+  final List<String> _pending = <String>[];
 
   StreamSubscription<List<SharedMediaFile>>? _liveSub;
 
@@ -61,13 +67,26 @@ class ReceiveShareGateway implements IReceiveShareGateway {
       final String candidate = file.path.trim();
       final String? url = extractFirstUrl(candidate);
       if (url != null && url.isNotEmpty) {
-        if (!_ctrl.isClosed) {
-          _ctrl.add(url);
-        }
+        _emit(url);
       }
     }
     // Acknowledge consumption so the plugin does not re-deliver on next resume.
     ReceiveSharingIntent.instance.reset();
+  }
+
+  void _emit(String url) {
+    if (_ctrl.isClosed) return;
+    if (_ctrl.hasListener) {
+      _ctrl.add(url);
+    } else {
+      _pending.add(url);
+    }
+  }
+
+  void _flushPending() {
+    final List<String> queued = List<String>.of(_pending);
+    _pending.clear();
+    queued.forEach(_ctrl.add);
   }
 
   @override

@@ -33,8 +33,9 @@ class VideoUrlMatcher {
     }
   }
 
-  /// Returns true for `video/mp4`, `video/webm`, `application/x-mpegURL`
-  /// and `application/dash+xml` content types.
+  /// Returns true for `video/mp4`, `video/webm`, `video/quicktime`,
+  /// `video/x-m4v`, `application/dash+xml` and every HLS content type
+  /// accepted by [isHlsContentType].
   ///
   /// Strips parameters after `;`, trims whitespace and lowercases before
   /// comparing. Null input returns false. `text/html` and any other type
@@ -44,8 +45,25 @@ class VideoUrlMatcher {
     final String mime = contentType.split(';').first.trim().toLowerCase();
     return mime == 'video/mp4' ||
         mime == 'video/webm' ||
+        mime == 'video/quicktime' ||
+        mime == 'video/x-m4v' ||
+        mime == 'application/dash+xml' ||
+        isHlsContentType(contentType);
+  }
+
+  /// Returns true for the HLS playlist content types: the registered
+  /// `application/vnd.apple.mpegurl` plus the legacy `application/x-mpegURL`,
+  /// `audio/mpegurl` and `audio/x-mpegurl`.
+  ///
+  /// Parameters after `;` are ignored and the comparison is
+  /// case-insensitive. Null input returns false.
+  static bool isHlsContentType(String? contentType) {
+    if (contentType == null) return false;
+    final String mime = contentType.split(';').first.trim().toLowerCase();
+    return mime == 'application/vnd.apple.mpegurl' ||
         mime == 'application/x-mpegurl' ||
-        mime == 'application/dash+xml';
+        mime == 'audio/mpegurl' ||
+        mime == 'audio/x-mpegurl';
   }
 
   /// Normalizes [url] for de-duplication.
@@ -270,8 +288,7 @@ class VideoUrlMatcher {
   /// Accepts `.mp4`, `.webm`, `.mov`, `.m4v`, `.m3u8` and `.mpd` by path
   /// (same scheme/path rules as [isVideoUrl]), or — for extensionless
   /// delivery URLs — when the optional [contentType] is accepted by
-  /// [isVideoContentType] (`video/mp4`, `video/webm`,
-  /// `application/x-mpegURL`, `application/dash+xml`).
+  /// [isVideoContentType].
   static bool isSupportedMediaUrl(String url, [String? contentType]) {
     if (isVideoUrl(url) || isHlsUrl(url) || isDashUrl(url)) return true;
     try {
@@ -321,6 +338,45 @@ class VideoUrlMatcher {
       return uri.host.isNotEmpty;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Returns true when [url] uses an app-only scheme (`intent://`, `fb://`,
+  /// `market://`, ...) that a WebView cannot load.
+  ///
+  /// Web and in-page schemes (`http`, `https`, `about`, `data`, `blob`,
+  /// `javascript`, `file`) and scheme-less input return false.
+  static bool isAppDeepLink(String url) {
+    final RegExpMatch? match =
+        RegExp(r'^([a-zA-Z][a-zA-Z0-9+.\-]*):').firstMatch(url.trim());
+    if (match == null) return false;
+    const Set<String> webSchemes = <String>{
+      'http',
+      'https',
+      'about',
+      'data',
+      'blob',
+      'javascript',
+      'file',
+    };
+    return !webSchemes.contains(match.group(1)!.toLowerCase());
+  }
+
+  /// Returns the web page an Android `intent://` link names as its
+  /// `S.browser_fallback_url`, or null when there is none.
+  ///
+  /// Only `http`/`https` fallbacks are returned, so a page cannot use an
+  /// intent link to smuggle in another scheme.
+  static String? intentFallbackUrl(String url) {
+    try {
+      if (!url.trim().toLowerCase().startsWith('intent:')) return null;
+      final RegExpMatch? match =
+          RegExp(r'[;#]S\.browser_fallback_url=([^;]+)').firstMatch(url);
+      if (match == null) return null;
+      final String fallback = Uri.decodeComponent(match.group(1)!);
+      return isPageUrl(fallback) ? fallback : null;
+    } catch (_) {
+      return null;
     }
   }
 
