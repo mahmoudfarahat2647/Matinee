@@ -126,7 +126,8 @@ def open_picker():
     for node in screen:
         _, bounds, clickable = node
         overlaps = bounds[0] < right and bounds[2] > left
-        if clickable and overlaps and bounds[1] >= bottom:
+        # A hidden button is still listed, with no size.
+        if clickable and overlaps and bounds[1] >= bottom and bounds[2] > bounds[0]:
             tap(node)
             time.sleep(1)
             return next((n for n in nodes() if n[0] == "Save"), None)

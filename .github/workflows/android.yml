@@ -91,7 +91,9 @@ jobs:
       - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
-          target: google_apis
+          # Not google_apis: Play services update themselves after boot, and
+          # Android then kills every app using one of their providers.
+          target: default
           arch: x86_64
           disable-animations: true
           script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk
