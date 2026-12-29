@@ -1,6 +1,6 @@
 # تصميم: Matinee، الشكل الجديد والمميزات
 
-الحالة: **مستني موافقة صاحب المشروع على [التعديلات](#التعديلات-اللي-محتاجة-موافقة) و[النقط الجديدة](#نقط-جديدة-محطوطة-بترشيح).** باقي القرارات هنا وافق عليها في [خريطة التخطيط](https://github.com/mahmoudfarahat2647/downloader/issues/5).
+الحالة: **صاحب المشروع وافق يوم 2026-12-29** على [التعديلات](#التعديلات-الموافق-عليها) كلها، وعلى [النقط اللي اتضافت وقت الكتابة](#نقط-اتضافت-وقت-الكتابة). وباقي القرارات وافق عليها قبلها في [خريطة التخطيط](https://github.com/mahmoudfarahat2647/downloader/issues/5).
 
 ## المشكلة والهدف
 
@@ -20,9 +20,9 @@
 
 تفاصيل كل نسخة وشرط خلاصها في [ترتيب التنفيذ](#ترتيب-التنفيذ).
 
-## التعديلات اللي محتاجة موافقة
+## التعديلات الموافق عليها
 
-حسب `AGENTS.md`، الحاجات دي ما تتعملش من غير موافقة صريحة. الموافقة على القايمة دي بتغطي التعديلات المكتوبة هنا بس، وأي زيادة عليها نرجع نسأل.
+حسب `AGENTS.md`، الحاجات دي ما تتعملش من غير موافقة صريحة. صاحب المشروع وافق على الـ 22 كلهم. الموافقة بتغطي المكتوب هنا بس، وأي زيادة عليه نرجع نسأل.
 
 | # | النسخة | التعديل | ليه |
 |---|---|---|---|
@@ -49,13 +49,11 @@
 | 21 | 1.5 | شاشة `PlayerActivity` في الـ manifest بنافذة عايمة، وكودها Kotlin، وواجهة `IVideoPlayer` | المشغل |
 | 22 | كل نسخة | رفع `version` في `pubspec.yaml`: من 1.1.0 لحد 1.5.0 | كل رقم جديد بيتنشر لوحده بعد الـ merge، والـ merge في إيد صاحب المشروع |
 
-المبدأ وراء 15 و17 و18 وافق عليه صاحب المشروع يوم 2026-12-29، والتعديلات نفسها لسه.
+## نقط اتضافت وقت الكتابة
 
-## نقط جديدة محطوطة بترشيح
+ظهرت وقت كتابة الـ spec، وصاحب المشروع وافق عليها زي ما هي.
 
-ما اتناقشتش قبل كده، وظهرت وقت الكتابة. لو مفيش اعتراض تتنفذ زي ما هي.
-
-| # | النقطة | الترشيح |
+| # | النقطة | القرار |
 |---|---|---|
 | أ | فيديو 60 فريم | جودة 1080p60 بتتحسب 1080p. لو الاتنين موجودين ينزل العادي، والـ 60 في القايمة الكاملة |
 | ب | الجودة مش معروفة | لو فيه جودة معروفة تتاخد هي. لو كله مش معروف وفيه اختيار واحد ينزل، وأكتر من واحد يسأل |
@@ -69,7 +67,7 @@
 | ي | عناوين الفيديوهات العربي | تظهر بخط الموبايل ومن اليمين. خط Barlow مفيهوش عربي |
 | ك | مقارنة السرعة | النسخة الجديدة والقديمة يتقاسوا ورا بعض على نفس المحاكي. أبطأ بأكتر من 20% تطلع تحذير، ومش بتوقف النشر |
 | ل | الكتابة في خانة اللينك | ينفع تكتب بإيدك كمان، مش Paste بس |
-| م | الجمل الإنجليزي اللي عليها ⁺ | جاية من النماذج أو من هنا، وأول مرة تتعرض كجمل نهائية |
+| م | الجمل الإنجليزي اللي جاية من النماذج أو اتكتبت هنا | معتمدة كجمل نهائية |
 
 ## الأسماء
 
@@ -262,7 +260,7 @@
 
 ## النصوص الإنجليزي
 
-⁺ يعني أول مرة تتعرض كجملة نهائية. و"Great" في الجمل مكانها اسم الجودة الفعلية.
+كل الجمل دي معتمدة. و"Great" فيها مكانها اسم الجودة الفعلية.
 
 ### الأخطاء على الكارت
 
@@ -270,7 +268,7 @@
 |---|---|---|
 | No connection. Check your internet. | Retry | النت أو الموقع مش بيرد |
 | No video found in this link. | Open | مفيش فيديو في الصفحة |
-| Couldn’t read this link.⁺ | Open | سبب مش معروف وقت القراية |
+| Couldn’t read this link. | Open | سبب مش معروف وقت القراية |
 | You need to sign in to see this video. | Open | الموقع عايز دخول |
 | This video is private. | Open | فيديو خاص |
 | This site has changed. Update the video engine. | Update | الـ engine قديم |
@@ -278,7 +276,7 @@
 | This is live. Share it again when it ends. | – | لايف |
 | Your phone is out of space. | Retry | المساحة خلصت |
 | This link has expired. Open the page again. | Open page | لينك ملف أو HLS انتهى |
-| This site is limiting downloads. Try again later.⁺ | Retry | الموقع بيرفض من كتر الطلبات |
+| This site is limiting downloads. Try again later. | Retry | الموقع بيرفض من كتر الطلبات |
 | The download stopped. Try again. | Retry | سبب مش معروف وقت التحميل |
 | Couldn’t save the file. Try again. | Retry | فشل النقل لـ Downloads |
 
@@ -320,7 +318,7 @@
 | التحميل فشل | Couldn’t download + الاسم والسبب | Retry |
 | اللينك ما اتقراش | Couldn’t read the link + السبب | Open |
 | محمي | Couldn’t save this video. It’s protected and can’t be saved. | – |
-| لايف | Couldn’t save this video. This is live. Share it again when it ends.⁺ | – |
+| لايف | Couldn’t save this video. This is live. Share it again when it ends. | – |
 | سؤال: كذا فيديو | 6 videos in this link. Tap to choose the ones you want | Choose |
 | سؤال: من غير صوت | This video has no sound. Tap to choose a quality | Choose quality |
 
@@ -333,16 +331,16 @@
 
 | المكان | الجمل |
 |---|---|
-| قبل أول فيديو⁺ | Save your first video. In any app, tap Share and pick Matinee. Or paste a link below. |
-| خانة اللينك⁺ | Paste a link، والزرار Paste |
-| الصورة الكبيرة⁺ | Just saved أو Latest، وبعدها 12:40 · Great · 402 MB |
-| حالة الكارت⁺ | 84 of 136 MB · 20 s left. Paused · 62%. Putting it together… Saving to your phone… Waiting for its turn. Waiting for Wi-Fi. |
-| المستنيين⁺ | 2 more waiting |
-| الإلغاء⁺ | Download cancelled، والزرار Undo |
-| المسح⁺ | Delete this video? “…” will be deleted from your phone. This can’t be undone. Keep it, Delete. وبعدها Video deleted |
-| الملف ضايع⁺ | File missing. Download again, Remove from list |
-| مفيش تطبيق يفتحه⁺ (قبل 1.5) | No app on this phone can play this file. |
-| نسخة جديدة⁺ | Matinee 1.3.0 is ready، Download. وبعدها Downloading 1.3.0, 38%. وبعدها Install |
+| قبل أول فيديو | Save your first video. In any app, tap Share and pick Matinee. Or paste a link below. |
+| خانة اللينك | Paste a link، والزرار Paste |
+| الصورة الكبيرة | Just saved أو Latest، وبعدها 12:40 · Great · 402 MB |
+| حالة الكارت | 84 of 136 MB · 20 s left. Paused · 62%. Putting it together… Saving to your phone… Waiting for its turn. Waiting for Wi-Fi. |
+| المستنيين | 2 more waiting |
+| الإلغاء | Download cancelled، والزرار Undo |
+| المسح | Delete this video? “…” will be deleted from your phone. This can’t be undone. Keep it, Delete. وبعدها Video deleted |
+| الملف ضايع | File missing. Download again, Remove from list |
+| مفيش تطبيق يفتحه (قبل 1.5) | No app on this phone can play this file. |
+| نسخة جديدة | Matinee 1.3.0 is ready، Download. وبعدها Downloading 1.3.0, 38%. وبعدها Install |
 | لينك غلط | That’s not a link. Copy a video link and try again. |
 | أندرويد 9 وأقدم | Matinee needs permission to save files. Allow |
 
@@ -350,12 +348,12 @@
 
 | المكان | الجمل |
 |---|---|
-| Great⁺ | 1080p. Looks sharp on a phone. |
-| Good⁺ | 720p. Fine for most videos. |
-| Small⁺ | 480p. Saves space and data. |
-| Sound⁺ | M4A. No picture. |
-| الثابتة⁺ | Always use what I pick. Next time it saves without asking. وبعدها Great from now on. Change it in Settings. |
-| القايمة الكاملة⁺ | All qualities |
+| Great | 1080p. Looks sharp on a phone. |
+| Good | 720p. Fine for most videos. |
+| Small | 480p. Saves space and data. |
+| Sound | M4A. No picture. |
+| الثابتة | Always use what I pick. Next time it saves without asking. وبعدها Great from now on. Change it in Settings. |
+| القايمة الكاملة | All qualities |
 | كذا فيديو | 6 videos in this link. Choose the ones you want. 2 selected. Select all, Clear, Download 2. Showing the first 30. |
 
 ### المتصفح
@@ -365,7 +363,7 @@
 - "This page didn’t load." / Retry
 - "This link only opens in its own app."
 
-### الإعدادات⁺
+### الإعدادات
 
 | الإعداد | الجمل |
 |---|---|
@@ -375,9 +373,9 @@
 | Unfinished files | 84 MB from downloads that failed، أو Nothing to clear. وبعدها 84 MB cleared |
 | Browser data | Recent sites and sign-ins. والسؤال: Clear browser data? Recent sites go away, and websites sign you out. Your videos stay. Cancel, Clear. وبعدها Browser data cleared |
 | Updates | Check for updates، Checking…، 1.2.0 is ready، Download، 1.2.0 is downloaded، Install، Updated to 2026.12.28، Up to date |
-| فشل التحديث | Couldn’t update. Check your internet. Retry (الجملة دي موافق عليها قبل كده) |
+| فشل التحديث | Couldn’t update. Check your internet. Retry |
 
-### المشغل⁺
+### المشغل
 
 الرسالة "Resumed at 4:12" وزرارها Start over. والأزرار: Replay، Speed، Lock، Hold to unlock، Full screen، Floating window، Share، Delete.
 
