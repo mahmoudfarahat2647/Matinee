@@ -10,11 +10,11 @@ Checked on 2026-12-29 against youtubedl-android 0.18.1 and the bundled yt-dlp 20
 
 | Kind | Pause | Resume | Cost |
 |---|---|---|---|
-| yt-dlp | Stop the process, keep the folder | Run the same job again; it continues, and reads the page again if links expired | Small, **after the fix below** |
+| yt-dlp | Stop the process, keep the folder | Run the same job again; it continues, and reads the page again if links expired | Small |
 | Direct file | Stop the request, keep the temp file | `Range` request; only if the server supports it and the link still works | Medium |
 | HLS | Stop, keep finished segments | Skip the segments already on disk; only if the playlist link still works | Medium |
 
-- **Fix this first. It is a bug today, even without this feature:** when the connection drops or a link expires in the middle of a split download, yt-dlp **sometimes** skips the missing pieces and exits with 0, and the app then saves a **cut video as "Saved"**. Adding `--abort-on-unavailable-fragments` to `ytdlp_args.dart` fixed it in every test (section 5).
+- **A bug found on the way, in version 1.0.0** (fixed after this research, on the same branch): when the connection drops or a link expires in the middle of a split download, yt-dlp **sometimes** skips the missing pieces and exits with 0, and the app then saves a **cut video as "Saved"**. Adding `--abort-on-unavailable-fragments` to `ytdlp_args.dart` fixed it in every test (section 5).
 
 ## 1. Several yt-dlp processes, and cancelling one
 
@@ -93,7 +93,7 @@ Two of the three apps start with 1, so 2 is a middle choice. If a site answers 4
 - After a failure the app already keeps the folder and Retry uses the same job id (`ytdlp_download_service.dart:57-63`, `browser_page.dart` `_showWithRetry`). Pause is the same path, started by the user. YTDLnis does exactly this: it stops the process and marks the item paused ([source][ytdlnis-pause]).
 - Expired links: with an info file, yt-dlp reads the page again after a download error ([source][yt-info]). But by default a missing piece is **not** an error, except the first one ([source][yt-skip], [dash.py][yt-dash]).
 
-| Test: 40 pieces, 8.0 MB | Today's options | With `--abort-on-unavailable-fragments` |
+| Test: 40 pieces, 8.0 MB | Options of 1.0.0 | With `--abort-on-unavailable-fragments` |
 |---|---|---|
 | Stopped, then continued, link still valid | Correct file | Correct file |
 | Stopped, then continued, link expired | **6.2 MB, exit 0** | Page read again, correct file (3 of 3) |
@@ -117,7 +117,7 @@ This does not happen every time. A second test ran the app's exact options 25 ti
 
 **Not worth doing:** pause while merging (small gain, and the old FFmpeg could write to the same file as the new one) and pause while saving (the copy cannot be interrupted).
 
-**Suggested order:** (1) `--abort-on-unavailable-fragments` with a test; (2) own services and temp names per job, and stop FFmpeg on cancel; (3) worker, snapshots, hub and notification for several jobs; (4) pause for yt-dlp, then direct files and HLS. Steps 2–4 change Kotlin code and domain interfaces, which `AGENTS.md` allows only with approval.
+**Suggested order:** (1) `--abort-on-unavailable-fragments` with a test (done); (2) own services and temp names per job, and stop FFmpeg on cancel; (3) worker, snapshots, hub and notification for several jobs; (4) pause for yt-dlp, then direct files and HLS. Steps 2–4 change Kotlin code and domain interfaces, which `AGENTS.md` allows only with approval.
 
 ## Open risks (unverified)
 
