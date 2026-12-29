@@ -1,0 +1,239 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/i_media_downloader.dart';
+import 'package:downloader/domain/i_media_extractor.dart';
+import 'package:downloader/domain/media_info.dart';
+import 'package:downloader/infrastructure/ytdlp_download_service.dart';
+import 'package:downloader/infrastructure/ytdlp_process.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_ytdlp_process.dart';
+
+Matcher _fails(MediaFailure failure) => throwsA(
+  isA<MediaExtractionException>().having(
+    (MediaExtractionException e) => e.failure,
+    'failure',
+    failure,
+  ),
+);
+
+void main() {
+  late Directory cache;
+  late File info;
+  late FakeYtDlpProcess process;
+  late YtDlpDownloadService service;
+  late List<MediaProgress> seen;
+
+  MediaDownloadJob job({
+    MediaOptionKind kind = MediaOptionKind.video,
+    String selector = '137+140/b',
+  }) => MediaDownloadJob(
+    id: 'j1',
+    title: 't',
+    pageUrl: 'https://v.example.com/a',
+    infoFilePath: info.path,
+    formatSelector: selector,
+    kind: kind,
+  );
+
+  Directory folder() => Directory('${cache.path}/media/j1');
+
+  void produce(String name) =>
+      File('${folder().path}/$name').writeAsStringSync('x');
+
+  Future<String> download(MediaDownloadJob job) =>
+      service.download(job, onProgress: seen.add);
+
+  List<double?> fractions() =>
+      seen.map((MediaProgress p) => p.fraction).toList();
+
+  setUp(() {
+    cache = Directory.systemTemp.createTempSync('ytdl');
+    info = File('${cache.path}/info.json')..writeAsStringSync('{}');
+    process = FakeYtDlpProcess()
+      ..onRun = (_, _) {
+        produce('media.mp4');
+        return FakeYtDlpProcess.ok('');
+      };
+    service = YtDlpDownloadService(process, cacheDir: () async => cache);
+    seen = <MediaProgress>[];
+  });
+  tearDown(() => cache.deleteSync(recursive: true));
+
+  group('command', () {
+    List<String> common() => <String>[
+      '--ignore-config',
+      '--no-playlist',
+      '-f', '137+140/b',
+      '-N', '4',
+      '--no-mtime',
+      '--newline',
+      '--abort-on-error',
+      '--verbose',
+      '--socket-timeout', '20',
+      '--cache-dir', '${cache.path}/yt-dlp',
+      '--extractor-args', 'youtube:formats=dashy',
+      '--progress-template',
+      'download:VDL|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.format_id)s',
+      '--progress-template',
+      'postprocess:VPP|%(progress.status)s|%(progress.postprocessor)s',
+      '-o', '${folder().path}/media.%(ext)s',
+    ];
+
+    test('video', () async {
+      await download(job());
+      expect(process.commands.single, <String>[
+        ...common(),
+        '--merge-output-format', 'mp4/webm/mkv',
+        '--load-info-json', info.path,
+      ]);
+    });
+
+    test('audio only', () async {
+      await download(job(kind: MediaOptionKind.audio));
+      expect(process.commands.single, <String>[
+        ...common(),
+        '-x', '--audio-format', 'm4a',
+        '--load-info-json', info.path,
+      ]);
+    });
+
+    test('without saved details the page is read again', () async {
+      info.deleteSync();
+      await download(job());
+      expect(process.commands.single, <String>[
+        ...common(),
+        '--merge-output-format', 'mp4/webm/mkv',
+        '--playlist-items', '1',
+        '--',
+        'https://v.example.com/a',
+      ]);
+    });
+  });
+
+  group('progress', () {
+    Future<void> emit(List<String> lines, {String selector = '137+140/b'}) {
+      process.onRun = (_, void Function(String) emit) {
+        lines.forEach(emit);
+        produce('media.mp4');
+        return FakeYtDlpProcess.ok('');
+      };
+      return download(job(selector: selector));
+    }
+
+    test('one stream fills the bar', () async {
+      await emit(<String>[
+        'VDL|downloading|50|100|NA|18',
+        '[download] noise',
+        'VDL|finished|100|100|NA|18',
+      ], selector: '18/b');
+      expect(fractions(), <double>[0.5, 1]);
+    });
+
+    test('unknown totals fall back to the estimate, then to silence', () async {
+      await emit(<String>[
+        'VDL|downloading|50|NA|200.5|18',
+        'VDL|downloading|60|NA|NA|18',
+        'VDL|downloading|x|y|z|18',
+      ], selector: '18/b');
+      expect(fractions().single, closeTo(0.25, 0.001));
+    });
+
+    test('video then sound', () async {
+      await emit(<String>[
+        'VDL|downloading|50|100|NA|137',
+        'VDL|finished|100|100|NA|137',
+        'VDL|downloading|50|100|NA|140',
+        'VDL|finished|100|100|NA|140',
+        'VPP|started|Merger',
+      ]);
+      expect(fractions(), <Object?>[
+        closeTo(0.475, 0.001),
+        closeTo(0.95, 0.001),
+        closeTo(0.975, 0.001),
+        closeTo(1, 0.001),
+        null,
+      ]);
+    });
+
+    test('never goes back', () async {
+      await emit(<String>[
+        'VDL|downloading|50|NA|100|18',
+        'VDL|downloading|55|NA|200|18',
+      ], selector: '18/b');
+      expect(fractions(), <double>[0.5]);
+    });
+
+    test('extracting sound counts as merging', () async {
+      await emit(<String>['VPP|started|ExtractAudio', 'VPP|started|MoveFiles']);
+      expect(fractions(), <Object?>[null]);
+    });
+  });
+
+  test('returns the finished file, not the partial ones', () async {
+    process.onRun = (_, _) {
+      produce('media.f137.mp4');
+      produce('media.webm.part');
+      produce('media.webm.ytdl');
+      produce('media.mkv');
+      return FakeYtDlpProcess.ok('');
+    };
+    expect(await download(job()), '${folder().path}/media.mkv');
+  });
+
+  test('no file is an unknown failure', () async {
+    process.onRun = (_, _) => FakeYtDlpProcess.ok('');
+    await expectLater(download(job()), _fails(MediaFailure.unknown));
+  });
+
+  test('partial files are kept for a retry after a network failure', () async {
+    process.onRun = (_, _) {
+      produce('media.mp4.part');
+      return FakeYtDlpProcess.failed('ERROR: The read operation timed out');
+    };
+    await expectLater(download(job()), _fails(MediaFailure.network));
+    expect(folder().existsSync(), isTrue);
+    await service.discard(job());
+    expect(folder().existsSync(), isFalse);
+  });
+
+  test('a full disk is reported and the partial files are removed', () async {
+    process.onRun = (_, _) {
+      produce('media.mp4.part');
+      return FakeYtDlpProcess.failed(
+        'ERROR: unable to write data: [Errno 28] No space left on device',
+      );
+    };
+    await expectLater(download(job()), _fails(MediaFailure.noSpace));
+    expect(folder().existsSync(), isFalse);
+  });
+
+  test('a disk that fills up while merging is recognised', () async {
+    process.onRun = (_, _) {
+      produce('media.f137.mp4');
+      return FakeYtDlpProcess.failed(
+        '[debug] ffmpeg version 7.1\n'
+        'av_interleaved_write_frame(): No space left on device\n'
+        'Conversion failed!\n'
+        'ERROR: Postprocessing: Conversion failed!\n',
+      );
+    };
+    await expectLater(download(job()), _fails(MediaFailure.noSpace));
+    expect(folder().existsSync(), isFalse);
+  });
+
+  test('cancel stops yt-dlp and removes the folder', () async {
+    final Completer<YtDlpResult> gate = Completer<YtDlpResult>();
+    process.onRun = (_, _) => gate.future;
+    final Future<void> done =
+        expectLater(download(job()), _fails(MediaFailure.cancelled));
+    await pumpEventQueue();
+    service.cancel();
+    gate.complete(FakeYtDlpProcess.failed(''));
+    await done;
+    expect(process.cancels, 1);
+    expect(folder().existsSync(), isFalse);
+  });
+}

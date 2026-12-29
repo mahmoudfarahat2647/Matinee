@@ -1,16 +1,22 @@
 import 'package:flutter/material.dart';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
-import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/i_download_queue.dart';
+import 'package:downloader/domain/i_engine_updater.dart';
+import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
-import 'package:downloader/infrastructure/dio_download_service.dart';
-import 'package:downloader/infrastructure/hls_download_service.dart';
-import 'package:downloader/infrastructure/media_store_gateway.dart';
+import 'package:downloader/infrastructure/pending_job_store.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
-import 'package:downloader/infrastructure/webview_cookie_bridge.dart';
+import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
+import 'package:downloader/infrastructure/ytdlp_process.dart';
+import 'package:downloader/infrastructure/ytdlp_updater.dart';
 import 'package:downloader/presentation/browser_page.dart';
+
+// Compiled into the app because Android starts it by name.
+export 'package:downloader/download_service_main.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -18,19 +24,15 @@ void main() {
   // Composition root: wire concrete infrastructure to domain use cases.
   final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
   final DetectVideoUseCase detectUseCase = DetectVideoUseCase(sniffer);
-  final DownloadVideoUseCase downloadUseCase = DownloadVideoUseCase(
-    DioDownloadService(),
-    MediaStoreGateway(),
-    hlsDownloader: HlsDownloadService(),
-    headerBuilder: WebViewCookieBridge.buildHeaders,
-  );
   final ReceiveShareGateway receiveShareGateway = ReceiveShareGateway();
 
   runApp(VideoDownloaderApp(
     detector: sniffer,
     detectUseCase: detectUseCase,
-    downloadUseCase: downloadUseCase,
+    downloadQueue: ServiceDownloadQueue(PendingJobStore()),
     receiveShareGateway: receiveShareGateway,
+    engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
+    mediaExtractor: YtDlpMediaExtractor(ChannelYtDlpProcess()),
   ));
 }
 
@@ -39,14 +41,18 @@ class VideoDownloaderApp extends StatefulWidget {
     super.key,
     required this.detector,
     required this.detectUseCase,
-    required this.downloadUseCase,
+    required this.downloadQueue,
     required this.receiveShareGateway,
+    this.engineUpdater,
+    this.mediaExtractor,
   });
 
   final IVideoDetector detector;
   final DetectVideoUseCase detectUseCase;
-  final DownloadVideoUseCase downloadUseCase;
+  final IDownloadQueue downloadQueue;
   final IReceiveShareGateway receiveShareGateway;
+  final IEngineUpdater? engineUpdater;
+  final IMediaExtractor? mediaExtractor;
 
   @override
   State<VideoDownloaderApp> createState() => _VideoDownloaderAppState();
@@ -70,8 +76,10 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
       home: BrowserPage(
         detector: widget.detector,
         detectUseCase: widget.detectUseCase,
-        downloadUseCase: widget.downloadUseCase,
+        downloadQueue: widget.downloadQueue,
         receiveShareGateway: widget.receiveShareGateway,
+        engineUpdater: widget.engineUpdater,
+        mediaExtractor: widget.mediaExtractor,
       ),
     );
   }

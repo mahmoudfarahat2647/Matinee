@@ -1,0 +1,16 @@
+{
+ "title": "Clip",
+ "webpage_url": "https://www.facebook.com/watch?v=1",
+ "formats": [
+  {
+   "format_id": "sd",
+   "ext": "mp4",
+   "url": "https://v.example.com/sd.mp4"
+  },
+  {
+   "format_id": "hd",
+   "ext": "mp4",
+   "url": "https://v.example.com/hd.mp4"
+  }
+ ]
+}

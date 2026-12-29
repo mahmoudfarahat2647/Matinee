@@ -3,16 +3,24 @@ import 'dart:convert';
 
 import 'package:downloader/domain/browser_user_agent.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
-import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/download_snapshot.dart';
+import 'package:downloader/domain/i_download_queue.dart';
+import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
+import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
+import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
 import 'package:downloader/presentation/widgets/download_progress_bar.dart';
+import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
+import 'package:downloader/presentation/widgets/link_notice_banner.dart';
 import 'package:downloader/presentation/widgets/manual_url_dialog.dart';
+import 'package:downloader/presentation/widgets/media_options_sheet.dart';
 import 'package:downloader/presentation/widgets/video_picker_tile.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -38,15 +46,17 @@ String? facebookMobileFallback(String url) {
 /// Single-screen in-app browser with best-effort video detection + download.
 ///
 /// Follows Clean Architecture: depends only on domain abstractions
-/// ([IVideoDetector], [DetectVideoUseCase], [DownloadVideoUseCase],
+/// ([IVideoDetector], [DetectVideoUseCase], [IDownloadQueue],
 /// [IReceiveShareGateway]) injected via the constructor.
 class BrowserPage extends StatefulWidget {
   const BrowserPage({
     super.key,
     required this.detector,
     required this.detectUseCase,
-    required this.downloadUseCase,
+    required this.downloadQueue,
     required this.receiveShareGateway,
+    this.engineUpdater,
+    this.mediaExtractor,
   });
 
   /// Abstraction for detecting video candidates from web events.
@@ -55,11 +65,20 @@ class BrowserPage extends StatefulWidget {
   /// Domain use case filtering genuine downloadable videos.
   final DetectVideoUseCase detectUseCase;
 
-  /// Domain use case executing downloads and saving to storage.
-  final DownloadVideoUseCase downloadUseCase;
+  /// Runs downloads, which continue when this page is closed.
+  final IDownloadQueue downloadQueue;
 
   /// Gateway that surfaces URLs shared into the app from external apps.
   final IReceiveShareGateway receiveShareGateway;
+
+  /// Reports and updates yt-dlp; null hides the downloader settings.
+  final IEngineUpdater? engineUpdater;
+
+  /// Reads the video behind a shared or pasted page link.
+  ///
+  /// Null opens such links in the browser straight away, which is also what
+  /// happens when it finds nothing.
+  final IMediaExtractor? mediaExtractor;
 
   @override
   State<BrowserPage> createState() => _BrowserPageState();
@@ -121,11 +140,20 @@ class _BrowserPageState extends State<BrowserPage> {
   /// Covers blocked responses (e.g. Facebook rejecting the default WebView
   /// UA) and HTTP errors. Cleared when a new navigation starts.
   String? _pageError;
-  double _dlProgress = 0;
-  bool _downloading = false;
-  bool _saving = false;
-  String _dlName = '';
-  int _dlGen = 0;
+
+  /// State of the last opened page link, shown as a banner.
+  LinkNotice? _linkNotice;
+
+  /// Counts opened links, so answers about an earlier one are ignored.
+  int _linkCount = 0;
+
+  /// Whether the qualities of a link are on screen.
+  bool _optionsOpen = false;
+
+  /// The download shown in the progress bar, if one is running.
+  DownloadSnapshot? _download;
+
+  StreamSubscription<DownloadSnapshot>? _downloadSub;
   Timer? _scanTimer;
   Timer? _pasteScanTimeout;
   bool _canGoBack = false;
@@ -141,6 +169,10 @@ class _BrowserPageState extends State<BrowserPage> {
     // Subscribe to URLs shared from external apps (YouTube, browsers, etc.).
     _shareSub =
         widget.receiveShareGateway.incomingUrls.listen(_onSharedUrlReceived);
+
+    _downloadSub =
+        widget.downloadQueue.snapshots.listen(_onDownloadChanged);
+    unawaited(_offerInterrupted());
   }
 
   @override
@@ -149,6 +181,8 @@ class _BrowserPageState extends State<BrowserPage> {
     _detectSub = null;
     _shareSub?.cancel();
     _shareSub = null;
+    _downloadSub?.cancel();
+    _downloadSub = null;
     _scanTimer?.cancel();
     _scanTimer = null;
     _pasteScanTimeout?.cancel();
@@ -256,11 +290,13 @@ class _BrowserPageState extends State<BrowserPage> {
 
   /// Opens a link handed to the app (shared or pasted).
   ///
-  /// Direct media links are offered for download straight away; page links are
-  /// opened in the WebView and scanned for videos with a 25s timeout. A link
+  /// Direct media links are offered for download straight away. Page links are
+  /// read by [BrowserPage.mediaExtractor]; without a result they are opened in
+  /// the WebView and scanned for videos with a 25s timeout. A link
   /// only named like a video (file-sharing pages do this) is opened as a page
   /// once the server answers with one.
   void _openLink(String url) {
+    _leaveLink();
     // Videos of the previous page are not what the user just asked for.
     setState(_candidateOrder.clear);
     _staleKeys.addAll(_pageKeys);
@@ -278,7 +314,153 @@ class _BrowserPageState extends State<BrowserPage> {
       _showMessage('Video link ready — tap the download button');
       return;
     }
-    _openPage(url);
+    final IMediaExtractor? extractor = widget.mediaExtractor;
+    if (extractor == null) {
+      _openPage(url);
+    } else {
+      unawaited(_extract(extractor, url));
+    }
+  }
+
+  /// Forgets the link opened last, along with anything shown about it.
+  void _leaveLink() {
+    _linkCount++;
+    widget.mediaExtractor?.cancel();
+    if (_optionsOpen) Navigator.of(context).pop();
+    if (_linkNotice != null) setState(() => _linkNotice = null);
+  }
+
+  /// Reads the videos behind [url] and offers their qualities.
+  Future<void> _extract(IMediaExtractor extractor, String url) async {
+    final int link = _linkCount;
+    setState(
+      () => _linkNotice = LinkNotice(
+        'Getting video details…',
+        isBusy: true,
+        actionLabel: 'Open in browser',
+        onAction: () {
+          _leaveLink();
+          _openPage(url);
+        },
+      ),
+    );
+    try {
+      final List<MediaInfo> videos = await extractor.extract(url);
+      if (!mounted || link != _linkCount) return;
+      setState(() => _linkNotice = null);
+      unawaited(_showOptions(videos));
+    } catch (e) {
+      if (!mounted || link != _linkCount) return;
+      _onExtractionFailed(
+        url,
+        e is MediaExtractionException ? e.failure : MediaFailure.unknown,
+      );
+    }
+  }
+
+  /// Explains [failure] and leaves [url] to the browser where that may help.
+  void _onExtractionFailed(String url, MediaFailure failure) {
+    final bool isHopeless = failure == MediaFailure.drmProtected ||
+        failure == MediaFailure.liveStream ||
+        failure == MediaFailure.cancelled;
+    setState(
+      () => _linkNotice = switch (failure) {
+        MediaFailure.loginRequired =>
+          const LinkNotice('This video needs you to sign in.'),
+        MediaFailure.privateVideo => const LinkNotice(
+          'This video is private. Only accounts that were given access can '
+          'download it.',
+        ),
+        MediaFailure.drmProtected => const LinkNotice(
+          "This video is DRM-protected and can't be downloaded.",
+        ),
+        MediaFailure.engineOutdated => _updateNotice(
+          url,
+          'yt-dlp could not read this page. Updating yt-dlp usually fixes it.',
+        ),
+        MediaFailure.liveStream => const LinkNotice(
+          "Live streams can't be downloaded. Try again after the stream ends.",
+        ),
+        MediaFailure.noSpace =>
+          const LinkNotice('Not enough free space on this phone.'),
+        MediaFailure.network => LinkNotice(
+          'No connection to the site. Check your internet and try again.',
+          actionLabel: 'Retry',
+          onAction: () => _openLink(url),
+        ),
+        MediaFailure.unsupported ||
+        MediaFailure.unknown ||
+        MediaFailure.cancelled => null,
+      },
+    );
+    if (!isHopeless) _openPage(url);
+  }
+
+  LinkNotice _updateNotice(String url, String message) {
+    final IEngineUpdater? updater = widget.engineUpdater;
+    if (updater == null) return LinkNotice(message);
+    return LinkNotice(
+      message,
+      actionLabel: 'Update',
+      onAction: () => unawaited(_updateEngine(updater, url)),
+    );
+  }
+
+  /// Updates the engine, then reads [url] again if that installed something.
+  Future<void> _updateEngine(IEngineUpdater updater, String url) async {
+    final int link = _linkCount;
+    setState(
+      () => _linkNotice = const LinkNotice('Updating yt-dlp…', isBusy: true),
+    );
+    LinkNotice? notice;
+    try {
+      if (await updater.update() == EngineUpdate.alreadyLatest) {
+        notice = const LinkNotice('yt-dlp is up to date');
+      }
+    } on EngineBusyException {
+      notice = _updateNotice(
+        url,
+        'Wait for the current download to finish, then update.',
+      );
+    } catch (_) {
+      notice = _updateNotice(
+        url,
+        'Update failed. Check your internet and try again.',
+      );
+    }
+    if (!mounted || link != _linkCount) return;
+    if (notice == null) {
+      _openLink(url);
+    } else {
+      setState(() => _linkNotice = notice);
+    }
+  }
+
+  Future<void> _showOptions(List<MediaInfo> videos) async {
+    _optionsOpen = true;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (BuildContext sheetContext) => MediaOptionsSheet(
+        videos: videos,
+        onSelected: (MediaInfo video, MediaOption option) {
+          Navigator.of(sheetContext).pop();
+          unawaited(
+            _enqueue(
+              MediaDownloadJob(
+                id: _newJobId(),
+                title: video.title,
+                pageUrl: video.pageUrl,
+                infoFilePath: video.infoFilePath,
+                formatSelector: option.formatSelector,
+                kind: option.kind,
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    _optionsOpen = false;
   }
 
   /// Opens [url], which was offered as a video, as the web page it really is.
@@ -380,6 +562,7 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   void _onAddressSubmitted(String value) {
+    _leaveLink();
     _followedFallbacks.clear();
     _loadUrl(value);
   }
@@ -630,71 +813,97 @@ class _BrowserPageState extends State<BrowserPage> {
 
   Future<void> _startDownload(DownloadRequest req) async {
     if (req.kind == VideoKind.hls && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Downloading stream…')),
+      _showMessage('Downloading stream…');
+    }
+    await _enqueue(DirectDownloadJob(id: _newJobId(), request: req));
+  }
+
+  static String _newJobId() =>
+      DateTime.now().microsecondsSinceEpoch.toString();
+
+  Future<void> _enqueue(DownloadJob job) async {
+    // Shown at once; the service takes a moment to start.
+    if (_download == null) {
+      setState(
+        () => _download = DownloadSnapshot(
+          jobId: job.id,
+          name: job.displayName,
+          phase: DownloadPhase.downloading,
+        ),
       );
     }
-    setState(() {
-      _downloading = true;
-      _saving = false;
-      _dlProgress = 0;
-      _dlName = req.suggestedFileName;
-    });
-    final int gen = ++_dlGen;
     try {
-      await widget.downloadUseCase.execute(
-        req,
-        onProgress: (p) {
-          if (gen == _dlGen && mounted) {
-            setState(() => _dlProgress = p);
-          }
-        },
-        onSaving: () {
-          if (gen == _dlGen && mounted) setState(() => _saving = true);
-        },
-        onComplete: (saved) {
-          if (gen != _dlGen || !mounted) return;
-          setState(() => _downloading = false);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Saved: $saved')),
-          );
-        },
-        onError: (e) {
-          if (gen != _dlGen || !mounted) return;
-          setState(() => _downloading = false);
-          final String key = _candidateKey(req.url);
-          if (e == kWebPageInsteadOfVideo) {
-            // The background probe may already have opened the page.
-            if (_webPageKeys.contains(key)) return;
-            if (key == _openedVideoLink) {
-              _openAsWebPage(req.url);
-              return;
-            }
-          }
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Download failed: $e'),
-              action: SnackBarAction(
-                label: 'Retry',
-                onPressed: () => unawaited(_startDownload(req)),
-              ),
-            ),
-          );
-        },
-      );
+      await widget.downloadQueue.enqueue(job);
     } catch (e) {
-      if (gen != _dlGen || !mounted) return;
-      setState(() => _downloading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Download failed: $e')),
-      );
+      if (!mounted) return;
+      if (_download?.jobId == job.id) setState(() => _download = null);
+      _showDownloadFailure(e is StateError ? e.message : e, job);
     }
   }
 
-  void _cancelDownload() {
-    widget.downloadUseCase.cancel();
+  /// Offers downloads that ended with the app or the phone itself.
+  Future<void> _offerInterrupted() async {
+    try {
+      final List<DownloadJob> jobs =
+          await widget.downloadQueue.takeInterrupted();
+      if (!mounted) return;
+      for (final DownloadJob job in jobs) {
+        _showWithRetry('${job.displayName} did not finish', job);
+      }
+    } catch (_) {}
+  }
+
+  void _onDownloadChanged(DownloadSnapshot snapshot) {
     if (!mounted) return;
-    setState(() => _downloading = false);
+    if (!snapshot.phase.isFinal) {
+      setState(() => _download = snapshot);
+      return;
+    }
+    if (_download?.jobId == snapshot.jobId) {
+      setState(() => _download = null);
+    }
+    final DownloadJob? job = snapshot.job;
+    switch (snapshot.phase) {
+      case DownloadPhase.done:
+        _showMessage('Saved: ${snapshot.message}');
+      case DownloadPhase.failed:
+        if (job is DirectDownloadJob &&
+            snapshot.message == kWebPageInsteadOfVideo) {
+          final String key = _candidateKey(job.request.url);
+          // The background probe may already have opened the page.
+          if (_webPageKeys.contains(key)) return;
+          if (key == _openedVideoLink) {
+            _openAsWebPage(job.request.url);
+            return;
+          }
+        }
+        _showDownloadFailure(snapshot.message, job);
+      default:
+        break;
+    }
+  }
+
+  void _showDownloadFailure(Object? reason, DownloadJob? job) =>
+      _showWithRetry('Download failed: $reason', job);
+
+  void _showWithRetry(String message, DownloadJob? job) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: job == null
+            ? null
+            : SnackBarAction(
+                label: 'Retry',
+                onPressed: () => unawaited(_enqueue(job)),
+              ),
+      ),
+    );
+  }
+
+  void _cancelDownload() {
+    final DownloadSnapshot? download = _download;
+    if (download == null) return;
+    unawaited(widget.downloadQueue.cancel(download.jobId));
   }
 
   /// Banner shown when the main frame fails to load (blocked response,
@@ -739,6 +948,8 @@ class _BrowserPageState extends State<BrowserPage> {
 
   @override
   Widget build(BuildContext context) {
+    final IEngineUpdater? updater = widget.engineUpdater;
+    final LinkNotice? notice = _linkNotice;
     return Scaffold(
       body: SafeArea(
         child: Column(
@@ -751,9 +962,19 @@ class _BrowserPageState extends State<BrowserPage> {
               onSubmitted: _onAddressSubmitted,
               canGoBack: _canGoBack,
               canGoForward: _canGoForward,
+              onSettings: updater == null
+                  ? null
+                  : () => unawaited(
+                      DownloaderSettingsSheet.show(context, updater: updater),
+                    ),
             ),
             if (_pageProgress < 1)
               LinearProgressIndicator(value: _pageProgress),
+            if (notice != null)
+              LinkNoticeBanner(
+                notice: notice,
+                onDismiss: () => setState(() => _linkNotice = null),
+              ),
             if (_pageError != null) _buildPageErrorBanner(),
             Expanded(
               child: InAppWebView(
@@ -882,11 +1103,8 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
             ),
             DownloadProgressBar(
-              visible: _downloading,
-              progress: _dlProgress,
-              fileName: _dlName,
+              download: _download,
               onCancel: _cancelDownload,
-              saving: _saving,
             ),
           ],
         ),
@@ -902,7 +1120,7 @@ class _BrowserPageState extends State<BrowserPage> {
           ),
           const SizedBox(height: 12),
           AnimatedDownloadFab(
-            visible: _candidateOrder.isNotEmpty && !_downloading,
+            visible: _candidateOrder.isNotEmpty,
             count: _candidateOrder.length,
             onPressed: _showCandidates,
           ),

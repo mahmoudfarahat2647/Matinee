@@ -72,6 +72,7 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
         isLabelVisible: widget.count > 1,
         child: FloatingActionButton(
           onPressed: widget.onPressed,
+          tooltip: 'Download video',
           child: const Icon(Icons.download),
         ),
       ),

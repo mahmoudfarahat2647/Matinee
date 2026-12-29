@@ -1,0 +1,12 @@
+{
+ "title": "Pic",
+ "webpage_url": "https://x.example.com/a.jpg",
+ "direct": true,
+ "formats": [
+  {
+   "format_id": "0",
+   "ext": "jpg",
+   "url": "https://x.example.com/a.jpg"
+  }
+ ]
+}

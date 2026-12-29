@@ -1,11 +1,13 @@
 """Emulator smoke test: shares links into the installed app and downloads one.
 
-Usage: share_smoke_test.py <apk>. Needs one booted emulator on adb.
+Usage: share_smoke_test.py <apk> [link]. Needs one booted emulator on adb, and
+ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
 import functools
 import hashlib
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -17,7 +19,10 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "com.example.downloader"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
-SAVED = "/sdcard/Download/smoke_clip.mp4"
+DOWNLOADS = "/sdcard/Download"
+SAVED = f"{DOWNLOADS}/smoke_clip.mp4"
+TITLE = "Smoke clip فيديو"
+YTDLP_VERSION = "2026.12.12"
 
 
 def adb(*args, check=True):
@@ -66,7 +71,8 @@ def reopen():
 
 def nodes():
     """Returns (label, bounds, clickable) for everything on screen."""
-    adb("shell", "uiautomator dump /sdcard/ui.xml", check=False)
+    # It fails while something keeps moving, and must not leave the last answer.
+    adb("shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml", check=False)
     xml = adb("shell", "cat /sdcard/ui.xml", check=False)
     try:
         root = ET.fromstring(xml)
@@ -96,8 +102,13 @@ def on_screen(text):
     return next((n for n in nodes() if text in n[0]), None)
 
 
-def tap(bounds):
-    left, top, right, bottom = bounds
+def tap(node):
+    label, (left, top, right, bottom), _ = node
+    print(
+        f"tap: '{label}' at {(left + right) // 2},{(top + bottom) // 2} "
+        f"in {(left, top, right, bottom)}",
+        flush=True,
+    )
     adb("shell", f"input tap {(left + right) // 2} {(top + bottom) // 2}")
 
 
@@ -111,19 +122,278 @@ def assert_single_instance():
 
 
 def open_picker():
-    """Taps the download button, which sits below the paste button."""
-    screen = nodes()
-    paste = next((n for n in screen if "Paste video URL" in n[0]), None)
-    if paste is None:
+    """Opens the list of videos and returns its first Save button."""
+    button = on_screen("Download video")
+    # A hidden button is still listed, with no size.
+    if button is None or button[1][0] >= button[1][2]:
         return None
-    left, _, right, bottom = paste[1]
-    for _, bounds, clickable in screen:
-        overlaps = bounds[0] < right and bounds[2] > left
-        if clickable and overlaps and bounds[1] >= bottom:
-            tap(bounds)
-            time.sleep(1)
-            return next((n for n in nodes() if n[0] == "Save"), None)
-    return None
+    tap(button)
+    time.sleep(1)
+    screen = nodes()
+    # A message, which is not listed, lifts the buttons. If it goes just before
+    # the tap, the button for pasting a link has come down to that spot.
+    if any(n[0] == "Paste video URL" for n in screen):
+        cancel = next((n for n in screen if n[0] == "Cancel"), None)
+        if cancel:
+            tap(cancel)
+            return None
+    return next((n for n in screen if n[0] == "Save"), None)
+
+
+class SlowServer(http.server.SimpleHTTPRequestHandler):
+    """Serves files; paths starting with /slow take their time.
+
+    With ?pause, they also stop halfway for a while: the screen can only be read
+    when nothing on it moves, such as a progress bar.
+    """
+
+    BYTES_PER_SECOND = 400 * 1024
+    PAUSE = 45
+
+    def translate_path(self, path):
+        return super().translate_path(re.sub(r"^/slow/", "/", path))
+
+    def copyfile(self, source, outputfile):
+        slow = self.path.startswith("/slow")
+        pause_at = os.fstat(source.fileno()).st_size // 2
+        paused = not self.path.endswith("?pause")
+        try:
+            while chunk := source.read(self.BYTES_PER_SECOND // 10):
+                outputfile.write(chunk)
+                if slow:
+                    time.sleep(0.1)
+                if not paused and source.tell() >= pause_at:
+                    paused = True
+                    time.sleep(self.PAUSE)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The download was cancelled.
+
+    def log_message(self, *args):
+        pass
+
+
+def make_dash_page(folder, port):
+    """Makes a page whose video has separate picture and sound streams."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=20",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+            "-map", "0:v", "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-g", "60", "-b:v:0", "2500k", "-b:v:1", "400k",
+            "-s:v:1", "640x360", "-c:a", "aac", "-b:a", "128k",
+            "-seg_duration", "2",
+            "-adaptation_sets", "id=0,streams=v id=1,streams=a",
+            "-f", "dash", os.path.join(folder, "clip.mpd"),
+        ],
+        check=True,
+    )
+    for name, prefix in (("watch", ""), ("watchslow", "/slow")):
+        video = {
+            "@context": "https://schema.org",
+            "@type": "VideoObject",
+            "name": TITLE,
+            "thumbnailUrl": f"http://10.0.2.2:{port}/thumb.jpg",
+            "uploadDate": "2026-01-01",
+            # yt-dlp resolves the pieces against this address.
+            "contentUrl": f"http://10.0.2.2:{port}{prefix}/clip.mpd",
+        }
+        with open(
+            os.path.join(folder, f"{name}.html"), "w", encoding="utf-8"
+        ) as page:
+            page.write(
+                '<!doctype html><meta charset="utf-8"><title>page</title>'
+                '<script type="application/ld+json">'
+                f"{json.dumps(video, ensure_ascii=False)}</script>"
+            )
+
+
+def notifications():
+    """Returns the text of the app's notifications."""
+    dump = adb("shell", "dumpsys notification --noredact")
+    records = re.split(r"\n(?=\s*NotificationRecord\()", dump)
+    return "\n".join(
+        line.strip()
+        for record in records
+        if f"pkg={PACKAGE}" in record.split("\n")[0]
+        for line in record.split("\n")
+        if "android.title=" in line or "android.text=" in line
+    )
+
+
+def is_downloading():
+    return re.search(r"text=.*(\d+%|Merging|Saving)", notifications())
+
+
+def close_app():
+    """Closes the app the way swiping it out of the recent apps does."""
+    dump = adb("shell", "dumpsys activity activities")
+    task = re.search(
+        r"ActivityRecord\{\w+ u0 " + re.escape(ACTIVITY) + r" t(\d+)", dump
+    )
+    assert task, "the app is not open"
+    adb("shell", f"am stack remove {task[1]}")
+    wait_for(
+        "the app is closed",
+        lambda: ACTIVITY
+        not in adb("shell", "dumpsys activity activities | grep 'Hist '", check=False),
+        timeout=20,
+    )
+
+
+def tap_text(text, timeout=90):
+    """Taps [text] once it has stopped moving."""
+    wait_for(f"'{text}' is shown", lambda: on_screen(text), timeout)
+    time.sleep(1)
+    node = on_screen(text)
+    assert node, f"'{text}' disappeared: {nodes()}"
+    tap(node)
+
+
+def tap_cancel():
+    """Taps Cancel in the open notification shade, unfolding what hides it."""
+    screen = nodes()
+    # Android writes a button's text in capitals next to its description.
+    cancel = next(
+        (n for n in screen if n[2] and re.fullmatch(r"(?i)cancel( cancel)?", n[0])),
+        None,
+    )
+    if cancel:
+        tap(cancel)
+        return True
+    folded = [n for n in screen if n[0] == "Expand"]
+    # The status bar shows the battery in percent too.
+    row = next(
+        (n[1] for n in screen if re.match(r"\d+%", n[0]) and n[1][1] > 48), None
+    )
+    if row:
+        folded = [n for n in folded if n[1][1] <= row[1] < n[1][3]] or folded
+    if folded:
+        tap(folded[0])
+        time.sleep(1)
+    return False
+
+
+def pull(pattern, folder):
+    """Copies the single saved file matching [pattern] here."""
+    listing = adb("shell", f"ls {DOWNLOADS}/{pattern}", check=False)
+    names = [line for line in listing.splitlines() if line.startswith("/")]
+    if len(names) != 1:
+        return None
+    target = os.path.join(folder, "pulled")
+    adb("pull", names[0], target)
+    return target
+
+
+def streams(path):
+    """Returns what [path] contains, such as [("audio", "aac", None)]."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    )
+    return sorted(
+        (s["codec_type"], s["codec_name"], s.get("height"))
+        for s in json.loads(probe.stdout)["streams"]
+    )
+
+
+def saved_streams(pattern, folder):
+    """Waits for a saved file and returns its streams, then removes it."""
+    wait_for(
+        f"{pattern} is saved",
+        lambda: "Saved to Downloads" in notifications()
+        and pull(pattern, folder),
+        timeout=180,
+    )
+    found = streams(os.path.join(folder, "pulled"))
+    adb("shell", f"rm {DOWNLOADS}/{pattern}")
+    return found
+
+
+def check_background_downloads(server, folder, expected):
+    base = f"http://10.0.2.2:{server.server_port}"
+
+    share(f"{base}/slow/smoke_clip.mp4?background")
+    tap(wait_for("a slow video is offered", open_picker))
+    wait_for("the notification shows progress", is_downloading)
+    close_app()
+    assert is_downloading(), "closing the app stopped the download"
+    wait_for(
+        "the download finishes with the app closed",
+        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    wait_for(
+        "the result is announced",
+        lambda: "Saved to Downloads" in notifications(),
+        timeout=20,
+    )
+    adb("shell", f"rm {SAVED}")
+
+    share(f"{base}/slow/smoke_clip.mp4?pause")
+    tap(wait_for("a slow video is offered again", open_picker))
+    wait_for("the notification shows progress again", is_downloading)
+    close_app()
+    reopen()
+    wait_for(
+        "a reopened app shows the running download",
+        lambda: on_screen("Cancel download"),
+    )
+    adb("shell", "cmd statusbar expand-notifications")
+    time.sleep(2)
+    wait_for("the notification has a Cancel button", tap_cancel, timeout=40)
+    wait_for("the notification is gone", lambda: not is_downloading(), timeout=30)
+    adb("shell", "cmd statusbar collapse")
+    assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
+        "a cancelled download was saved"
+    )
+    print("ok: cancelling saves nothing", flush=True)
+
+
+def check_ytdlp(server, folder):
+    base = f"http://10.0.2.2:{server.server_port}"
+    video = [("audio", "aac", None), ("video", "h264", 720)]
+
+    share(f"{base}/watch.html")
+    wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
+    tap_text("720p ·")
+    found = saved_streams("Smoke*.mp4", folder)
+    assert found == video, f"wrong streams: {found}"
+    print("ok: picture and sound are merged", flush=True)
+
+    share(f"{base}/watch.html")
+    tap_text("Audio only")
+    found = saved_streams("Smoke*.m4a", folder)
+    assert found == [("audio", "aac", None)], f"wrong streams: {found}"
+    print("ok: only the sound is saved", flush=True)
+
+    share(f"{base}/watchslow.html")
+    tap_text("720p ·")
+    wait_for("yt-dlp shows progress", is_downloading)
+    close_app()
+    found = saved_streams("Smoke*.mp4", folder)
+    assert found == video, f"wrong streams: {found}"
+    print("ok: yt-dlp finishes with the app closed", flush=True)
+
+
+def check_link(apk, link):
+    adb("install", "-r", apk)
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+    share(link)
+    wait_for(
+        "yt-dlp is done with the link",
+        lambda: on_screen("Audio only") or on_screen("Dismiss message")
+        or on_screen("Scanning page"),
+        timeout=240,
+    )
+    print(f"on screen: {[n[0] for n in nodes() if n[0]]}", flush=True)
+    tap_text("360p ·", timeout=10)
+    wait_for(
+        "the video is saved",
+        lambda: "Saved to Downloads" in notifications(),
+        timeout=400,
+    )
+    print(adb("shell", f"ls -l {DOWNLOADS}"), flush=True)
 
 
 def main(apk):
@@ -133,13 +403,14 @@ def main(apk):
             handle.write(clip)
         server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0),
-            functools.partial(
-                http.server.SimpleHTTPRequestHandler, directory=folder
-            ),
+            functools.partial(SlowServer, directory=folder),
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+        make_dash_page(folder, server.server_port)
+
         adb("install", "-r", apk)
+        adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
 
         share("Look https://example.com/cold-start")
         wait_for(
@@ -169,9 +440,17 @@ def main(apk):
         )
         assert_single_instance()
 
+        # Proves that Python and yt-dlp really run on Android.
+        tap(on_screen("Downloader settings"))
+        wait_for(
+            "yt-dlp runs on the device",
+            lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
+        )
+        adb("shell", "input keyevent KEYCODE_BACK")
+
         # 10.0.2.2 is the host machine as seen from the emulator.
         share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")
-        tap(wait_for("the shared video is offered", open_picker)[1])
+        tap(wait_for("the shared video is offered", open_picker))
 
         expected = hashlib.sha256(clip).hexdigest()
         wait_for(
@@ -180,14 +459,40 @@ def main(apk):
             in adb("shell", f"sha256sum {SAVED}", check=False),
         )
         assert_single_instance()
+        adb("shell", f"rm {SAVED}")
+
+        check_ytdlp(server, folder)
+        check_background_downloads(server, folder, expected)
+
+
+def report_failure():
+    """Prints what the device was doing; job logs outlive the artifacts."""
+    commands = {
+        "resumed activity": "dumpsys activity activities"
+        " | grep -E 'ResumedActivity|topResumedActivity'",
+        "crash log": "logcat -d -b crash",
+        "activity events": "logcat -d -b events"
+        " | grep -E 'wm_|am_(proc|kill|crash|anr)' | tail -n 80",
+        "last log lines": "logcat -d | tail -n 200",
+    }
+    for title, command in commands.items():
+        print(f"--- {title}", flush=True)
+        try:
+            print(adb("shell", command, check=False), flush=True)
+        except Exception as error:
+            print(f"unavailable: {error}", flush=True)
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        if len(sys.argv) > 2:
+            check_link(sys.argv[1], sys.argv[2])
+        else:
+            main(sys.argv[1])
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
         with open("smoke-logcat.txt", "wb") as log:
             subprocess.run(["adb", "logcat", "-d"], stdout=log)
+        report_failure()
         raise

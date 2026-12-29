@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/infrastructure/dio_download_service.dart';
+import 'package:downloader/infrastructure/download_dio.dart';
 import 'package:downloader/infrastructure/hls_download_service.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:flutter/services.dart';
@@ -166,6 +168,34 @@ void main() {
       expect(result.error, contains('web page'));
       expect(temp.listSync(), isEmpty);
     });
+  });
+
+  test('a server that goes silent does not block the queue forever', () async {
+    // The test binding replaces the HTTP client with one that never connects.
+    HttpOverrides.global = null;
+    final HttpServer server =
+        await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((HttpRequest request) {
+      request.response.contentLength = 1000000;
+      request.response.add(Uint8List(1000));
+      unawaited(request.response.flush());
+    });
+    String? error;
+    await DioDownloadService(
+      dio: createDownloadDio(silence: const Duration(milliseconds: 300)),
+    ).download(
+      DownloadRequest(
+        url: 'http://127.0.0.1:${server.port}/a.mp4',
+        suggestedFileName: 'a.mp4',
+        detectedAt: DateTime(2026),
+      ),
+      onProgress: (_) {},
+      onComplete: (_) {},
+      onError: (String e) => error = e,
+    ).timeout(const Duration(seconds: 5));
+    expect(error, 'Download failed — the connection was lost');
+    expect(temp.listSync(), isEmpty);
   });
 
   group('HlsDownloadService', () {

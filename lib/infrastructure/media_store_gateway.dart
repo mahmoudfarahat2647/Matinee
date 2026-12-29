@@ -36,6 +36,15 @@ class MediaStoreGateway implements IStorageGateway {
     return _saveLegacy(tempFilePath, safeName);
   }
 
+  /// Whether files may be saved, asking the user if Android needs it.
+  ///
+  /// Only Android 9 and older have a permission for it. Needs a screen to ask.
+  static Future<bool> ensurePermission() async {
+    if (await _getSdkVersion() >= 29) return true;
+    return await Permission.storage.isGranted ||
+        await Permission.storage.request().isGranted;
+  }
+
   static Future<int> _getSdkVersion() async {
     if (kIsWeb) return 0;
     try {
@@ -63,8 +72,7 @@ class MediaStoreGateway implements IStorageGateway {
   }
 
   Future<String> _saveLegacy(String tempPath, String fileName) async {
-    final PermissionStatus status = await Permission.storage.request();
-    if (!status.isGranted) {
+    if (!await ensurePermission()) {
       throw StateError('Storage permission denied');
     }
     final Directory dir = Directory(_legacyDownloadDir);
@@ -94,6 +102,18 @@ class MediaStoreGateway implements IStorageGateway {
     // MPEG-TS output from an HLS download (no fMP4 init segment).
     if (lower.endsWith('.ts')) {
       return 'video/mp2t';
+    }
+    if (lower.endsWith('.mkv')) {
+      return 'video/x-matroska';
+    }
+    if (lower.endsWith('.m4a')) {
+      return 'audio/mp4';
+    }
+    if (lower.endsWith('.mp3')) {
+      return 'audio/mpeg';
+    }
+    if (lower.endsWith('.opus') || lower.endsWith('.ogg')) {
+      return 'audio/ogg';
     }
     return 'application/octet-stream';
   }

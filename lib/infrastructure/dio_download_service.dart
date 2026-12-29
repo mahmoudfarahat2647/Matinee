@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
+import 'download_dio.dart';
 import 'webview_cookie_bridge.dart';
 
 /// Downloads video files to a temporary path via Dio.
@@ -15,7 +16,7 @@ import 'webview_cookie_bridge.dart';
 /// working. The [onComplete] callback receives a TEMP path; persisting it
 /// into Downloads is the job of the storage gateway.
 class DioDownloadService implements IFileDownloader {
-  DioDownloadService({Dio? dio}) : _dio = dio ?? Dio();
+  DioDownloadService({Dio? dio}) : _dio = dio ?? createDownloadDio();
 
   final Dio _dio;
   CancelToken? _cancelToken;
@@ -92,6 +93,9 @@ class DioDownloadService implements IFileDownloader {
       await _deleteQuietly(tempPath);
       if (e.type == DioExceptionType.cancel) {
         onError('Download cancelled');
+      } else if (e.type == DioExceptionType.connectionTimeout ||
+          e.type == DioExceptionType.receiveTimeout) {
+        onError('Download failed — the connection was lost');
       } else {
         final int? statusCode = e.response?.statusCode;
         final String detail = e.message ?? e.toString();

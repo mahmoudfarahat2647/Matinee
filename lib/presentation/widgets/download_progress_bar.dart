@@ -1,41 +1,35 @@
+import 'package:downloader/domain/download_snapshot.dart';
 import 'package:flutter/material.dart';
 
-/// Thin bottom progress bar for an in-progress download.
+/// Thin bottom progress bar for the running download.
 ///
-/// Returns a [SizedBox.shrink] when [visible] is false.
+/// Returns a [SizedBox.shrink] when [download] is null.
 class DownloadProgressBar extends StatelessWidget {
   /// Creates a download progress bar.
   const DownloadProgressBar({
     super.key,
-    required this.visible,
-    required this.progress,
-    required this.fileName,
+    required this.download,
     required this.onCancel,
-    this.saving = false,
   });
 
-  /// Whether the bar should be shown.
-  final bool visible;
-
-  /// Download progress in the range 0..1.
-  final double progress;
-
-  /// Name of the file being downloaded.
-  final String fileName;
+  /// The running download, if any.
+  final DownloadSnapshot? download;
 
   /// Called when the cancel button is pressed.
   final VoidCallback onCancel;
 
-  /// Whether the finished file is being copied to Downloads.
-  ///
-  /// The copy cannot be interrupted, so cancelling is not offered.
-  final bool saving;
-
   @override
   Widget build(BuildContext context) {
-    if (!visible) {
+    final DownloadSnapshot? download = this.download;
+    if (download == null) {
       return const SizedBox.shrink();
     }
+    final double progress = download.progress ?? 0;
+    final String status = switch (download.phase) {
+      DownloadPhase.merging => 'Merging…',
+      DownloadPhase.saving => 'Saving…',
+      _ => '${(progress * 100).toStringAsFixed(0)}%',
+    };
     return Container(
       padding: const EdgeInsets.all(8),
       color: Theme.of(context).colorScheme.surface,
@@ -46,24 +40,30 @@ class DownloadProgressBar extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  fileName,
+                  download.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              if (saving)
-                const Text('Saving…')
-              else ...[
-                Text('${(progress * 100).toStringAsFixed(0)}%'),
+              Text(
+                download.waiting == 0
+                    ? status
+                    : '$status · ${download.waiting} waiting',
+              ),
+              // Copying to Downloads cannot be interrupted.
+              if (download.phase != DownloadPhase.saving)
                 IconButton(
                   icon: const Icon(Icons.cancel),
                   tooltip: 'Cancel download',
                   onPressed: onCancel,
                 ),
-              ],
             ],
           ),
-          LinearProgressIndicator(value: saving ? null : progress),
+          LinearProgressIndicator(
+            value: download.phase == DownloadPhase.downloading
+                ? progress
+                : null,
+          ),
         ],
       ),
     );

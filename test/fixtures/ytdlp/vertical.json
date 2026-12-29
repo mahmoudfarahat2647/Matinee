@@ -1,0 +1,23 @@
+{
+ "title": "Short",
+ "webpage_url": "https://www.youtube.com/shorts/x",
+ "formats": [
+  {
+   "format_id": "140",
+   "ext": "m4a",
+   "vcodec": "none",
+   "acodec": "mp4a.40.2",
+   "abr": 129
+  },
+  {
+   "format_id": "299",
+   "ext": "mp4",
+   "vcodec": "avc1.64002a",
+   "acodec": "none",
+   "width": 1080,
+   "height": 1920,
+   "fps": 30,
+   "tbr": 3000
+  }
+ ]
+}

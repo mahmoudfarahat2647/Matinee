@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
@@ -14,107 +16,8 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
-/// WebView platform double: never touches a real WebView, records loads, and
-/// lets the test decide when the native view finishes being created.
-class _FakeWebViewPlatform extends InAppWebViewPlatform {
-  late PlatformInAppWebViewWidgetCreationParams params;
-  final List<String> loadedUrls = <String>[];
-  late final _FakeController _platformController = _FakeController(this);
-  late final InAppWebViewController controller =
-      InAppWebViewController.fromPlatform(platform: _platformController);
-
-  /// Simulates the native platform view becoming ready.
-  void completeCreation() => params.onWebViewCreated?.call(controller);
-
-  /// Simulates the page requesting [url].
-  Future<void> request(
-    String url, {
-    Map<String, String>? headers,
-    bool isForMainFrame = false,
-  }) async {
-    await params.shouldInterceptRequest?.call(
-      controller,
-      WebResourceRequest(
-        url: WebUri(url),
-        headers: headers,
-        isForMainFrame: isForMainFrame,
-      ),
-    );
-  }
-
-  /// Simulates the page at [url] replacing the previous one.
-  void showPage(String url) =>
-      params.onLoadStart?.call(controller, WebUri(url));
-
-  /// Simulates a main-frame navigation attempt and returns the app's verdict.
-  Future<NavigationActionPolicy?> navigate(
-    String url, {
-    bool isRedirect = false,
-  }) async => params.shouldOverrideUrlLoading?.call(
-    controller,
-    NavigationAction(
-      request: URLRequest(url: WebUri(url)),
-      isForMainFrame: true,
-      isRedirect: isRedirect,
-    ),
-  );
-
-  @override
-  PlatformInAppWebViewWidget createPlatformInAppWebViewWidget(
-    PlatformInAppWebViewWidgetCreationParams params,
-  ) {
-    this.params = params;
-    return _FakeWebViewWidget(params);
-  }
-}
-
-class _FakeWebViewWidget extends PlatformInAppWebViewWidget {
-  _FakeWebViewWidget(super.params) : super.implementation();
-
-  @override
-  Widget build(BuildContext context) => const SizedBox.expand();
-
-  @override
-  T controllerFromPlatform<T>(PlatformInAppWebViewController controller) =>
-      throw UnimplementedError();
-
-  @override
-  void dispose() {}
-}
-
-class _FakeController extends PlatformInAppWebViewController {
-  _FakeController(this._platform)
-    : super.implementation(
-        const PlatformInAppWebViewControllerCreationParams(id: 1),
-      );
-
-  final _FakeWebViewPlatform _platform;
-
-  @override
-  void addJavaScriptHandler({
-    required String handlerName,
-    required JavaScriptHandlerCallback callback,
-  }) {}
-
-  @override
-  Future<void> loadUrl({
-    required URLRequest urlRequest,
-    Uri? iosAllowingReadAccessTo,
-    WebUri? allowingReadAccessTo,
-  }) async {
-    _platform.loadedUrls.add(urlRequest.url.toString());
-  }
-}
-
-class _FakeShareGateway implements IReceiveShareGateway {
-  final StreamController<String> ctrl = StreamController<String>.broadcast();
-
-  @override
-  Stream<String> get incomingUrls => ctrl.stream;
-
-  @override
-  void dispose() => ctrl.close();
-}
+import 'support/fake_browser.dart';
+import 'support/in_process_download_queue.dart';
 
 class _FakeDownloader implements IFileDownloader {
   final List<DownloadRequest> requests = <DownloadRequest>[];
@@ -195,28 +98,35 @@ void main() {
   });
 
   group('BrowserPage shared links', () {
-    late _FakeWebViewPlatform platform;
-    late _FakeShareGateway share;
+    late FakeWebViewPlatform platform;
+    late FakeShareGateway share;
     late _FakeDownloader downloader;
     late _FakeStorage storage;
     late WebViewVideoSniffer sniffer;
+    late InProcessDownloadQueue queue;
 
     Future<void> pumpPage(
       WidgetTester tester, {
       IReceiveShareGateway? gateway,
+      void Function(InProcessDownloadQueue queue)? setUpQueue,
     }) async {
-      platform = _FakeWebViewPlatform();
+      platform = FakeWebViewPlatform();
       InAppWebViewPlatform.instance = platform;
-      share = _FakeShareGateway();
+      share = FakeShareGateway();
       downloader = _FakeDownloader();
       storage = _FakeStorage();
       sniffer = WebViewVideoSniffer();
+      queue = InProcessDownloadQueue(
+        direct: DownloadVideoUseCase(downloader, storage),
+        storage: storage,
+      );
+      setUpQueue?.call(queue);
       await tester.pumpWidget(
         MaterialApp(
           home: BrowserPage(
             detector: sniffer,
             detectUseCase: DetectVideoUseCase(sniffer),
-            downloadUseCase: DownloadVideoUseCase(downloader, storage),
+            downloadQueue: queue,
             receiveShareGateway: gateway ?? share,
           ),
         ),
@@ -694,6 +604,138 @@ void main() {
       storage.gate!.complete();
       await tester.pumpAndSettle();
       expect(find.text('Saving…'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download already running is shown when the page opens', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) => queue.publish(
+          const DownloadSnapshot(
+            jobId: 'old',
+            name: 'running.mp4',
+            phase: DownloadPhase.downloading,
+            progress: 0.42,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('running.mp4'), findsOneWidget);
+      expect(find.text('42%'), findsOneWidget);
+      queue.publish(
+        const DownloadSnapshot(
+          jobId: 'old',
+          name: 'running.mp4',
+          phase: DownloadPhase.merging,
+          waiting: 1,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Merging… · 1 waiting'), findsOneWidget);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a second download can be started while one runs', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      storage.gate = Completer<void>();
+      platform.completeCreation();
+      await platform.request('https://cdn.example.com/one.mp4');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.download));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save').first);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('Saving…'), findsOneWidget);
+      expect(fabScale(tester), 1.0);
+      storage.gate!.complete();
+      await tester.pumpAndSettle();
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download cut short earlier can be retried', (
+      WidgetTester tester,
+    ) async {
+      final DirectDownloadJob job = DirectDownloadJob(
+        id: 'cut',
+        request: DownloadRequest(
+          url: 'https://cdn.example.com/cut.mp4',
+          suggestedFileName: 'cut.mp4',
+          detectedAt: DateTime(2026),
+        ),
+      );
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) =>
+            queue.interrupted = <DownloadJob>[job],
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('cut.mp4 did not finish'), findsOneWidget);
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+
+      expect(downloader.requests.single.url, job.request.url);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a failure from before the app was reopened can be retried', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      queue.publish(
+        DownloadSnapshot(
+          jobId: 'old',
+          name: 'old.mp4',
+          phase: DownloadPhase.failed,
+          message: 'broken',
+          job: DirectDownloadJob(
+            id: 'old',
+            request: DownloadRequest(
+              url: 'https://cdn.example.com/old.mp4',
+              suggestedFileName: 'old.mp4',
+              detectedAt: DateTime(2026),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Download failed: broken'), findsOneWidget);
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(
+        downloader.requests.single.url,
+        'https://cdn.example.com/old.mp4',
+      );
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a download that cannot be queued says why', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        setUpQueue: (InProcessDownloadQueue queue) =>
+            queue.refusal = StateError('Storage permission denied'),
+      );
+      platform.completeCreation();
+      await shareLink(tester, 'https://cdn.example.com/movie.mp4');
+      await tester.pumpAndSettle();
+      await downloadFirst(tester);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(BrowserPage)),
+      ).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Download failed: Storage permission denied'),
+        findsOneWidget,
+      );
       await tearDownPage(tester);
     });
   });
