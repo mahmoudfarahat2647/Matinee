@@ -44,6 +44,13 @@ void main() {
     'ERROR: The read operation timed out': MediaFailure.network,
     'ERROR: [Errno 104] Connection reset by peer': MediaFailure.network,
     'ERROR: [Errno 101] Network is unreachable': MediaFailure.network,
+    // A piece of a split video failed; `\r` is part of what yt-dlp writes.
+    'ERROR: \r[download] Got error: Remote end closed connection without response. Giving up after 10 retries':
+        MediaFailure.network,
+    'ERROR: \r[download] Got error: Downloaded 50000 bytes, expected 100000 bytes. Giving up after 10 retries':
+        MediaFailure.network,
+    "ERROR: [x] a: Unable to download webpage: [Errno 111] Connection refused (caused by TransportError('[Errno 111] Connection refused'))":
+        MediaFailure.network,
     'ERROR: [youtube] a: nsig extraction failed; please report this issue. Confirm you are on the latest version using  yt-dlp -U':
         MediaFailure.engineOutdated,
     'ERROR: unable to download video data: HTTP Error 403: Forbidden':

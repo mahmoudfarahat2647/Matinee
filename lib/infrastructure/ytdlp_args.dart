@@ -56,6 +56,9 @@ class YtDlpArgs {
     // Without it, yt-dlp does not read the page again when the links saved in
     // the info file have expired.
     '--abort-on-error',
+    // yt-dlp otherwise skips the pieces it cannot fetch and still reports
+    // success, which would save a video with parts missing.
+    '--abort-on-unavailable-fragments',
     // Shows FFmpeg's own words, such as those about a full disk.
     '--verbose',
     ..._network(cacheDir),
