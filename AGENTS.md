@@ -27,18 +27,16 @@
 
 ## Setup and commands
 
-Prerequisites (Windows, per `setup_android_minimal.ps1`): JDK 17 (`JAVA_HOME=C:\Android\jdk-17`), Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT=C:\Android\Sdk`, platform-tools + build-tools 34 + `platforms;android-34`), Flutter on PATH. Additionally install `platforms;android-36` (required by the build workaround below):
+### Android builds run only on GitHub Actions
+
+Do not install or run the Android toolchain on the owner's computer: no JDK, Android SDK, Gradle, emulator, `flutter build`, `flutter run` or `setup_android_minimal.ps1`, unless the owner asks for it. This holds for every agent.
+
+To build or try a change on Android, push the branch: `.github/workflows/android.yml` builds it, runs the emulator tests and uploads the APKs as the `downloader-apk` artifact. When a run fails, read its job logs, fix and push again.
+
+Locally, the Flutter SDK is enough:
 
 ```powershell
 flutter pub get
-```
-
-Local development (device or emulator must be attached):
-
-```powershell
-flutter run
-flutter run -v        # verbose
-flutter run --release # signed with the debug key unless the ANDROID_KEYSTORE_* variables are set (see build.gradle.kts)
 ```
 
 Static analysis, format check, tests (all verified working):
@@ -51,16 +49,11 @@ flutter test -v                      # verbose per-test output
 flutter test test/widget_test.dart   # single file
 ```
 
-Build:
-
-```powershell
-flutter build apk --split-per-abi   # preferred: always use this; emits smaller per-ABI APKs
-flutter build apk --release         # single universal APK (larger)
-```
-
 Build workaround (do not remove): `receive_sharing_intent` declares `compileSdk 37`, but Google only publishes a broken `37.0` platform package AGP can't resolve, so `android/app/build.gradle.kts` pins that module to `compileSdk 36` (safe: the plugin uses no API above 33) and the app compiles against 36 (`targetSdk` stays 34). `android/gradle.properties` sets `kotlin.incremental=false` because the Kotlin 2.x incremental compiler crashes when the project (e.g. `D:`) and pub-cache (e.g. `C:`) are on different drives. It also sets `android.r8.proguardAndroidTxt.disallowed=false` because `flutter_inappwebview_android` 1.1.3 uses a ProGuard default that AGP 9 rejects. If the build fails after SDK updates, run `flutter clean`, kill stale `GradleDaemon`/`KotlinCompileDaemon` processes, and retry.
 
-Environment variables: none required by the app (no `.env`, no `--dart-define`). Only the Android toolchain vars above (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`), and `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` for a release build with the fixed key (all four or none).
+Local Android build, only when the owner asks (Windows, per `setup_android_minimal.ps1`): JDK 17 (`JAVA_HOME=C:\Android\jdk-17`), Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT=C:\Android\Sdk`, platform-tools + build-tools 34 + `platforms;android-34` and `platforms;android-36`), then `flutter build apk --split-per-abi` (always split per ABI).
+
+Environment variables: none required by the app (no `.env`, no `--dart-define`). Only the Android toolchain vars (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`), and `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` for a release build with the fixed key (all four or none).
 
 ## Coding conventions
 
@@ -155,7 +148,7 @@ Single-context. See `docs/agents/domain.md` before naming a concept or exploring
 
 ## Definition of done
 
-- Code builds successfully.
+- Code builds successfully in GitHub Actions for the pushed commit.
 - Lint, format, type-check, and tests pass.
 - Documentation and relevant tests are updated.
 - No secrets or unintended files are committed.
