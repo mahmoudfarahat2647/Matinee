@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -351,6 +352,69 @@ void main() {
     expect(freshSchema['version'], 2);
     expect(upgradedSchema['version'], 2);
     expect(upgradedSchema, equals(freshSchema));
+  });
+
+  test('opens again after an earlier version was installed in between', () async {
+    final SqfliteSettingsStore first = SqfliteSettingsStore(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await first.setPreferredQuality(PreferredQuality.good);
+    final Database db = await databaseFactoryFfi.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(singleInstance: true),
+    );
+    // Version 1 of the app writes its own number and leaves the new table.
+    await db.setVersion(1);
+    await db.close();
+
+    final SqfliteSettingsStore again = SqfliteSettingsStore(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    expect(await again.getPreferredQuality(), PreferredQuality.good);
+  });
+
+  test('waits for a busy database while opening it', () async {
+    final SqfliteSettingsStore setup = SqfliteSettingsStore(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await setup.setTheme(AppTheme.light);
+    final Database shared = await databaseFactoryFfi.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(singleInstance: true),
+    );
+    await shared.close();
+
+    // A connection of its own, as another process or isolate would have.
+    final Database other = await databaseFactoryFfi.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    final Completer<void> locked = Completer<void>();
+    final Completer<void> release = Completer<void>();
+    final Future<void> writing = other.transaction((Transaction _) async {
+      locked.complete();
+      await release.future;
+    }, exclusive: true);
+    await locked.future;
+    final Timer timer = Timer(
+      const Duration(milliseconds: 500),
+      release.complete,
+    );
+    addTearDown(() async {
+      timer.cancel();
+      if (!release.isCompleted) release.complete();
+      await writing;
+      await other.close();
+    });
+
+    final SqfliteSettingsStore store = SqfliteSettingsStore(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    expect(await store.getTheme(), AppTheme.light);
   });
 
   test('settings and downloads open the database with identical version and options', () async {

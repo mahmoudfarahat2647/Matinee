@@ -47,29 +47,32 @@ class DownloadsDatabase {
     return _db = opening;
   }
 
-  Future<Database> _open() async => _factory.openDatabase(
-    await _path(),
-    options: OpenDatabaseOptions(
-      version: schemaVersion,
-      singleInstance: true,
-      // Debug builds default to true, which could undo the other engine's work.
-      rollbackActiveTransactionOnOpen: false,
-      onConfigure: (Database db) async {
-        // rawQuery avoids execSQL errors on Android SQLite when PRAGMA returns a row.
-        await withBusyRetry(
-          () => db.rawQuery('PRAGMA busy_timeout = $busyTimeoutMs'),
-        );
-      },
-      onCreate: (Database db, int _) async {
-        await _createDownloadsTable(db);
+  Future<Database> _open() async {
+    final String path = await _path();
+    // Opening reads the version, and may upgrade, while the other engine writes.
+    return withBusyRetry(() => _factory.openDatabase(path, options: _options()));
+  }
+
+  static OpenDatabaseOptions _options() => OpenDatabaseOptions(
+    version: schemaVersion,
+    singleInstance: true,
+    // Debug builds default to true, which could undo the other engine's work.
+    rollbackActiveTransactionOnOpen: false,
+    onConfigure: (Database db) async {
+      // rawQuery avoids execSQL errors on Android SQLite when PRAGMA returns a row.
+      await withBusyRetry(
+        () => db.rawQuery('PRAGMA busy_timeout = $busyTimeoutMs'),
+      );
+    },
+    onCreate: (Database db, int _) async {
+      await _createDownloadsTable(db);
+      await _createSettingsTable(db);
+    },
+    onUpgrade: (Database db, int oldVersion, int _) async {
+      if (oldVersion < 2) {
         await _createSettingsTable(db);
-      },
-      onUpgrade: (Database db, int oldVersion, int _) async {
-        if (oldVersion < 2) {
-          await _createSettingsTable(db);
-        }
-      },
-    ),
+      }
+    },
   );
 
   static Future<void> _createDownloadsTable(Database db) async {
@@ -103,8 +106,10 @@ class DownloadsDatabase {
   }
 
   static Future<void> _createSettingsTable(Database db) async {
+    // An earlier version of the app sets the version back to 1 but leaves this
+    // table, so it can be there already when upgrading again.
     await db.execute('''
-      CREATE TABLE $settingsTable (
+      CREATE TABLE IF NOT EXISTS $settingsTable (
         name TEXT PRIMARY KEY,
         value TEXT NOT NULL
       )
