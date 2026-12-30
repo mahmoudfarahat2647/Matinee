@@ -370,17 +370,31 @@ class WebViewVideoSniffer implements IVideoDetector {
     return kept.isEmpty ? null : kept;
   }
 
+  /// Scheme, host and port, whose digits say nothing about the video.
+  static final RegExp _siteOfUrl = RegExp(
+    r'^[a-z][a-z0-9+.-]*:\/\/[^\/?#]*',
+    caseSensitive: false,
+  );
+
+  /// A quality that is not part of a longer number.
+  ///
+  /// No lookbehind: in [videoScanJs] an old WebView would reject the script.
+  static final RegExp _qualityInUrl = RegExp(
+    r'(^|\D)(2160|1440|1080|720|480|360|240)(?!\d)',
+  );
+
   /// Extracts a quality label from URL patterns like "720p", "1080", etc.
+  ///
+  /// Ignores the site's name and port, and digits inside a longer number.
   ///
   /// Intentional mirror of `qlFromUrl()` in [videoScanJs] below — kept in
   /// both runtimes: JS resolves in-WebView synchronously per DOM node, Dart
   /// is the fallback for intercept/resource/manual URLs that bypass JS.
   static String? qualityLabelFromUrl(String url) {
     final RegExpMatch? m =
-        RegExp(r'(2160|1440|1080|720|480|360|240)p?', caseSensitive: false)
-            .firstMatch(url);
+        _qualityInUrl.firstMatch(url.replaceFirst(_siteOfUrl, ''));
     if (m == null) return null;
-    final String digits = m.group(1)!;
+    final String digits = m.group(2)!;
     return '${digits}p';
   }
 
@@ -426,8 +440,8 @@ function push(obj){
   out.push(obj);
 }
 function qlFromUrl(u){
-  var m=u.match(/(2160|1440|1080|720|480|360|240)p?/i);
-  return m?m[1]+'p':'';
+  var m=u.replace(/^[a-z][a-z0-9+.-]*:\/\/[^\/?#]*/i,'').match(/(^|\D)(2160|1440|1080|720|480|360|240)(?!\d)/i);
+  return m?m[2]+'p':'';
 }
 function kindFromUrl(u){
   if(typeof u!=='string')return 'unknown';
