@@ -3,13 +3,15 @@
 # Compatible with Windows PowerShell 5.1 (built into Windows).
 #
 # What this script does:
-#   1. Checks that keytool (JDK 17+) and GitHub CLI (gh) are ready.
-#   2. Picks a keystore path outside this repository folder.
-#   3. Creates a new PKCS12 signing key (or reuses an existing one).
-#   4. Reads the public SHA-256 certificate fingerprint.
-#   5. Uploads the key and passwords as GitHub Secrets and the fingerprint
-#      as a GitHub Actions Variable (asking before overwriting existing ones).
-#   6. Reminds you to back up the key and password privately and verify CI.
+#   1. Checks that keytool (JDK 17+) and GitHub CLI (gh) are ready, and asks
+#      you to confirm the GitHub repository.
+#   2. Checks what GitHub already has, and asks before replacing any of it.
+#   3. Picks a keystore path outside this repository folder.
+#   4. Creates a new PKCS12 signing key (or reuses an existing one).
+#   5. Tests the key and reads its public SHA-256 certificate fingerprint.
+#   6. Uploads the key and passwords as GitHub Secrets and the fingerprint
+#      as a GitHub Actions Variable.
+#   7. Reminds you to back up the key and password privately and verify CI.
 #
 # Security:
 #   - The keystore stays outside the repository folder.
@@ -48,7 +50,7 @@ function ConvertFrom-SecureStringPlain {
     $bstr = [IntPtr]::Zero
     try {
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
-        return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
     } finally {
         if ($bstr -ne [IntPtr]::Zero) {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
@@ -128,15 +130,69 @@ function Find-KeytoolPath {
     return $null
 }
 
+# Runs a program and returns its exit code, output and error text.
+# Windows PowerShell 5.1 turns redirected error text into a script-stopping
+# error under "Stop", so the preference is relaxed inside this function only.
+function Invoke-Program {
+    param(
+        [string]$Path,
+        [string[]]$Arguments
+    )
+    $ErrorActionPreference = "Continue"
+    $lines = @(& $Path @Arguments 2>&1)
+    $exitCode = $LASTEXITCODE
+    $output = @($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+    $errors = @($lines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+    return [PSCustomObject]@{
+        ExitCode = $exitCode
+        Output   = ($output -join "`n").Trim()
+        Error    = ($errors -join "`n").Trim()
+    }
+}
+
+# Uses the folder of this script, not the folder the terminal is in.
 function Get-RepositoryRoot {
     $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
     if ($gitCmd) {
-        $top = (& $gitCmd.Source rev-parse --show-toplevel 2>$null)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($top)) {
-            return [IO.Path]::GetFullPath($top.Trim())
+        $result = Invoke-Program -Path $gitCmd.Source -Arguments @("-C", $PSScriptRoot, "rev-parse", "--show-toplevel")
+        if ($result.ExitCode -eq 0 -and $result.Output) {
+            return [IO.Path]::GetFullPath($result.Output)
         }
     }
     return [IO.Path]::GetFullPath($PSScriptRoot)
+}
+
+function Get-RepositoryName {
+    param([string]$GhPath)
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        $result = Invoke-Program -Path $GhPath -Arguments @("repo", "view", "--json", "nameWithOwner")
+    } finally {
+        Pop-Location
+    }
+    if ($result.ExitCode -ne 0 -or -not $result.Output) {
+        return $null
+    }
+    return ($result.Output | ConvertFrom-Json).nameWithOwner
+}
+
+# Lists the names of the repository's secrets or variables. Stops when they
+# cannot be read, so existing ones are never replaced without asking.
+function Get-GitHubNames {
+    param(
+        [string]$GhPath,
+        [string]$Repo,
+        [ValidateSet("secret", "variable")]
+        [string]$Kind
+    )
+    $result = Invoke-Program -Path $GhPath -Arguments @($Kind, "list", "--repo", $Repo, "--json", "name")
+    if ($result.ExitCode -ne 0) {
+        throw "Could not read the ${Kind}s of $Repo, so nothing was changed. Check your connection, update GitHub CLI, and make sure your account may manage them. $($result.Error)"
+    }
+    if (-not $result.Output) {
+        return @()
+    }
+    return @($result.Output | ConvertFrom-Json | ForEach-Object { $_.name })
 }
 
 function Test-PathInsideDirectory {
@@ -176,7 +232,14 @@ function Invoke-GhSecretSet {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    # .NET Framework opens the program's input with the console's encoding, and
+    # a UTF-8 console would put an invisible byte-order mark before the secret.
+    $consoleEncoding = [Console]::InputEncoding
+    $hasPreamble = $consoleEncoding.GetPreamble().Length -gt 0
     try {
+        if ($hasPreamble) {
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
         [void]$proc.Start()
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
@@ -194,13 +257,17 @@ function Invoke-GhSecretSet {
         }
     } finally {
         $proc.Dispose()
+        if ($hasPreamble) {
+            [Console]::InputEncoding = $consoleEncoding
+        }
     }
 }
 
-$totalSteps = 6
+$totalSteps = 7
 $keystorePassword = $null
 $keyPassword = $null
 $keystoreBase64 = $null
+$newKeystorePath = $null
 
 try {
     # -------------------------------------------------------------------------
@@ -231,19 +298,14 @@ try {
     Write-Host "GitHub CLI is signed in." -ForegroundColor Green
 
     $repoRoot = Get-RepositoryRoot
-    $repoName = $null
-    try {
-        $repoJson = & $ghPath repo view --json nameWithOwner 2>$null
-        if ($LASTEXITCODE -eq 0 -and $repoJson) {
-            $repoText = ($repoJson -join "`n").Trim()
-            if (-not [string]::IsNullOrWhiteSpace($repoText)) {
-                $repoName = ($repoText | ConvertFrom-Json).nameWithOwner
-            }
+    $repoName = Get-RepositoryName -GhPath $ghPath
+    if ($repoName) {
+        Write-Host "This folder belongs to: $repoName" -ForegroundColor Yellow
+        if (-not (Read-YesNo -Prompt "Store the signing key and its passwords in ${repoName}?" -DefaultYes $false)) {
+            $repoName = $null
         }
-    } catch {
-        $repoName = $null
     }
-    if ([string]::IsNullOrWhiteSpace($repoName)) {
+    if (-not $repoName) {
         $repoName = (Read-Host -Prompt "Enter GitHub repository (owner/repo)").Trim()
     }
     if ($repoName -notmatch '^[^/\s]+/[^/\s]+$') {
@@ -251,12 +313,39 @@ try {
     }
     Write-Host "Target repository: $repoName" -ForegroundColor Green
     Write-Host "Repository folder: $repoRoot" -ForegroundColor DarkGray
+    Write-Next "Check whether GitHub already has a signing key."
+
+    # -------------------------------------------------------------------------
+    # Step 2: Ask before replacing what GitHub already has. This comes before
+    # any change on this computer, so saying no leaves everything as it was.
+    # -------------------------------------------------------------------------
+    Write-Step -Number 2 -Total $totalSteps -Title "Check what GitHub already has"
+
+    $secretsOnGitHub = @(Get-GitHubNames -GhPath $ghPath -Repo $repoName -Kind "secret")
+    $variablesOnGitHub = @(Get-GitHubNames -GhPath $ghPath -Repo $repoName -Kind "variable")
+    $existingItems = @($SecretNames | Where-Object { $secretsOnGitHub -contains $_ } | ForEach-Object { "secret: $_" })
+    if ($variablesOnGitHub -contains $VariableName) {
+        $existingItems += "variable: $VariableName"
+    }
+    if ($existingItems.Count -gt 0) {
+        Write-Host "The following items already exist on ${repoName}:" -ForegroundColor Yellow
+        foreach ($item in $existingItems) {
+            Write-Host "  - $item" -ForegroundColor Yellow
+        }
+        Write-Host "Replacing them with a different key means uninstalling Matinee before its next version." -ForegroundColor Yellow
+        if (-not (Read-YesNo -Prompt "Replace these existing GitHub Secrets/Variables?" -DefaultYes $false)) {
+            Write-Host "Cancelled. Nothing was changed on GitHub or on this computer." -ForegroundColor Yellow
+            exit 0
+        }
+    } else {
+        Write-Host "GitHub has no signing key for $repoName yet." -ForegroundColor Green
+    }
     Write-Next "Choose where to store the signing key file outside the repository folder."
 
     # -------------------------------------------------------------------------
-    # Step 2: Choose keystore location outside the repository
+    # Step 3: Choose keystore location outside the repository
     # -------------------------------------------------------------------------
-    Write-Step -Number 2 -Total $totalSteps -Title "Choose keystore location"
+    Write-Step -Number 3 -Total $totalSteps -Title "Choose keystore location"
 
     $defaultKeystorePath = Join-Path $env:USERPROFILE ".matinee-signing\matinee-release.jks"
     while ($true) {
@@ -282,9 +371,9 @@ try {
     Write-Next "Create a new signing key, or reuse the existing file if one is already there."
 
     # -------------------------------------------------------------------------
-    # Step 3: Create or reuse the signing key
+    # Step 4: Create or reuse the signing key
     # -------------------------------------------------------------------------
-    Write-Step -Number 3 -Total $totalSteps -Title "Create or reuse signing key"
+    Write-Step -Number 4 -Total $totalSteps -Title "Create or reuse signing key"
 
     $aliasInput = (Read-Host -Prompt "Key alias [matinee]").Trim()
     $keyAlias = if ([string]::IsNullOrWhiteSpace($aliasInput)) { "matinee" } else { $aliasInput }
@@ -305,10 +394,6 @@ try {
                 break
             } elseif ($choice -eq "2") {
                 if (Read-YesNo -Prompt "Are you sure you want to REPLACE the existing keystore file?" -DefaultYes $false) {
-                    $backupPath = "$keystorePath.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-                    Copy-Item -LiteralPath $keystorePath -Destination $backupPath -Force
-                    Remove-Item -LiteralPath $keystorePath -Force
-                    Write-Host "Moved old copy to backup: $backupPath" -ForegroundColor Yellow
                     $createNewKey = $true
                     break
                 }
@@ -321,7 +406,12 @@ try {
         }
     }
 
+    $activeKeystorePath = $keystorePath
     if ($createNewKey) {
+        # The new key gets its final name only after it was tested, so a failure
+        # never leaves this computer without the old one.
+        $newKeystorePath = "$keystorePath.new.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        $activeKeystorePath = $newKeystorePath
         Write-Host ""
         Write-Host "Choose a strong keystore password (at least 6 characters; 16+ recommended)." -ForegroundColor Cyan
         Write-Host "Characters will not be shown as you type. Save this password in a password manager." -ForegroundColor DarkGray
@@ -345,9 +435,9 @@ try {
         $env:MATINEE_KEY_PASS = $keyPassword
         try {
             & $keytoolPath -genkeypair `
-                -J-Duser.language=en `
+                '-J-Duser.language=en' `
                 -storetype PKCS12 `
-                -keystore $keystorePath `
+                -keystore $activeKeystorePath `
                 -storepass:env MATINEE_KEYSTORE_PASS `
                 -keypass:env MATINEE_KEY_PASS `
                 -alias $keyAlias `
@@ -372,30 +462,51 @@ try {
         }
         Write-Host "Using existing keystore with alias '$keyAlias'." -ForegroundColor Green
     }
-    Write-Next "Read the public SHA-256 certificate fingerprint from the keystore."
+    Write-Next "Test the key and read its public SHA-256 certificate fingerprint."
 
     # -------------------------------------------------------------------------
-    # Step 4: Read the public SHA-256 certificate fingerprint
+    # Step 5: Test the key and read its public SHA-256 certificate fingerprint
     # -------------------------------------------------------------------------
-    Write-Step -Number 4 -Total $totalSteps -Title "Read certificate SHA-256 fingerprint"
+    Write-Step -Number 5 -Total $totalSteps -Title "Test the key and read its SHA-256 fingerprint"
 
     $env:MATINEE_KEYSTORE_PASS = $keystorePassword
-    $prevEap = $ErrorActionPreference
+    $env:MATINEE_KEY_PASS = $keyPassword
     try {
-        $ErrorActionPreference = "Continue"
-        $listOutput = & $keytoolPath -list -v -J-Duser.language=en -keystore $keystorePath -storepass:env MATINEE_KEYSTORE_PASS -alias $keyAlias 2>&1
-        $listExitCode = $LASTEXITCODE
+        $listResult = Invoke-Program -Path $keytoolPath -Arguments @(
+            "-list", "-v", "-J-Duser.language=en",
+            "-keystore", $activeKeystorePath,
+            "-storepass:env", "MATINEE_KEYSTORE_PASS",
+            "-alias", $keyAlias
+        )
+        if ($listResult.ExitCode -ne 0) {
+            throw "Could not read keystore entry '$keyAlias'. Check your password and alias. GitHub was not changed."
+        }
+        # A certificate request is signed with the private key, so it fails when
+        # the key password is wrong or the alias holds only a certificate.
+        $keyResult = Invoke-Program -Path $keytoolPath -Arguments @(
+            "-certreq", "-J-Duser.language=en",
+            "-keystore", $activeKeystorePath,
+            "-storepass:env", "MATINEE_KEYSTORE_PASS",
+            "-keypass:env", "MATINEE_KEY_PASS",
+            "-alias", $keyAlias
+        )
+        if ($keyResult.ExitCode -ne 0) {
+            throw "Could not use the private key '$keyAlias'. Check the key password and alias. GitHub was not changed."
+        }
     } finally {
-        $ErrorActionPreference = $prevEap
         Remove-Item Env:MATINEE_KEYSTORE_PASS -ErrorAction SilentlyContinue
+        Remove-Item Env:MATINEE_KEY_PASS -ErrorAction SilentlyContinue
     }
-    if ($listExitCode -ne 0) {
-        throw "Could not read keystore entry '$keyAlias'. Check your password and alias."
+    if ("$($keyResult.Output) $($keyResult.Error)" -match 'Ignoring user-specified -keypass') {
+        # keytool ignores a separate key password for PKCS12, but Gradle does not.
+        $keyPassword = $keystorePassword
+        Write-Host "This keystore type has no separate key password; using the keystore password." -ForegroundColor Yellow
     }
+    Write-Host "The key and its passwords work." -ForegroundColor Green
 
     $fingerprint = $null
-    foreach ($line in $listOutput) {
-        if ("$line" -match '^\s*SHA256:\s*([0-9A-Fa-f:]+)\s*$') {
+    foreach ($line in ($listResult.Output -split "`r?`n")) {
+        if ($line -match '^\s*SHA256:\s*([0-9A-Fa-f:]+)\s*$') {
             $fingerprint = ($Matches[1] -replace ':', '').ToLowerInvariant()
             break
         }
@@ -405,73 +516,62 @@ try {
     }
     Write-Host "SHA-256 fingerprint (public, not secret):" -ForegroundColor Green
     Write-Host "  $fingerprint" -ForegroundColor White
-    Write-Next "Check existing GitHub Secrets and Variables, then upload the signing configuration."
+
+    if ($createNewKey) {
+        if (Test-Path -LiteralPath $keystorePath -PathType Leaf) {
+            $backupPath = "$keystorePath.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            Move-Item -LiteralPath $keystorePath -Destination $backupPath
+            Write-Host "Moved the old key to: $backupPath" -ForegroundColor Yellow
+        }
+        Move-Item -LiteralPath $newKeystorePath -Destination $keystorePath
+        Write-Host "Saved the new key to: $keystorePath" -ForegroundColor Green
+    }
+    Write-Next "Upload the signing configuration to GitHub."
 
     # -------------------------------------------------------------------------
-    # Step 5: Check and upload GitHub Secrets and Variable
+    # Step 6: Upload GitHub Secrets and Variable
     # -------------------------------------------------------------------------
-    Write-Step -Number 5 -Total $totalSteps -Title "Upload signing config to GitHub"
-
-    $existingItems = @()
-    $existingSecretsJson = & $ghPath secret list --repo $repoName --json name 2>$null
-    if ($LASTEXITCODE -eq 0 -and $existingSecretsJson) {
-        $existingSecretsText = ($existingSecretsJson -join "`n").Trim()
-        if (-not [string]::IsNullOrWhiteSpace($existingSecretsText)) {
-            $existingSecretNames = @($existingSecretsText | ConvertFrom-Json | ForEach-Object { $_.name })
-            foreach ($name in $SecretNames) {
-                if ($existingSecretNames -contains $name) {
-                    $existingItems += "secret: $name"
-                }
-            }
-        }
-    }
-    $existingVarsJson = & $ghPath variable list --repo $repoName --json name 2>$null
-    if ($LASTEXITCODE -eq 0 -and $existingVarsJson) {
-        $existingVarsText = ($existingVarsJson -join "`n").Trim()
-        if (-not [string]::IsNullOrWhiteSpace($existingVarsText)) {
-            $existingVarNames = @($existingVarsText | ConvertFrom-Json | ForEach-Object { $_.name })
-            if ($existingVarNames -contains $VariableName) {
-                $existingItems += "variable: $VariableName"
-            }
-        }
-    }
-
-    if ($existingItems.Count -gt 0) {
-        Write-Host ""
-        Write-Host "The following items already exist on ${repoName}:" -ForegroundColor Yellow
-        foreach ($item in $existingItems) {
-            Write-Host "  - $item" -ForegroundColor Yellow
-        }
-        if (-not (Read-YesNo -Prompt "Replace these existing GitHub Secrets/Variables?" -DefaultYes $false)) {
-            Write-Host "Cancelled before modifying GitHub. Your local keystore was kept at: $keystorePath" -ForegroundColor Yellow
-            exit 0
-        }
-    }
+    Write-Step -Number 6 -Total $totalSteps -Title "Upload signing config to GitHub"
 
     $keystoreBytes = [IO.File]::ReadAllBytes($keystorePath)
     $keystoreBase64 = [Convert]::ToBase64String($keystoreBytes)
     $keystoreBytes = $null
 
-    Invoke-GhSecretSet -GhPath $ghPath -Repo $repoName -Name "ANDROID_KEYSTORE_BASE64" -Value $keystoreBase64
-    Write-Host "Uploaded secret: ANDROID_KEYSTORE_BASE64" -ForegroundColor Green
-    Invoke-GhSecretSet -GhPath $ghPath -Repo $repoName -Name "ANDROID_KEYSTORE_PASSWORD" -Value $keystorePassword
-    Write-Host "Uploaded secret: ANDROID_KEYSTORE_PASSWORD" -ForegroundColor Green
-    Invoke-GhSecretSet -GhPath $ghPath -Repo $repoName -Name "ANDROID_KEY_ALIAS" -Value $keyAlias
-    Write-Host "Uploaded secret: ANDROID_KEY_ALIAS" -ForegroundColor Green
-    Invoke-GhSecretSet -GhPath $ghPath -Repo $repoName -Name "ANDROID_KEY_PASSWORD" -Value $keyPassword
-    Write-Host "Uploaded secret: ANDROID_KEY_PASSWORD" -ForegroundColor Green
-
-    & $ghPath variable set $VariableName --repo $repoName --body $fingerprint | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set GitHub variable '$VariableName' (exit $LASTEXITCODE)."
+    try {
+        # The fingerprint goes first: until the matching key is there too, the
+        # workflow refuses to publish.
+        $variableResult = Invoke-Program -Path $ghPath -Arguments @("variable", "set", $VariableName, "--repo", $repoName, "--body", $fingerprint)
+        if ($variableResult.ExitCode -ne 0) {
+            throw "Failed to set GitHub variable '$VariableName' (exit $($variableResult.ExitCode)). $($variableResult.Error)"
+        }
+        Write-Host "Uploaded variable: $VariableName" -ForegroundColor Green
+        $secretValues = @{
+            "ANDROID_KEYSTORE_BASE64"   = $keystoreBase64
+            "ANDROID_KEYSTORE_PASSWORD" = $keystorePassword
+            "ANDROID_KEY_ALIAS"         = $keyAlias
+            "ANDROID_KEY_PASSWORD"      = $keyPassword
+        }
+        foreach ($name in $SecretNames) {
+            Invoke-GhSecretSet -GhPath $ghPath -Repo $repoName -Name $name -Value $secretValues[$name]
+            Write-Host "Uploaded secret: $name" -ForegroundColor Green
+        }
+    } catch {
+        Write-Host ""
+        Write-Host "The upload stopped, so GitHub may hold only part of the signing setup." -ForegroundColor Red
+        Write-Host "Releases may fail until it is complete. To finish it:" -ForegroundColor Yellow
+        Write-Host "  1. Fix the problem shown below."
+        Write-Host "  2. Run this script again and choose to reuse the existing key:"
+        Write-Host "       $keystorePath" -ForegroundColor White
+        throw
+    } finally {
+        $secretValues = $null
     }
-    Write-Host "Uploaded variable: $VariableName" -ForegroundColor Green
     Write-Next "Back up your keystore and password privately, then run the Android workflow."
 
     # -------------------------------------------------------------------------
-    # Step 6: Backup reminder and next steps
+    # Step 7: Backup reminder and next steps
     # -------------------------------------------------------------------------
-    Write-Step -Number 6 -Total $totalSteps -Title "Backup reminder and next steps"
+    Write-Step -Number 7 -Total $totalSteps -Title "Backup reminder and next steps"
 
     Write-Host "Done! GitHub Actions is now configured to sign Matinee releases." -ForegroundColor Green
     Write-Host ""
@@ -486,13 +586,17 @@ try {
     Write-Host "     loses access to them and its history)."
     Write-Host ""
     Write-Host "Next step to complete issue #27:" -ForegroundColor Cyan
-    Write-Host "  Start the 'Android' workflow on GitHub Actions (or run: gh workflow run android.yml)"
+    Write-Host "  Start the 'Android' workflow for the main branch, the only one that uses the key"
+    Write-Host "  (on GitHub Actions, or run: gh workflow run android.yml --ref main --repo $repoName)"
     Write-Host "  and confirm it signs the APKs and passes the SHA-256 fingerprint check:"
     Write-Host "    $fingerprint" -ForegroundColor White
 } finally {
     $keystorePassword = $null
     $keyPassword = $null
     $keystoreBase64 = $null
+    if ($newKeystorePath -and (Test-Path -LiteralPath $newKeystorePath)) {
+        Remove-Item -LiteralPath $newKeystorePath -Force
+    }
     Remove-Item Env:MATINEE_KEYSTORE_PASS -ErrorAction SilentlyContinue
     Remove-Item Env:MATINEE_KEY_PASS -ErrorAction SilentlyContinue
 }
