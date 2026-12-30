@@ -5,6 +5,7 @@ ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
 import argparse
+from dataclasses import dataclass
 import functools
 import hashlib
 import http.server
@@ -19,6 +20,13 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from compare_speed_and_size import find_aapt2
+from verify_apk_signature import extract_cert_sha256_digests, find_apksigner
 
 PACKAGE = "io.github.mahmoudfarahat2647.matinee"
 OLD_PACKAGE = "com.example.downloader"
@@ -37,13 +45,27 @@ YTDLP_VERSION = "2026.12.12"
 _rooted = False
 
 
-def adb(*args, check=True):
+@dataclass(frozen=True)
+class ApkInfo:
+    """Identity, version, and signing certificate of an APK."""
+
+    package: str
+    version_code: int
+    version_name: str
+    cert_sha256: str
+
+
+def adb_result(*args, check=True):
     result = subprocess.run(
         ["adb", *args], capture_output=True, text=True, timeout=120
     )
     if check and result.returncode != 0:
         raise RuntimeError(f"adb {args} failed: {result.stdout}{result.stderr}")
-    return result.stdout
+    return result
+
+
+def adb(*args, check=True):
+    return adb_result(*args, check=check).stdout
 
 
 def share(text):
@@ -869,7 +891,335 @@ def assert_recent_apps_label():
     print("ok: recent apps label is Matinee", flush=True)
 
 
-def main(apk, old_apk=None):
+def inspect_apk_info(apk_path):
+    """Reads package, versionCode, versionName, and signing SHA-256 from an APK."""
+    aapt2 = find_aapt2()
+    badging_proc = subprocess.run(
+        [aapt2, "dump", "badging", apk_path],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    badging = badging_proc.stdout
+    pkg_match = re.search(r"^package:\s+name='([^']+)'", badging, re.MULTILINE)
+    if not pkg_match:
+        raise RuntimeError(f"Could not read package name from {apk_path}")
+    vc_match = re.search(r"^package:[^\n]*\bversionCode='(\d+)'", badging, re.MULTILINE)
+    if not vc_match:
+        raise RuntimeError(f"Could not read versionCode from {apk_path}")
+    vn_match = re.search(r"^package:[^\n]*\bversionName='([^']*)'", badging, re.MULTILINE)
+    if not vn_match:
+        raise RuntimeError(f"Could not read versionName from {apk_path}")
+
+    apksigner = find_apksigner()
+    cert_proc = subprocess.run(
+        [apksigner, "verify", "--print-certs", apk_path],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    details = f"{cert_proc.stdout}\n{cert_proc.stderr}".strip()
+    if cert_proc.returncode != 0:
+        raise RuntimeError(f"apksigner verify failed for {apk_path}: {details}")
+    digests = extract_cert_sha256_digests(cert_proc.stdout)
+    if not digests:
+        digests = extract_cert_sha256_digests(cert_proc.stderr)
+    unique_digests = set(digests)
+    if len(unique_digests) != 1:
+        raise RuntimeError(
+            f"Expected 1 distinct signer certificate in {apk_path}, "
+            f"found {len(unique_digests)}:\n{details}"
+        )
+
+    return ApkInfo(
+        package=pkg_match.group(1),
+        version_code=int(vc_match.group(1)),
+        version_name=vn_match.group(1),
+        cert_sha256=digests[0],
+    )
+
+
+def parse_package_info(dumpsys_output):
+    """Returns (version_code, first_install_time) parsed from dumpsys package."""
+    vc_match = re.search(r"^\s*versionCode=(\d+)\b", dumpsys_output, re.MULTILINE)
+    fi_match = re.search(r"^\s*firstInstallTime=(.+?)\s*$", dumpsys_output, re.MULTILINE)
+    version_code = int(vc_match.group(1)) if vc_match else None
+    first_install = fi_match.group(1) if fi_match else None
+    return version_code, first_install
+
+
+def decide_release_update(current, release, *, release_tag=None, no_release=False):
+    """Decides whether to test updating from the latest published release."""
+    label = release_tag or "latest release"
+    if no_release or release is None:
+        return False, "skipped release update check: no published release"
+    if release.package != current.package:
+        return (
+            False,
+            f"skipped release update check from {label}: "
+            f"package id differs ({release.package} != {current.package})",
+        )
+    if release.cert_sha256 != current.cert_sha256:
+        return (
+            False,
+            f"skipped release update check from {label}: "
+            f"signing key differs ({release.cert_sha256} != {current.cert_sha256})",
+        )
+    return (
+        True,
+        f"updating from {label} "
+        f"({release.package} v{release.version_name}, versionCode {release.version_code}) "
+        f"to this build (v{current.version_name}, versionCode {current.version_code})",
+    )
+
+
+def validate_update_pair(current, newer):
+    """Checks that newer can update current in-place with a higher versionCode."""
+    assert newer.package == current.package, (
+        f"update APK package mismatch: {newer.package!r} != {current.package!r}"
+    )
+    assert newer.version_code > current.version_code, (
+        f"update APK versionCode must be higher than current: "
+        f"{newer.version_code} <= {current.version_code}"
+    )
+    assert newer.cert_sha256 == current.cert_sha256, (
+        f"update APK signing key mismatch: {newer.cert_sha256} != {current.cert_sha256}"
+    )
+
+
+def install_without_uninstall(
+    apk_path,
+    package,
+    *,
+    expected_version_code,
+    require_higher_version=True,
+    run_adb=adb_result,
+):
+    """Installs apk_path over an installed package and fails if uninstalled."""
+    before_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
+    before_vc, before_first_install = parse_package_info(before_dump)
+    assert before_vc is not None and before_first_install is not None, (
+        f"{package} is not installed before update"
+    )
+
+    install_proc = run_adb("install", "-r", apk_path, check=False)
+    combined = f"{install_proc.stdout or ''}\n{install_proc.stderr or ''}".strip()
+    if install_proc.returncode != 0 or "Failure [" in combined:
+        raise RuntimeError(
+            f"in-place update failed for {apk_path} (no uninstall allowed): {combined}"
+        )
+
+    after_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
+    after_vc, after_first_install = parse_package_info(after_dump)
+    assert after_vc is not None and after_first_install is not None, (
+        f"{package} is missing after update"
+    )
+    assert after_first_install == before_first_install, (
+        f"{package} firstInstallTime changed ({before_first_install!r} -> "
+        f"{after_first_install!r}); app appears to have been uninstalled"
+    )
+    assert after_vc == expected_version_code, (
+        f"expected {package} versionCode {expected_version_code} after update, "
+        f"got {after_vc}"
+    )
+    if require_higher_version:
+        assert after_vc > before_vc, (
+            f"expected higher versionCode after update: {after_vc} <= {before_vc}"
+        )
+    return before_vc, after_vc
+
+
+def save_direct_video(server, folder, expected, query, label, seen_ids=frozenset()):
+    """Shares a direct video, downloads it, and returns its new history row."""
+
+    def intact_copies():
+        # A second copy gets another name, such as "smoke_clip (1).mp4".
+        return adb(
+            "shell", f"sha256sum {DOWNLOADS}/smoke_clip*.mp4", check=False
+        ).count(expected)
+
+    copies = intact_copies()
+    share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4?{query}")
+    tap(wait_for(f"a video is offered {label}", open_picker))
+    # Before the first download there may be no database to read yet.
+    wait_for(f"the video {label} is saved intact", lambda: intact_copies() > copies)
+    row = wait_for_saved_row(
+        folder,
+        f"the video {label} has a saved history row",
+        lambda r: r["id"] not in seen_ids
+        and (r["file_name"] or "").startswith("smoke_clip"),
+    )
+    assert_row_matches_file(row, folder)
+    return row
+
+
+def assert_history_survived(pre_row, folder, expected):
+    """Checks that the row and file of [pre_row] are still as they were."""
+    post_row = next(
+        (r for r in saved_rows(folder) if r["id"] == pre_row["id"]),
+        None,
+    )
+    assert post_row is not None, f"history row {pre_row['id']} missing after update"
+    preserved_fields = (
+        "state",
+        "file_uri",
+        "file_name",
+        "size_bytes",
+        "page_url",
+        "video_key",
+        "finished_at_ms",
+        "title",
+        "quality_label",
+        "duration_ms",
+        "thumbnail_path",
+    )
+    for field in preserved_fields:
+        assert post_row[field] == pre_row[field], (
+            f"history row field {field} changed after update: "
+            f"{pre_row[field]!r} -> {post_row[field]!r}"
+        )
+    assert_row_matches_file(post_row, folder)
+    saved_path = f"{DOWNLOADS}/{post_row['file_name']}"
+    assert expected in adb("shell", f"sha256sum {shlex.quote(saved_path)}", check=False), (
+        f"saved file changed or missing after update: {saved_path}"
+    )
+
+
+def update_and_check_history(
+    server,
+    folder,
+    new_apk,
+    expected,
+    *,
+    seen_ids=frozenset(),
+    expected_version_code,
+    require_higher_version,
+):
+    """Installs new_apk over the installed app and checks that history survives."""
+    pre_row = save_direct_video(
+        server, folder, expected, "before-update", "before the update", seen_ids
+    )
+    versions = install_without_uninstall(
+        new_apk,
+        PACKAGE,
+        expected_version_code=expected_version_code,
+        require_higher_version=require_higher_version,
+    )
+    reopen()
+    wait_for("the updated app opens", lambda: on_screen("Paste video URL"))
+    # The screen can show before the database is opened and upgraded. A new
+    # download needs the database, so the old row is checked after one.
+    new_row = save_direct_video(
+        server,
+        folder,
+        expected,
+        "after-update",
+        "after the update",
+        {*seen_ids, pre_row["id"]},
+    )
+    assert_history_survived(pre_row, folder, expected)
+    remove_saved_row(new_row)
+    remove_saved_row(pre_row)
+    return versions
+
+
+def check_release_update(server, folder, current_apk, latest_release_meta_path, expected):
+    """Updates from the latest release to current_apk when id and key match.
+
+    Only here do the two builds have different code, so only this check can
+    catch a database upgrade that loses the history. The release is used through
+    its own screens: when those differ from this build's, save_direct_video has
+    to know both.
+    """
+    with open(latest_release_meta_path, encoding="utf-8") as handle:
+        meta = json.load(handle)
+
+    current_info = inspect_apk_info(current_apk)
+    if meta.get("no_release", False):
+        should_run, reason = decide_release_update(
+            current_info, None, no_release=True
+        )
+        print(reason, flush=True)
+        return should_run
+
+    release_tag = meta.get("tag_name")
+    release_apk = meta.get("x86_64_apk")
+    if not release_apk or not os.path.isfile(release_apk):
+        raise RuntimeError(f"latest release APK missing: {release_apk!r}")
+
+    release_info = inspect_apk_info(release_apk)
+    should_run, reason = decide_release_update(
+        current_info, release_info, release_tag=release_tag
+    )
+    print(reason, flush=True)
+    if not should_run:
+        return False
+
+    adb("install", "-r", release_apk)
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS", check=False)
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        current_apk,
+        expected,
+        expected_version_code=current_info.version_code,
+        require_higher_version=False,
+    )
+    # The checks that follow need an app without history.
+    adb("uninstall", PACKAGE)
+    print(
+        f"ok: updated in-place from {release_tag or 'latest release'} "
+        f"(versionCode {before_vc}) to this build (versionCode {after_vc}) "
+        "without uninstall; history row and file survived",
+        flush=True,
+    )
+    return True
+
+
+def check_update_install(
+    server,
+    folder,
+    current_apk,
+    update_apk,
+    expected,
+    kept_thumb=None,
+):
+    """Downloads a video, installs update_apk in-place, and verifies data survives."""
+    current_info = inspect_apk_info(current_apk)
+    update_info = inspect_apk_info(update_apk)
+    validate_update_pair(current_info, update_info)
+
+    if kept_thumb:
+        assert adb(
+            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+        ).strip() == "yes", f"thumbnail missing before update: {kept_thumb}"
+
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        update_apk,
+        expected,
+        seen_ids={row["id"] for row in saved_rows(folder)},
+        expected_version_code=update_info.version_code,
+        require_higher_version=True,
+    )
+
+    if kept_thumb:
+        assert adb(
+            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+        ).strip() == "yes", f"thumbnail missing after update: {kept_thumb}"
+
+    print(
+        f"ok: updated in-place from versionCode {before_vc} to {after_vc} "
+        "without uninstall; history row and file survived",
+        flush=True,
+    )
+
+
+def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
+    if update_apk:
+        validate_update_pair(inspect_apk_info(apk), inspect_apk_info(update_apk))
+
     with tempfile.TemporaryDirectory() as folder:
         clip = os.urandom(8 * 1024 * 1024)
         with open(os.path.join(folder, "smoke_clip.mp4"), "wb") as handle:
@@ -880,8 +1230,13 @@ def main(apk, old_apk=None):
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+        expected = hashlib.sha256(clip).hexdigest()
+
         make_dash_page(folder, server.server_port)
         make_hls_clip(folder)
+
+        if latest_release_meta:
+            check_release_update(server, folder, apk, latest_release_meta, expected)
 
         if old_apk:
             install_alongside_old(apk, old_apk)
@@ -935,7 +1290,6 @@ def main(apk, old_apk=None):
         share(direct_url)
         tap(wait_for("the shared video is offered", open_picker))
 
-        expected = hashlib.sha256(clip).hexdigest()
         wait_for(
             "the video is saved intact to Download/Matinee",
             lambda: expected
@@ -978,6 +1332,11 @@ def main(apk, old_apk=None):
         check_cache_clear(server, folder, expected)
         check_background_downloads(server, folder, expected, kept_thumb)
 
+        if update_apk:
+            check_update_install(
+                server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
+            )
+
         kept = adb("shell", f"cat {existing_file}", check=False)
         assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"
         adb("shell", f"rm -f {existing_file}", check=False)
@@ -1015,12 +1374,25 @@ if __name__ == "__main__":
         "--old-apk",
         help="Optional v1.0.1 APK to install first to check side-by-side install",
     )
+    parser.add_argument(
+        "--update-apk",
+        help="Optional newer-versionCode APK to install over apk without uninstalling",
+    )
+    parser.add_argument(
+        "--latest-release-meta",
+        help="Optional release.json from compare_speed_and_size.py fetch-latest",
+    )
     args = parser.parse_args()
     try:
         if args.link:
             check_link(args.apk, args.link)
         else:
-            main(args.apk, old_apk=args.old_apk)
+            main(
+                args.apk,
+                old_apk=args.old_apk,
+                update_apk=args.update_apk,
+                latest_release_meta=args.latest_release_meta,
+            )
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
