@@ -1,0 +1,300 @@
+import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/presentation/browser/page_videos.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+DownloadRequest _req(
+  String url, {
+  String? title,
+  String? contentType,
+  int? contentLength,
+  String? qualityLabel,
+}) => DownloadRequest(
+  url: url,
+  suggestedFileName: 'video.mp4',
+  detectedAt: DateTime(2026),
+  title: title,
+  contentType: contentType,
+  contentLength: contentLength,
+  qualityLabel: qualityLabel,
+);
+
+void main() {
+  group('PageVideos — page being left', () {
+    test('ignores non-main-frame reports while awaiting a new page', () {
+      final PageVideos videos = PageVideos();
+      videos.recordUrl('https://cdn.example.com/old.mp4');
+      videos.onDetected(_req('https://cdn.example.com/old.mp4'));
+      expect(videos.count, 1);
+
+      videos.beginLink();
+      videos.awaitPage();
+      expect(videos.isEmpty, isTrue);
+
+      videos.recordUrl('https://cdn.example.com/old.mp4');
+      expect(videos.reofferIfKnown('https://cdn.example.com/old.mp4'), isFalse);
+
+      videos.recordUrl('https://cdn.example.com/trailing.mp4');
+      final PageVideoUpdate update = videos.onDetected(
+        _req('https://cdn.example.com/trailing.mp4'),
+      );
+      expect(update.candidateOffered, isFalse);
+      expect(videos.isEmpty, isTrue);
+    });
+
+    test(
+      'late details about an old video do not offer it after navigation',
+      () {
+        const String url = 'https://cdn.example.com/v/12345';
+        final PageVideos videos = PageVideos();
+        videos.recordUrl(url);
+        videos.beginLink();
+        videos.awaitPage();
+        videos.onPageStarted();
+
+        final PageVideoUpdate update = videos.onDetected(
+          _req(url, contentType: 'video/mp4'),
+        );
+        expect(update.candidateOffered, isFalse);
+        expect(videos.isEmpty, isTrue);
+      },
+    );
+
+    test('main-frame redirect to a video is offered once proven', () {
+      const String url = 'https://cdn.example.com/movie.mp4';
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      videos.awaitPage();
+
+      videos.recordUrl(url, isMainFrame: true);
+      expect(videos.onDetected(_req(url)).candidateOffered, isFalse);
+
+      final PageVideoUpdate proven = videos.onDetected(
+        _req(url, contentType: 'video/mp4'),
+      );
+      expect(proven.candidateOffered, isTrue);
+      expect(videos.offered.map((DownloadRequest r) => r.url), <String>[url]);
+    });
+
+    test('fragment navigation stops waiting for a new page', () {
+      const String url = 'https://cdn.example.com/clip.mp4';
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      videos.awaitPage();
+      videos.onFragmentNavigation();
+
+      videos.recordUrl(url);
+      final PageVideoUpdate update = videos.onDetected(_req(url));
+      expect(update.candidateOffered, isTrue);
+      expect(videos.count, 1);
+    });
+
+    test('scan timeout stops waiting for a new page', () {
+      const String url = 'https://cdn.example.com/clip.mp4';
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      videos.awaitPage();
+      videos.onScanTimeout();
+
+      videos.recordUrl(url);
+      final PageVideoUpdate update = videos.onDetected(_req(url));
+      expect(update.candidateOffered, isTrue);
+      expect(videos.count, 1);
+    });
+  });
+
+  group('PageVideos — web page links', () {
+    test('opened direct link probed as text/html opens as a web page', () {
+      const String url = 'https://files.example.com/s/clip.mp4?dl=0';
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      expect(videos.openDirectLink(url), isTrue);
+
+      videos.onDetected(_req(url));
+      expect(videos.count, 1);
+
+      final PageVideoUpdate update = videos.onDetected(
+        _req(url, contentType: 'text/html; charset=utf-8'),
+      );
+      expect(update.openAsWebPageUrl, url);
+      expect(videos.isEmpty, isTrue);
+      expect(videos.openDirectLink(url), isFalse);
+    });
+
+    test('failed direct download only opens the current unprobed link', () {
+      const String url = 'https://files.example.com/s/clip.mp4?dl=0';
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      expect(videos.openDirectLink(url), isTrue);
+      expect(videos.shouldOpenFailedDirectDownloadAsWebPage(url), isTrue);
+      expect(videos.isWebPage(url), isFalse);
+      expect(
+        videos.shouldOpenFailedDirectDownloadAsWebPage(
+          'https://other.example.com/a.mp4',
+        ),
+        isFalse,
+      );
+
+      videos.markAsWebPage(url);
+      expect(videos.shouldOpenFailedDirectDownloadAsWebPage(url), isFalse);
+      expect(videos.isWebPage(url), isTrue);
+    });
+
+    test('page named like a video linking to itself is withdrawn on probe', () {
+      const String url = 'https://files.example.com/scl/clip.mp4?key=1';
+      final PageVideos videos = PageVideos();
+      videos.recordUrl(url, isMainFrame: true);
+      videos.onDetected(_req(url));
+      expect(videos.isEmpty, isTrue);
+
+      videos.onPageStarted();
+      videos.recordUrl(url);
+      expect(videos.reofferIfKnown(url), isTrue);
+      expect(videos.count, 1);
+
+      videos.onDetected(_req(url, contentType: 'text/html'));
+      expect(videos.isEmpty, isTrue);
+    });
+
+    test('link already known to be a page is not offered on opening', () {
+      const String url = 'https://files.example.com/scl/clip.mp4?key=1';
+      final PageVideos videos = PageVideos();
+      videos.onDetected(_req(url, contentType: 'text/html'));
+
+      videos.beginLink();
+      videos.recordUrl(url, isMainFrame: true);
+      expect(videos.reofferIfKnown(url), isFalse);
+      expect(videos.isEmpty, isTrue);
+    });
+
+    test('opened video link becomes offered when the page plays it', () {
+      const String url = 'https://cdn.example.com/movie.mp4';
+      final PageVideos videos = PageVideos();
+      videos.recordUrl(url, isMainFrame: true);
+      videos.onDetected(_req(url));
+      expect(videos.isEmpty, isTrue);
+
+      videos.onPageStarted();
+      videos.recordUrl(url);
+      expect(videos.reofferIfKnown(url), isTrue);
+      expect(videos.count, 1);
+    });
+  });
+
+  group('PageVideos — offered again', () {
+    test('re-opening a known direct video link offers it once', () {
+      const String url = 'https://cdn.example.com/movie.mp4';
+      final PageVideos videos = PageVideos();
+
+      videos.beginLink();
+      expect(videos.openDirectLink(url), isTrue);
+      videos.onDetected(_req(url));
+      expect(videos.count, 1);
+
+      videos.beginLink();
+      expect(videos.isEmpty, isTrue);
+      expect(videos.openDirectLink(url), isTrue);
+      expect(videos.reofferIfKnown(url), isTrue);
+      expect(videos.count, 1);
+      expect(videos.reofferIfKnown(url), isTrue);
+      expect(videos.count, 1);
+    });
+
+    test('revisiting a page re-offers a previously known video', () {
+      const String url = 'https://cdn.example.com/first.mp4';
+      final PageVideos videos = PageVideos();
+
+      videos.beginLink();
+      videos.awaitPage();
+      videos.onPageStarted();
+      videos.recordUrl(url);
+      videos.onDetected(_req(url));
+      expect(videos.count, 1);
+
+      videos.beginLink();
+      videos.awaitPage();
+      expect(videos.isEmpty, isTrue);
+
+      videos.onPageStarted();
+      videos.recordUrl(url);
+      expect(videos.reofferIfKnown(url), isTrue);
+      expect(videos.offered.map((DownloadRequest r) => r.url), <String>[url]);
+    });
+  });
+
+  group('PageVideos — better titles', () {
+    test(
+      'enrichment updates title and metadata in place without reordering',
+      () {
+        const String first = 'https://cdn.example.com/first.mp4';
+        const String second = 'https://cdn.example.com/second.mp4';
+        final PageVideos videos = PageVideos();
+
+        videos.onDetected(_req(first, title: 'Page title'));
+        videos.onDetected(_req(second, title: 'Second clip'));
+        expect(videos.offered.map((DownloadRequest r) => r.title), <String?>[
+          'Page title',
+          'Second clip',
+        ]);
+
+        videos.onDetected(
+          _req(
+            'HTTPS://CDN.EXAMPLE.COM/first.mp4',
+            title: 'Exact clip title',
+            contentLength: 4096,
+            qualityLabel: '720p',
+            contentType: 'video/mp4',
+          ),
+        );
+        expect(videos.count, 2);
+        expect(videos.offered.first.title, 'Exact clip title');
+        expect(videos.offered.first.contentLength, 4096);
+        expect(videos.offered.first.qualityLabel, '720p');
+        expect(videos.offered.last.url, second);
+      },
+    );
+
+    test(
+      'with sniffer, specific title upgrades generic and never downgrades',
+      () async {
+        const String url = 'https://cdn.example.com/clip.mp4';
+        final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
+        final PageVideos videos = PageVideos();
+        final sub = sniffer.detectedVideos.listen(videos.onDetected);
+
+        videos.recordUrl(url);
+        sniffer.handleUrl(
+          url,
+          source: 'dom-scan',
+          title: 'Example Site',
+          isGenericTitle: true,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(videos.offered.single.title, 'Example Site');
+
+        videos.recordUrl(url);
+        sniffer.handleUrl(
+          url,
+          source: 'dom-scan',
+          title: 'My Video',
+          isGenericTitle: false,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(videos.offered.single.title, 'My Video');
+
+        videos.recordUrl(url);
+        sniffer.handleUrl(
+          url,
+          source: 'dom-scan',
+          title: 'Generic Again',
+          isGenericTitle: true,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(videos.offered.single.title, 'My Video');
+
+        await sub.cancel();
+        sniffer.dispose();
+      },
+    );
+  });
+}
