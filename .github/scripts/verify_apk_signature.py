@@ -18,7 +18,7 @@ import sys
 
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_RE = re.compile(
-    r"^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$",
+    r"^\s*(?:V\d+(?:\.\d+)?\s+)?Signer\b.*?certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$",
     re.MULTILINE,
 )
 
@@ -78,14 +78,19 @@ def verify_apk(apk_path: str, expected: str, apksigner: str) -> str:
         text=True,
         timeout=120,
     )
+    details = (result.stdout + "\n" + result.stderr).strip()
     if result.returncode != 0:
-        details = (result.stdout + "\n" + result.stderr).strip()
         raise RuntimeError(f"apksigner verify failed for {apk_path}: {details}")
 
     digests = extract_cert_sha256_digests(result.stdout)
-    if len(digests) != 1:
+    if not digests:
+        digests = extract_cert_sha256_digests(result.stderr)
+    unique_digests = set(digests)
+    if len(unique_digests) != 1:
         raise RuntimeError(
-            f"Expected exactly 1 signer certificate in {apk_path}, found {len(digests)}"
+            f"Expected exactly 1 distinct signer certificate in {apk_path}, "
+            f"found {len(unique_digests)} (raw digests: {len(digests)}). "
+            f"apksigner output:\n{details}"
         )
 
     actual = digests[0]

@@ -104,6 +104,15 @@ class VerifyApkSignatureTest(unittest.TestCase):
                 code = verifier.main(["--expected", _DIGEST_A, apk])
             self.assertEqual(code, 1)
 
+    def test_extract_handles_modern_apksigner_formats_and_ignores_source_stamp(self) -> None:
+        output = (
+            f"V3 Signer #1 certificate SHA-256 digest: {_DIGEST_A}\n"
+            f"Signer (minSdkVersion=24, maxSdkVersion=2147483647) certificate SHA-256 digest: {_DIGEST_A}\n"
+            f"Source Stamp Signer certificate SHA-256 digest: {_DIGEST_B}\n"
+        )
+        digests = verifier.extract_cert_sha256_digests(output)
+        self.assertEqual(digests, [_DIGEST_A, _DIGEST_A])
+
     def test_main_fails_when_apk_missing(self) -> None:
         with mock.patch.object(verifier, "find_apksigner", return_value="/bin/apksigner"):
             code = verifier.main(["--expected", _DIGEST_A, "/nonexistent/app.apk"])
