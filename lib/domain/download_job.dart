@@ -13,6 +13,7 @@ sealed class DownloadJob {
           request: DownloadRequest.fromJson(
             json['request'] as Map<String, dynamic>,
           ),
+          pageUrl: json['pageUrl'] as String?,
         ),
         'media' => MediaDownloadJob(
           id: json['id'] as String,
@@ -21,6 +22,10 @@ sealed class DownloadJob {
           infoFilePath: json['infoFilePath'] as String,
           formatSelector: json['formatSelector'] as String,
           kind: MediaOptionKind.values.byName(json['kind'] as String),
+          videoKey: json['videoKey'] as String?,
+          thumbnailUrl: json['thumbnailUrl'] as String?,
+          durationMs: json['durationMs'] as int?,
+          qualityLabel: json['qualityLabel'] as String?,
         ),
         final Object? type => throw FormatException('Unknown job type: $type'),
       };
@@ -31,6 +36,9 @@ sealed class DownloadJob {
   /// Name shown while downloading.
   String get displayName;
 
+  /// Title under which the download is remembered.
+  String get title;
+
   /// Returns a JSON form for [DownloadJob.fromJson].
   Map<String, Object?> toJson();
 }
@@ -38,19 +46,33 @@ sealed class DownloadJob {
 /// A video address found by the in-app browser.
 class DirectDownloadJob extends DownloadJob {
   /// Creates a job for [request].
-  const DirectDownloadJob({required super.id, required this.request});
+  const DirectDownloadJob({
+    required super.id,
+    required this.request,
+    this.pageUrl,
+  });
 
   /// What to fetch.
   final DownloadRequest request;
 
+  /// Address of the page where the video was found, when known.
+  final String? pageUrl;
+
   @override
   String get displayName => request.suggestedFileName;
+
+  @override
+  String get title {
+    final String title = request.title?.trim() ?? '';
+    return title.isEmpty ? request.suggestedFileName : title;
+  }
 
   @override
   Map<String, Object?> toJson() => <String, Object?>{
     'type': 'direct',
     'id': id,
     'request': request.toJson(),
+    'pageUrl': ?pageUrl,
   };
 }
 
@@ -64,9 +86,14 @@ class MediaDownloadJob extends DownloadJob {
     required this.infoFilePath,
     required this.formatSelector,
     required this.kind,
+    this.videoKey,
+    this.thumbnailUrl,
+    this.durationMs,
+    this.qualityLabel,
   });
 
   /// Title of the video, which becomes the file name.
+  @override
   final String title;
 
   /// See [MediaInfo.pageUrl].
@@ -81,6 +108,18 @@ class MediaDownloadJob extends DownloadJob {
   /// Whether to keep only the sound.
   final MediaOptionKind kind;
 
+  /// See [MediaInfo.videoKey].
+  final String? videoKey;
+
+  /// See [MediaInfo.thumbnailUrl].
+  final String? thumbnailUrl;
+
+  /// Playing time in milliseconds, when known.
+  final int? durationMs;
+
+  /// See [MediaOption.quality].
+  final String? qualityLabel;
+
   @override
   String get displayName => title;
 
@@ -93,5 +132,9 @@ class MediaDownloadJob extends DownloadJob {
     'infoFilePath': infoFilePath,
     'formatSelector': formatSelector,
     'kind': kind.name,
+    'videoKey': ?videoKey,
+    'thumbnailUrl': ?thumbnailUrl,
+    'durationMs': ?durationMs,
+    'qualityLabel': ?qualityLabel,
   };
 }

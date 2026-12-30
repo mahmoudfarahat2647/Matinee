@@ -27,6 +27,7 @@ abstract class IMediaDownloader {
   /// Ends the running download, which throws [MediaFailure.cancelled].
   void cancel();
 
-  /// Removes the files [job] left behind.
+  /// Removes the files [job] left behind, with its info file unless
+  /// [MediaDownloadJob.infoFilePath] is empty.
   Future<void> discard(MediaDownloadJob job);
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
@@ -47,9 +48,12 @@ class _FakeStorage implements IStorageGateway {
   Completer<void>? gate;
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async {
     await gate?.future;
-    return '/Download/$fileName';
+    return SavedFile(uri: '/Download/$fileName', fileName: fileName);
   }
 }
 
@@ -250,6 +254,29 @@ void main() {
         downloader.requests.single.url,
         'https://cdn.example.com/movie.mp4',
       );
+      final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
+      expect(job.pageUrl, 'https://cdn.example.com/movie.mp4');
+      await tearDownPage(tester);
+    });
+
+    testWidgets('browser page video stores its page URL and cleaned identity', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, 'https://site.example.com/watch/42');
+      platform.showPage('https://site.example.com/watch/42');
+      await platform.request(
+        'HTTPS://CDN.Example.COM/Videos/clip.mp4?token=abc',
+      );
+      await tester.pumpAndSettle();
+      await downloadFirst(tester);
+
+      final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
+      expect(job.pageUrl, 'https://site.example.com/watch/42');
+      final DownloadRecord row = (await queue.store.get(job.id))!;
+      expect(row.pageUrl, 'https://site.example.com/watch/42');
+      expect(row.videoKey, 'https://cdn.example.com/Videos/clip.mp4?token=abc');
       await tearDownPage(tester);
     });
 
@@ -660,7 +687,7 @@ void main() {
       await tearDownPage(tester);
     });
 
-    testWidgets('a download cut short earlier can be retried', (
+    testWidgets('an unseen failure from earlier can be retried', (
       WidgetTester tester,
     ) async {
       final DirectDownloadJob job = DirectDownloadJob(
@@ -674,10 +701,21 @@ void main() {
       await pumpPage(
         tester,
         setUpQueue: (InProcessDownloadQueue queue) =>
-            queue.interrupted = <DownloadJob>[job],
+            queue.unseenFailures = <DownloadRecord>[
+              DownloadRecord(
+                id: job.id,
+                state: DownloadState.failed,
+                position: 1,
+                title: job.displayName,
+                job: job,
+                failureReason: 'timeout',
+                failureUnseen: true,
+              ),
+            ],
       );
       await tester.pumpAndSettle();
-      expect(find.text('cut.mp4 did not finish'), findsOneWidget);
+      expect(queue.resumeCalls, 1);
+      expect(find.text('Download failed: timeout'), findsOneWidget);
       await tester.tap(find.text('Retry'));
       await tester.pumpAndSettle();
 

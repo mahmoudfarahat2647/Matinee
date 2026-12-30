@@ -6,9 +6,9 @@ import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
-import 'package:downloader/infrastructure/pending_job_store.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
+import 'package:downloader/infrastructure/sqflite_download_store.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
 import 'package:downloader/infrastructure/ytdlp_process.dart';
@@ -25,14 +25,18 @@ void main() {
   final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
   final DetectVideoUseCase detectUseCase = DetectVideoUseCase(sniffer);
   final ReceiveShareGateway receiveShareGateway = ReceiveShareGateway();
+  final SqfliteDownloadStore downloadStore = SqfliteDownloadStore();
 
   runApp(VideoDownloaderApp(
     detector: sniffer,
     detectUseCase: detectUseCase,
-    downloadQueue: ServiceDownloadQueue(PendingJobStore()),
+    downloadQueue: ServiceDownloadQueue(downloadStore),
     receiveShareGateway: receiveShareGateway,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
-    mediaExtractor: YtDlpMediaExtractor(ChannelYtDlpProcess()),
+    mediaExtractor: YtDlpMediaExtractor(
+      ChannelYtDlpProcess(),
+      store: downloadStore,
+    ),
   ));
 }
 
@@ -68,7 +72,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Video Downloader',
+      title: 'Matinee',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
         useMaterial3: true,

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
@@ -30,7 +31,7 @@ void main() {
   late bool running;
   late bool storageGranted;
   late int notificationRequests;
-  late MemoryJobStore store;
+  late MemoryDownloadStore store;
   late ServiceDownloadQueue queue;
 
   setUp(() {
@@ -38,7 +39,7 @@ void main() {
     running = false;
     storageGranted = true;
     notificationRequests = 0;
-    store = MemoryJobStore();
+    store = MemoryDownloadStore();
     messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
       calls.add(call);
       return call.method == 'isRunning' ? running : null;
@@ -54,7 +55,7 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-  test('enqueue sends the job, even when notifications are refused', () async {
+  test('enqueue sends the job without writing the store itself', () async {
     await queue.enqueue(_job);
     await pumpEventQueue();
     expect(calls.single.method, 'enqueue');
@@ -62,6 +63,7 @@ void main() {
         calls.single.arguments as Map<Object?, Object?>;
     expect(jsonDecode(sent['job']! as String), _job.toJson());
     expect(notificationRequests, 1);
+    expect(store.events, isEmpty);
   });
 
   test('without storage access nothing is queued', () async {
@@ -79,10 +81,45 @@ void main() {
     expect(calls, isEmpty);
   });
 
-  test('cancel names the job', () async {
-    await queue.cancel('7');
-    expect(calls.single.method, 'cancel');
-    expect(calls.single.arguments, <String, Object?>{'id': '7'});
+  test('cancel while running sends a command and never touches the store', () async {
+    await store.addWaiting(_job);
+    store.events.clear();
+    running = true;
+
+    await queue.cancel(_job.id);
+    expect(calls.map((MethodCall c) => c.method), <String>[
+      'isRunning',
+      'cancel',
+    ]);
+    expect(calls.last.arguments, <String, Object?>{'id': _job.id});
+    expect(store.events, isEmpty);
+    expect(await store.get(_job.id), isNotNull);
+  });
+
+  test('cancel while stopped deletes the row expecting its state', () async {
+    await store.addWaiting(_job);
+    store.events.clear();
+    running = false;
+
+    await queue.cancel(_job.id);
+    expect(calls.map((MethodCall c) => c.method), <String>['isRunning']);
+    expect(store.events, <String>['delete:1:waiting']);
+    expect(await store.get(_job.id), isNull);
+  });
+
+  test('cancel while stopped also removes an interrupted running row', () async {
+    await store.addWaiting(_job);
+    await store.transition(
+      jobId: _job.id,
+      from: DownloadState.waiting,
+      to: DownloadState.running,
+    );
+    store.events.clear();
+    running = false;
+
+    await queue.cancel(_job.id);
+    expect(store.events, <String>['delete:1:waiting', 'delete:1:running']);
+    expect(await store.get(_job.id), isNull);
   });
 
   test('events become snapshots', () async {
@@ -102,13 +139,46 @@ void main() {
     messenger.setMockStreamHandler(events, null);
   });
 
-  test('unfinished jobs are handed out once, when nothing runs', () async {
-    store.jobs = <DownloadJob>[_job];
+  test('resumeUnfinished starts the service only when stopped with unfinished rows', () async {
+    // Nothing unfinished: do not start the service.
+    await queue.resumeUnfinished();
+    expect(calls.map((MethodCall c) => c.method), <String>['isRunning']);
+
+    // Unfinished row while running: do not call resume.
+    calls.clear();
+    await store.addWaiting(_job);
     running = true;
-    expect(await queue.takeInterrupted(), isEmpty);
-    expect(store.jobs, hasLength(1));
+    await queue.resumeUnfinished();
+    expect(calls.map((MethodCall c) => c.method), <String>['isRunning']);
+
+    // Unfinished row while stopped: start the service.
+    calls.clear();
     running = false;
-    expect((await queue.takeInterrupted()).single.id, '1');
-    expect(await queue.takeInterrupted(), isEmpty);
+    await queue.resumeUnfinished();
+    expect(calls.map((MethodCall c) => c.method), <String>[
+      'isRunning',
+      'resume',
+    ]);
+  });
+
+  test('takeUnseenFailures hands unseen failed rows out once', () async {
+    await store.addWaiting(_job);
+    await store.transition(
+      jobId: _job.id,
+      from: DownloadState.waiting,
+      to: DownloadState.running,
+    );
+    await store.transition(
+      jobId: _job.id,
+      from: DownloadState.running,
+      to: DownloadState.failed,
+      failureReason: 'timeout',
+      failureUnseen: true,
+    );
+
+    final List<DownloadRecord> taken = await queue.takeUnseenFailures();
+    expect(taken.single.id, '1');
+    expect(taken.single.failureReason, 'timeout');
+    expect(await queue.takeUnseenFailures(), isEmpty);
   });
 }

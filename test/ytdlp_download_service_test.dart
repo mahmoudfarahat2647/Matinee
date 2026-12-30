@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:downloader/domain/download_job.dart';
@@ -19,8 +20,60 @@ Matcher _fails(MediaFailure failure) => throwsA(
   ),
 );
 
+/// Notes the names of files deleted through [File], and can refuse one.
+base class _RecordedDeletes extends IOOverrides {
+  _RecordedDeletes(this.deleted, {this.refuse});
+
+  final List<String> deleted;
+  final String? refuse;
+
+  @override
+  File createFile(String path) => _RecordedFile(super.createFile(path), this);
+}
+
+class _RecordedFile extends Fake implements File {
+  _RecordedFile(this._file, this._log);
+
+  final File _file;
+  final _RecordedDeletes _log;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) =>
+      _file.readAsString(encoding: encoding);
+
+  @override
+  void writeAsStringSync(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) => _file.writeAsStringSync(
+    contents,
+    mode: mode,
+    encoding: encoding,
+    flush: flush,
+  );
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) {
+    final String name = path.split('/').last;
+    if (name == _log.refuse) {
+      throw FileSystemException('Deletion failed', path);
+    }
+    _log.deleted.add(name);
+    return _file.delete(recursive: recursive);
+  }
+}
+
 void main() {
   late Directory cache;
+  late Directory files;
   late File info;
   late FakeYtDlpProcess process;
   late YtDlpDownloadService service;
@@ -29,16 +82,17 @@ void main() {
   MediaDownloadJob job({
     MediaOptionKind kind = MediaOptionKind.video,
     String selector = '137+140/b',
+    String? infoPath,
   }) => MediaDownloadJob(
     id: 'j1',
     title: 't',
     pageUrl: 'https://v.example.com/a',
-    infoFilePath: info.path,
+    infoFilePath: infoPath ?? info.path,
     formatSelector: selector,
     kind: kind,
   );
 
-  Directory folder() => Directory('${cache.path}/media/j1');
+  Directory folder() => Directory('${files.path}/media/j1');
 
   void produce(String name) =>
       File('${folder().path}/$name').writeAsStringSync('x');
@@ -50,17 +104,25 @@ void main() {
       seen.map((MediaProgress p) => p.fraction).toList();
 
   setUp(() {
-    cache = Directory.systemTemp.createTempSync('ytdl');
-    info = File('${cache.path}/info.json')..writeAsStringSync('{}');
+    cache = Directory.systemTemp.createTempSync('ytdl_cache');
+    files = Directory.systemTemp.createTempSync('ytdl_files');
+    info = File('${files.path}/info.json')..writeAsStringSync('{}');
     process = FakeYtDlpProcess()
       ..onRun = (_, _) {
         produce('media.mp4');
         return FakeYtDlpProcess.ok('');
       };
-    service = YtDlpDownloadService(process, cacheDir: () async => cache);
+    service = YtDlpDownloadService(
+      process,
+      cacheDir: () async => cache,
+      filesDir: () async => files,
+    );
     seen = <MediaProgress>[];
   });
-  tearDown(() => cache.deleteSync(recursive: true));
+  tearDown(() {
+    cache.deleteSync(recursive: true);
+    files.deleteSync(recursive: true);
+  });
 
   group('command', () {
     List<String> common() => <String>[
@@ -200,6 +262,22 @@ void main() {
     expect(folder().existsSync(), isFalse);
   });
 
+  test('discard deletes the info file inside media dir only', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    folder().createSync(recursive: true);
+    produce('media.mp4.part');
+    await service.discard(job(infoPath: mediaInfo.path));
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isFalse);
+
+    folder().createSync(recursive: true);
+    await service.discard(job(infoPath: info.path));
+    expect(folder().existsSync(), isFalse);
+    expect(info.existsSync(), isTrue);
+  });
+
   test('a full disk is reported and the partial files are removed', () async {
     process.onRun = (_, _) {
       produce('media.mp4.part');
@@ -209,6 +287,43 @@ void main() {
     };
     await expectLater(download(job()), _fails(MediaFailure.noSpace));
     expect(folder().existsSync(), isFalse);
+  });
+
+  test('a full disk keeps the info file for a retry', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    process.onRun = (_, _) => FakeYtDlpProcess.failed(
+      'ERROR: unable to write data: [Errno 28] No space left on device',
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+
+    process.onRun = (_, _) => throw const FileSystemException(
+      'write',
+      '',
+      OSError('No space left on device', 28),
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+  });
+
+  test('discard without an info file deletes only the folder', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    folder().createSync(recursive: true);
+    await service.discard(job(infoPath: ''));
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
   });
 
   test('a disk that fills up while merging is recognised', () async {
@@ -236,5 +351,114 @@ void main() {
     await done;
     expect(process.cancels, 1);
     expect(folder().existsSync(), isFalse);
+  });
+
+  group('sound left by a cut conversion', () {
+    late bool m4aAtStart;
+    late bool sourceAtStart;
+
+    Future<void> resume(MediaOptionKind kind, List<String> files) async {
+      folder().createSync(recursive: true);
+      files.forEach(produce);
+      process.onRun = (_, _) {
+        m4aAtStart = File('${folder().path}/media.m4a').existsSync();
+        sourceAtStart = files
+            .where((String name) => name != 'media.m4a')
+            .every((String name) => File('${folder().path}/$name').existsSync());
+        produce('media.m4a');
+        return FakeYtDlpProcess.ok('');
+      };
+      await download(job(kind: kind));
+    }
+
+    test('is deleted while the downloaded sound is still there', () async {
+      for (final String source in <String>['media.webm', 'media.mp4']) {
+        await resume(MediaOptionKind.audio, <String>[source, 'media.m4a']);
+        expect(m4aAtStart, isFalse, reason: source);
+        expect(sourceAtStart, isTrue, reason: source);
+        folder().deleteSync(recursive: true);
+      }
+    });
+
+    test('is kept when it is the only file, so it is complete', () async {
+      await resume(MediaOptionKind.audio, <String>['media.m4a']);
+      expect(m4aAtStart, isTrue);
+    });
+
+    test('is not looked for in a video download', () async {
+      await resume(MediaOptionKind.video, <String>['media.webm', 'media.m4a']);
+      expect(m4aAtStart, isTrue);
+    });
+  });
+
+  group('damaged .ytdl cleanup', () {
+    test('deletes the .ytdl last, so a cut cleanup starts over', () async {
+      folder().createSync(recursive: true);
+      produce('media.f137.mp4.part');
+      produce('media.f137.mp4.part-Frag3');
+      produce('media.f137.mp4.ytdl');
+      final List<String> deleted = <String>[];
+      await IOOverrides.runWithIOOverrides(
+        () => download(job()),
+        _RecordedDeletes(deleted),
+      );
+      expect(deleted, hasLength(3));
+      expect(deleted.last, 'media.f137.mp4.ytdl');
+    });
+
+    test('does not run yt-dlp when a part file cannot be deleted', () async {
+      folder().createSync(recursive: true);
+      produce('media.f137.mp4.part');
+      produce('media.f137.mp4.ytdl');
+      await IOOverrides.runWithIOOverrides(
+        () => expectLater(download(job()), _fails(MediaFailure.unknown)),
+        _RecordedDeletes(<String>[], refuse: 'media.f137.mp4.part'),
+      );
+      expect(process.commands, isEmpty);
+      expect(
+        File('${folder().path}/media.f137.mp4.ytdl').existsSync(),
+        isTrue,
+      );
+    });
+
+    for (final (String label, String content) in <(String, String)>[
+      ('truncated json', '{"downloader":{"current_fragment":'),
+      ('empty file', ''),
+      ('non-object json', '[]'),
+      ('missing downloader key', '{}'),
+      ('missing fragment index', '{"downloader":{"current_fragment":{}}}'),
+      ('non-numeric index', '{"downloader":{"current_fragment":{"index":"x"}}}'),
+    ]) {
+      test('deletes $label and matching part files before running', () async {
+        folder().createSync(recursive: true);
+        final File badYtdl = File('${folder().path}/media.f137.mp4.ytdl')
+          ..writeAsStringSync(content);
+        final File badPart = File('${folder().path}/media.f137.mp4.part')
+          ..writeAsStringSync('half');
+        final File badFrag = File('${folder().path}/media.f137.mp4.part-Frag3')
+          ..writeAsStringSync('frag');
+        final File goodYtdl = File('${folder().path}/media.f140.m4a.ytdl')
+          ..writeAsStringSync(
+            '{"downloader":{"current_fragment":{"index":2},"fragment_count":5}}',
+          );
+        final File goodPart = File('${folder().path}/media.f140.m4a.part')
+          ..writeAsStringSync('ok');
+
+        bool badDeletedBeforeRun = false;
+        bool goodKeptBeforeRun = false;
+        process.onRun = (_, _) {
+          badDeletedBeforeRun = !badYtdl.existsSync() &&
+              !badPart.existsSync() &&
+              !badFrag.existsSync();
+          goodKeptBeforeRun = goodYtdl.existsSync() && goodPart.existsSync();
+          produce('media.mp4');
+          return FakeYtDlpProcess.ok('');
+        };
+
+        expect(await download(job()), '${folder().path}/media.mp4');
+        expect(badDeletedBeforeRun, isTrue);
+        expect(goodKeptBeforeRun, isTrue);
+      });
+    }
   });
 }

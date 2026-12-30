@@ -9,6 +9,8 @@ enum MediaOptionKind {
 
 /// One quality of a video that can be downloaded.
 class MediaOption {
+  static final RegExp _quality = RegExp(r'^\d+p\d*$');
+
   /// Creates an option.
   const MediaOption({
     required this.kind,
@@ -23,6 +25,12 @@ class MediaOption {
 
   /// Quality as shown to the user, such as `1080p60` or `Audio only`.
   final String label;
+
+  /// [label] when it is a quality such as `1080p60`.
+  ///
+  /// Null for sound, and for a video that the site only names in its own way.
+  String? get quality =>
+      kind == MediaOptionKind.video && _quality.hasMatch(label) ? label : null;
 
   /// Expected file type in capitals, such as `MP4`.
   final String container;
@@ -42,6 +50,7 @@ class MediaInfo {
     required this.pageUrl,
     required this.infoFilePath,
     required this.options,
+    this.videoKey,
     this.thumbnailUrl,
     this.duration,
   });
@@ -58,6 +67,9 @@ class MediaInfo {
 
   /// Available qualities, best first; never empty.
   final List<MediaOption> options;
+
+  /// Video identity from the engine (lowercased extractor key + video id).
+  final String? videoKey;
 
   /// Address of a preview picture.
   final String? thumbnailUrl;

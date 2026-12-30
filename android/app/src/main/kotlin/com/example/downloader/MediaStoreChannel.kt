@@ -9,14 +9,14 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 
-/** Saves finished downloads for one Flutter engine. */
+/** Saves finished downloads and thumbnails for one Flutter engine. */
 class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
     MethodChannel.MethodCallHandler {
 
     private val appContext = context.applicationContext
     private val channel = MethodChannel(messenger, "com.example.downloader/mediastore")
 
-    /** Copies finished downloads off the main thread, one at a time. */
+    /** Copies finished downloads and builds thumbnails off the main thread. */
     private val saveExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -37,6 +37,7 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "saveToDownloads" -> save(call, result)
+            "saveThumbnail" -> saveThumbnail(call, result)
             "getSdkVersion" -> result.success(Build.VERSION.SDK_INT)
             else -> result.notImplemented()
         }
@@ -52,12 +53,42 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
         }
         saveExecutor.execute {
             try {
-                val savedUri =
+                val saved =
                     MediaStoreHelper.saveToDownloads(appContext, tempPath, fileName, mimeType)
-                post { result.success(savedUri) }
+                post {
+                    result.success(
+                        mapOf(
+                            "uri" to saved.uri,
+                            "fileName" to saved.fileName,
+                            "sizeBytes" to saved.sizeBytes,
+                            "mimeType" to saved.mimeType
+                        )
+                    )
+                }
             } catch (e: Exception) {
                 post { result.error("SAVE_FAILED", e.message, null) }
             }
+        }
+    }
+
+    private fun saveThumbnail(call: MethodCall, result: MethodChannel.Result) {
+        val jobId = call.argument<String>("jobId")
+        val savedUri = call.argument<String>("savedUri")
+        val mimeType = call.argument<String>("mimeType")
+        val thumbnailUrl = call.argument<String>("thumbnailUrl")
+        if (jobId.isNullOrBlank() || savedUri.isNullOrBlank()) {
+            result.success(null)
+            return
+        }
+        saveExecutor.execute {
+            val path = MediaStoreHelper.saveThumbnail(
+                appContext,
+                jobId,
+                savedUri,
+                mimeType,
+                thumbnailUrl
+            )
+            post { result.success(path) }
         }
     }
 

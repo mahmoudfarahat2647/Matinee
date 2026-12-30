@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
@@ -46,18 +47,123 @@ class _FakeDirect implements IFileDownloader {
   void cancel() => fail('Download cancelled');
 }
 
+/// yt-dlp double that ends only when the test says so, even after a cancel.
+class _SlowToStop implements IMediaDownloader {
+  final Completer<String> stopped = Completer<String>();
+  final List<String> discarded = <String>[];
+
+  @override
+  Future<String> download(
+    MediaDownloadJob job, {
+    required void Function(MediaProgress progress) onProgress,
+  }) => stopped.future;
+
+  @override
+  void cancel() {}
+
+  @override
+  Future<void> discard(MediaDownloadJob job) async => discarded.add(job.id);
+}
+
 class _FakeStorage implements IStorageGateway {
   final List<String> saved = <String>[];
   Completer<void>? gate;
   Object? error;
+  SavedFile Function(String tempFilePath, String fileName)? result;
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async {
     await gate?.future;
     final Object? failure = error;
     if (failure != null) throw failure;
     saved.add('$tempFilePath -> $fileName');
-    return '/Download/$fileName';
+    return result?.call(tempFilePath, fileName) ??
+        SavedFile(
+          uri: '/Download/$fileName',
+          fileName: fileName,
+          sizeBytes: 1024,
+        );
+  }
+}
+
+/// What SQLite answers through sqflite when the phone is full.
+final Exception _diskFull = Exception(
+  'DatabaseException(database or disk is full (code 13 SQLITE_FULL)) '
+  "sql 'INSERT INTO downloads'",
+);
+
+/// Store that can hold a call open to test races, or refuse to write.
+class _GatedStore extends MemoryDownloadStore {
+  Completer<void>? addGate;
+  Completer<void>? transitionGate;
+
+  /// Thrown by [addWaiting] while set.
+  Object? addError;
+
+  /// How many of the next changes to each state throw [_diskFull].
+  final Map<DownloadState, int> failing = <DownloadState, int>{};
+
+  void _maybeFail(DownloadState to) {
+    final int left = failing[to] ?? 0;
+    if (left == 0) return;
+    failing[to] = left - 1;
+    throw _diskFull;
+  }
+
+  @override
+  Future<bool> addWaiting(
+    DownloadJob job, {
+    String? pageUrl,
+    String? videoKey,
+    String? thumbnailPath,
+    int? durationMs,
+    String? qualityLabel,
+  }) async {
+    await addGate?.future;
+    final Object? error = addError;
+    if (error != null) throw error;
+    return super.addWaiting(
+      job,
+      pageUrl: pageUrl,
+      videoKey: videoKey,
+      thumbnailPath: thumbnailPath,
+      durationMs: durationMs,
+      qualityLabel: qualityLabel,
+    );
+  }
+
+  @override
+  Future<bool> transition({
+    required String jobId,
+    required DownloadState from,
+    required DownloadState to,
+    double? progress,
+    String? failureReason,
+    bool? failureUnseen,
+    String? thumbnailPath,
+    String? fileUri,
+    String? fileName,
+    int? sizeBytes,
+    int? finishedAtMs,
+  }) async {
+    if (to == DownloadState.running) await transitionGate?.future;
+    _maybeFail(to);
+    return super.transition(
+      jobId: jobId,
+      from: from,
+      to: to,
+      progress: progress,
+      failureReason: failureReason,
+      failureUnseen: failureUnseen,
+      thumbnailPath: thumbnailPath,
+      fileUri: fileUri,
+      fileName: fileName,
+      sizeBytes: sizeBytes,
+      finishedAtMs: finishedAtMs,
+    );
   }
 }
 
@@ -65,7 +171,7 @@ void main() {
   late _FakeDirect direct;
   late FakeMediaDownloader media;
   late _FakeStorage storage;
-  late MemoryJobStore pending;
+  late MemoryDownloadStore store;
   late List<DownloadSnapshot> seen;
   late int idles;
   late DownloadWorker worker;
@@ -88,6 +194,15 @@ void main() {
     kind: MediaOptionKind.video,
   );
 
+  DownloadWorker workerOn(MemoryDownloadStore other) => DownloadWorker(
+    direct: DownloadVideoUseCase(direct, storage),
+    media: media,
+    storage: storage,
+    store: other,
+    onSnapshot: seen.add,
+    onIdle: () => idles++,
+  );
+
   List<String> phases() => seen
       .map((DownloadSnapshot s) => '${s.jobId}:${s.phase.name}')
       .toList();
@@ -96,14 +211,14 @@ void main() {
     direct = _FakeDirect();
     media = FakeMediaDownloader();
     storage = _FakeStorage();
-    pending = MemoryJobStore();
+    store = MemoryDownloadStore();
     seen = <DownloadSnapshot>[];
     idles = 0;
     worker = DownloadWorker(
       direct: DownloadVideoUseCase(direct, storage),
       media: media,
       storage: storage,
-      pending: pending,
+      store: store,
       onSnapshot: seen.add,
       onIdle: () => idles++,
     );
@@ -143,7 +258,7 @@ void main() {
     expect(seen.last.waiting, 1);
   });
 
-  test('cancelling a waiting job never starts it', () async {
+  test('cancelling a waiting job never starts it or brings it back', () async {
     await worker.add(file('a'));
     await worker.add(file('b'));
     await pumpEventQueue();
@@ -154,20 +269,281 @@ void main() {
     await pumpEventQueue();
     expect(direct.started, hasLength(1));
     expect(idles, 1);
+    expect(await store.get('b'), isNull);
+
+    final DownloadWorker restarted = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      store: store,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    expect(await restarted.recover(), 0);
+    await pumpEventQueue();
+    expect(direct.started, hasLength(1));
   });
 
-  test('cancelling the running job starts the next', () async {
+  test('cancelling the running job deletes it and starts the next', () async {
     await worker.add(video('a'));
     await worker.add(file('b'));
     await pumpEventQueue();
     worker.cancel('a');
     await pumpEventQueue();
     expect(phases(), containsAllInOrder(<String>['a:cancelled', 'b:downloading']));
+    expect(await store.get('a'), isNull);
 
     worker.cancel('b');
     await pumpEventQueue();
     expect(phases().last, 'b:cancelled');
+    expect(await store.get('b'), isNull);
     expect(idles, 1);
+  });
+
+  test('cancel while addWaiting is pending never starts the job', () async {
+    final _GatedStore gated = _GatedStore()..addGate = Completer<void>();
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      store: gated,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    final Future<void> adding = worker.add(file('a'));
+    worker.cancel('a');
+    gated.addGate!.complete();
+    await adding;
+    await pumpEventQueue();
+    expect(direct.started, isEmpty);
+    expect(await gated.get('a'), isNull);
+    expect(phases(), <String>['a:cancelled']);
+    expect(idles, 1);
+  });
+
+  test('cancelling a waiting media job discards its files', () async {
+    await worker.add(file('first'));
+    await worker.add(video('second'));
+    await pumpEventQueue();
+    worker.cancel('second');
+    await pumpEventQueue();
+    expect(media.discarded, <String>['second']);
+    expect(await store.get('second'), isNull);
+  });
+
+  test('idle waits for a job that is still being stored', () async {
+    final _GatedStore gated = _GatedStore()..addGate = Completer<void>();
+    worker = workerOn(gated);
+    final Future<void> first = worker.add(file('a'));
+    worker.cancel('a');
+    unawaited(worker.add(file('b')));
+    gated.addGate!.complete();
+    await first;
+    expect(idles, 0);
+    await pumpEventQueue();
+    expect(direct.started, <String>['https://cdn.example.com/b.mp4']);
+    direct.complete('/tmp/b');
+    await pumpEventQueue();
+    expect(idles, 1);
+  });
+
+  test('a cancelled running job is forgotten before it has stopped', () async {
+    final _SlowToStop slow = _SlowToStop();
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: slow,
+      storage: storage,
+      store: store,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    await worker.add(video('a'));
+    await pumpEventQueue();
+    worker.cancel('a');
+    await pumpEventQueue();
+    // The app could end here, before yt-dlp does.
+    expect(phases(), isNot(contains('a:cancelled')));
+    expect(await store.get('a'), isNull);
+
+    slow.stopped.completeError(
+      const MediaExtractionException(MediaFailure.cancelled),
+    );
+    await pumpEventQueue();
+    expect(phases().last, 'a:cancelled');
+    expect(idles, 1);
+  });
+
+  test('a job cancelled as yt-dlp finishes is not saved', () async {
+    final _SlowToStop slow = _SlowToStop();
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: slow,
+      storage: storage,
+      store: store,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    await worker.add(video('a'));
+    await pumpEventQueue();
+    slow.stopped.complete('/tmp/a/media.mp4');
+    worker.cancel('a');
+    await pumpEventQueue();
+    expect(storage.saved, isEmpty);
+    expect(slow.discarded, <String>['a']);
+    expect(phases().last, 'a:cancelled');
+    expect(await store.get('a'), isNull);
+  });
+
+  test('a cancel that comes after the end does not stop the retry', () async {
+    await worker.add(file('a'));
+    await worker.add(video('b'));
+    await pumpEventQueue();
+    direct.fail('broken');
+    await pumpEventQueue();
+    worker.cancel('a');
+
+    await worker.add(file('a'));
+    media.answer.complete('/tmp/b/media.mp4');
+    await pumpEventQueue();
+    expect(direct.started, hasLength(2));
+    expect(phases(), isNot(contains('a:cancelled')));
+  });
+
+  group('when the store cannot write', () {
+    late _GatedStore gated;
+
+    setUp(() {
+      gated = _GatedStore();
+      worker = workerOn(gated);
+    });
+
+    test('a job that cannot be stored fails and can be retried', () async {
+      gated.addError = _diskFull;
+      await worker.add(file('a'));
+      await pumpEventQueue();
+      expect(direct.started, isEmpty);
+      expect(seen.single.phase, DownloadPhase.failed);
+      expect(seen.single.message, 'Not enough free space on this phone.');
+      expect(seen.single.job!.id, 'a');
+      expect(idles, 1);
+
+      gated.addError = null;
+      await worker.add(seen.single.job!);
+      await pumpEventQueue();
+      expect(direct.started, hasLength(1));
+    });
+
+    test('other store errors hide the SQL, which holds the link', () async {
+      gated.addError = Exception(
+        "DatabaseException(disk I/O error) sql 'INSERT' args [https://x]",
+      );
+      await worker.add(file('a'));
+      expect(
+        seen.single.message,
+        'The download could not be stored on this phone.',
+      );
+    });
+
+    test('a cancelled job that cannot be stored is only cancelled', () async {
+      gated
+        ..addGate = Completer<void>()
+        ..addError = _diskFull;
+      final Future<void> adding = worker.add(file('a'));
+      worker.cancel('a');
+      gated.addGate!.complete();
+      await adding;
+      expect(phases(), <String>['a:cancelled']);
+      expect(idles, 1);
+    });
+
+    test('a job whose start cannot be stored fails, the next runs', () async {
+      gated.failing[DownloadState.running] = 1;
+      await worker.add(file('a'));
+      await worker.add(file('b'));
+      await pumpEventQueue();
+      expect(phases().first, 'a:failed');
+      expect(seen.first.job!.id, 'a');
+      expect((await gated.get('a'))!.state, DownloadState.failed);
+      expect(direct.started, <String>['https://cdn.example.com/b.mp4']);
+      direct.complete('/tmp/b');
+      await pumpEventQueue();
+      expect(idles, 1);
+    });
+
+    test('a saved file is stored as saved at a later try', () async {
+      gated.failing[DownloadState.saved] = 1;
+      await worker.add(file('a'));
+      await pumpEventQueue();
+      direct.complete('/tmp/a');
+      await Future<void>.delayed(const Duration(seconds: 1));
+      expect((await gated.get('a'))!.state, DownloadState.saved);
+      expect(phases().last, 'a:done');
+      expect(idles, 1);
+    });
+
+    test('retry works when the failure itself was not stored', () async {
+      gated.failing[DownloadState.failed] = 100;
+      await worker.add(file('a'));
+      await pumpEventQueue();
+      direct.fail('broken');
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(phases().last, 'a:failed');
+      expect((await gated.get('a'))!.state, DownloadState.running);
+
+      await worker.add(file('a'));
+      await pumpEventQueue();
+      expect(direct.started, hasLength(2));
+      direct.complete('/tmp/a');
+      await pumpEventQueue();
+      expect((await gated.get('a'))!.state, DownloadState.saved);
+    });
+  });
+
+  test('a job added twice at once can still be cancelled', () async {
+    final _GatedStore gated = _GatedStore()..addGate = Completer<void>();
+    worker = workerOn(gated);
+    final Future<void> first = worker.add(file('a'));
+    final Future<void> second = worker.add(file('a'));
+    worker.cancel('a');
+    gated.addGate!.complete();
+    await Future.wait(<Future<void>>[first, second]);
+    await pumpEventQueue();
+    expect(direct.started, isEmpty);
+    expect(await gated.get('a'), isNull);
+    expect(idles, greaterThan(0));
+  });
+
+  test('adding a queued job again changes nothing', () async {
+    await worker.add(file('a'));
+    await pumpEventQueue();
+    await worker.add(file('a'));
+    await pumpEventQueue();
+    expect((await store.get('a'))!.state, DownloadState.running);
+    direct.complete('/tmp/a');
+    await pumpEventQueue();
+    expect(direct.started, hasLength(1));
+    expect(phases(), isNot(contains('a:failed')));
+    expect(idles, 1);
+  });
+
+  test('cancel while moving waiting -> running never starts the job', () async {
+    final _GatedStore gated = _GatedStore()..transitionGate = Completer<void>();
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      store: gated,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    await worker.add(file('a'));
+    await pumpEventQueue();
+    worker.cancel('a');
+    gated.transitionGate!.complete();
+    await pumpEventQueue();
+    expect(direct.started, isEmpty);
+    expect(await gated.get('a'), isNull);
+    expect(phases(), <String>['a:cancelled']);
   });
 
   test('cancel is ignored while saving', () async {
@@ -180,6 +556,7 @@ void main() {
     storage.gate!.complete();
     await pumpEventQueue();
     expect(phases().last, 'a:done');
+    expect((await store.get('a'))!.state, DownloadState.saved);
   });
 
   test('a failed job does not stop the next', () async {
@@ -196,7 +573,7 @@ void main() {
     expect(direct.started, hasLength(2));
   });
 
-  test('progress is reported once per whole percent', () async {
+  test('progress is reported once per whole percent and saved while running', () async {
     await worker.add(video('a'));
     await pumpEventQueue();
     seen.clear();
@@ -205,40 +582,91 @@ void main() {
     }
     media.report(const MediaProgress.merging());
     media.report(const MediaProgress.merging());
+    await pumpEventQueue();
     expect(
       seen.map((DownloadSnapshot s) => s.progress),
       <double?>[0.10, 0.11, 0.5, null],
     );
     expect(seen.last.phase, DownloadPhase.merging);
+    expect((await store.get('a'))!.progress, 0.5);
   });
 
-  test('a job is stored before it starts and removed when it ends', () async {
-    unawaited(worker.add(file('a')));
-    expect(direct.started, isEmpty);
-    await pumpEventQueue();
-    expect(pending.jobs.map((DownloadJob j) => j.id), <String>['a']);
-
-    unawaited(worker.add(file('b')));
-    await pumpEventQueue();
-    direct.fail('x');
-    await pumpEventQueue();
-    expect(pending.jobs.map((DownloadJob j) => j.id), <String>['b']);
-    worker.cancel('b');
-    await pumpEventQueue();
-    expect(pending.jobs, isEmpty);
-  });
-
-  test('idle comes once, after the last job left the store', () async {
-    int storedAtIdle = -1;
+  test('new state is stored before work starts and saved before idle', () async {
+    final _GatedStore gated = _GatedStore()..transitionGate = Completer<void>();
     worker = DownloadWorker(
       direct: DownloadVideoUseCase(direct, storage),
       media: media,
       storage: storage,
-      pending: pending,
+      store: gated,
+      onSnapshot: seen.add,
+      onIdle: () => idles++,
+    );
+    unawaited(worker.add(file('a')));
+    await pumpEventQueue();
+    expect(direct.started, isEmpty);
+    expect((await gated.get('a'))!.state, DownloadState.waiting);
+
+    gated.transitionGate!.complete();
+    await pumpEventQueue();
+    expect((await gated.get('a'))!.state, DownloadState.running);
+    expect(direct.started, hasLength(1));
+    expect(gated.events, <String>[
+      'addWaiting:a',
+      'transition:a:waiting->running',
+    ]);
+
+    direct.complete('/tmp/a');
+    await pumpEventQueue();
+    expect((await gated.get('a'))!.state, DownloadState.saved);
+    expect(idles, 1);
+  });
+
+  test('recover continues interrupted job first and keeps waiting order', () async {
+    await store.addWaiting(file('first'));
+    await store.addWaiting(file('second'));
+    await store.addWaiting(file('third'));
+    await store.transition(
+      jobId: 'first',
+      from: DownloadState.waiting,
+      to: DownloadState.running,
+    );
+    store.events.clear();
+
+    final int recovered = await worker.recover();
+    expect(recovered, 3);
+    await pumpEventQueue();
+    expect(direct.started, <String>['https://cdn.example.com/first.mp4']);
+    expect(store.events, <String>[
+      'transition:first:running->waiting',
+      'transition:first:waiting->running',
+    ]);
+
+    direct.complete('/tmp/first');
+    await pumpEventQueue();
+    direct.complete('/tmp/second');
+    await pumpEventQueue();
+    direct.complete('/tmp/third');
+    await pumpEventQueue();
+
+    expect(direct.started, <String>[
+      'https://cdn.example.com/first.mp4',
+      'https://cdn.example.com/second.mp4',
+      'https://cdn.example.com/third.mp4',
+    ]);
+    expect(idles, 1);
+  });
+
+  test('idle comes once, after the last job is saved in the store', () async {
+    DownloadState? stateAtIdle;
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      store: store,
       onSnapshot: seen.add,
       onIdle: () {
         idles++;
-        storedAtIdle = pending.jobs.length;
+        stateAtIdle = store.rows['b']?.state;
       },
     );
     await worker.add(file('a'));
@@ -250,7 +678,7 @@ void main() {
     direct.complete('/tmp/b');
     await pumpEventQueue();
     expect(idles, 1);
-    expect(storedAtIdle, 0);
+    expect(stateAtIdle, DownloadState.saved);
   });
 
   test('a web page instead of a video is reported unchanged', () async {
@@ -270,8 +698,9 @@ void main() {
           'The site refused the download. Updating yt-dlp usually fixes it.',
       MediaFailure.unknown: 'raw words',
     };
-    for (final MapEntry<MediaFailure, String> entry in texts.entries) {
-      await worker.add(video('a'));
+    for (final (int index, MapEntry<MediaFailure, String> entry)
+        in texts.entries.indexed) {
+      await worker.add(video('v$index'));
       await pumpEventQueue();
       media.answer.completeError(
         MediaExtractionException(entry.key, 'raw words'),
@@ -291,6 +720,8 @@ void main() {
     await pumpEventQueue();
     expect(seen.last.message, 'Not enough free space on this phone.');
     expect(media.discarded, <String>['a']);
+    // Retry reads it again.
+    expect(media.discardedInfoFiles, <String>['']);
   });
 
   test('a full disk is explained for direct files too', () async {
@@ -311,13 +742,13 @@ void main() {
     expect(seen.last.message, 'Not enough free space on this phone.');
   });
 
-  test('a failure nobody saw is kept for the next time', () async {
+  test('a failure nobody saw is kept unseen for the next open', () async {
     bool watched = false;
     worker = DownloadWorker(
       direct: DownloadVideoUseCase(direct, storage),
       media: media,
       storage: storage,
-      pending: pending,
+      store: store,
       onSnapshot: seen.add,
       onIdle: () => idles++,
       isWatched: () async => watched,
@@ -331,9 +762,14 @@ void main() {
     watched = true;
     await worker.add(file('seen'));
     await pumpEventQueue();
-    direct.fail('x');
+    direct.fail('y');
     await pumpEventQueue();
-    expect(pending.jobs.map((DownloadJob j) => j.id), <String>['unseen']);
+
+    final List<DownloadRecord> unseen = await store.takeUnseenFailures();
+    expect(unseen.map((DownloadRecord r) => r.id), <String>['unseen']);
+    expect(unseen.single.failureReason, 'x');
+    expect((await store.get('seen'))!.state, DownloadState.failed);
+    expect((await store.get('seen'))!.failureUnseen, isFalse);
   });
 
   test('a failed snapshot carries its job, so any screen can retry', () async {
@@ -360,5 +796,184 @@ void main() {
     final DownloadSnapshot copy =
         DownloadSnapshot.fromJson(snapshot.toJson().cast<String, dynamic>());
     expect(copy.toJson(), snapshot.toJson());
+  });
+
+  group('history row persistence', () {
+    test('stores yt-dlp metadata, thumbnail, and renamed file from Android',
+        () async {
+      storage.result = (_, _) => const SavedFile(
+        uri: 'content://media/external/downloads/77',
+        fileName: 'My Clip (1).mp4',
+        sizeBytes: 987654,
+        mimeType: 'video/mp4',
+      );
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (DownloadJob job, SavedFile saved) async {
+          expect(saved.uri, 'content://media/external/downloads/77');
+          return '/files/thumbnails/${job.id}.jpg';
+        },
+      );
+
+      const MediaDownloadJob job = MediaDownloadJob(
+        id: 'm77',
+        title: 'My Clip',
+        pageUrl: 'https://www.youtube.com/watch?v=abc',
+        infoFilePath: '/c/m77.json',
+        formatSelector: '136+140/b',
+        kind: MediaOptionKind.video,
+        videoKey: 'youtube abc',
+        thumbnailUrl: 'https://i.ytimg.com/vi/abc/hq.jpg',
+        durationMs: 20500,
+        qualityLabel: '720p',
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      media.answer.complete('/tmp/m77/media.mp4');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('m77'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.title, 'My Clip');
+      expect(row.pageUrl, 'https://www.youtube.com/watch?v=abc');
+      expect(row.videoKey, 'youtube abc');
+      expect(row.thumbnailPath, '/files/thumbnails/m77.jpg');
+      expect(row.durationMs, 20500);
+      expect(row.qualityLabel, '720p');
+      expect(row.fileUri, 'content://media/external/downloads/77');
+      expect(row.fileName, 'My Clip (1).mp4');
+      expect(row.sizeBytes, 987654);
+      expect(row.finishedAtMs, isNotNull);
+      expect(row.progress, 1);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(seen.last.message, 'content://media/external/downloads/77');
+      expect(idles, 1);
+    });
+
+    test('stores browser video with page URL and cleaned URL as videoKey',
+        () async {
+      storage.result = (_, String name) => SavedFile(
+        uri: 'content://media/external/downloads/88',
+        fileName: name,
+        sizeBytes: 4096,
+        mimeType: 'video/mp4',
+      );
+      final DirectDownloadJob job = DirectDownloadJob(
+        id: 'd88',
+        pageUrl: 'https://site.example.com/watch/88',
+        request: DownloadRequest(
+          url: 'HTTPS://CDN.Example.COM/Videos/clip.mp4?sig=xyz',
+          suggestedFileName: 'clip.mp4',
+          detectedAt: DateTime(2026),
+          qualityLabel: '480p',
+        ),
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      direct.complete('/tmp/d88.mp4');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('d88'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.pageUrl, 'https://site.example.com/watch/88');
+      expect(row.videoKey, 'https://cdn.example.com/Videos/clip.mp4?sig=xyz');
+      expect(row.durationMs, isNull);
+      expect(row.qualityLabel, '480p');
+      expect(row.fileUri, 'content://media/external/downloads/88');
+      expect(row.fileName, 'clip.mp4');
+      expect(row.sizeBytes, 4096);
+      expect(row.finishedAtMs, isNotNull);
+    });
+
+    test('still saves when picture, duration, quality, name and size fail',
+        () async {
+      storage.result = (_, _) => const SavedFile(
+        uri: 'content://media/external/downloads/99',
+      );
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (_, _) async => throw StateError('no cover'),
+      );
+
+      const MediaDownloadJob job = MediaDownloadJob(
+        id: 'a99',
+        title: 'Voice Note',
+        pageUrl: 'https://audio.example.com/99',
+        infoFilePath: '/c/a99.json',
+        formatSelector: 'ba',
+        kind: MediaOptionKind.audio,
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      media.answer.complete('/tmp/a99/media.m4a');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('a99'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.fileUri, 'content://media/external/downloads/99');
+      expect(row.thumbnailPath, isNull);
+      expect(row.durationMs, isNull);
+      expect(row.qualityLabel, isNull);
+      expect(row.fileName, isNull);
+      expect(row.sizeBytes, isNull);
+      expect(row.finishedAtMs, isNotNull);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(idles, 1);
+    });
+
+    test('is stored as saved before the picture is made', () async {
+      final Completer<String?> picture = Completer<String?>();
+      DownloadState? stateDuringPicture;
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (DownloadJob job, _) async {
+          stateDuringPicture = (await store.get(job.id))!.state;
+          return picture.future;
+        },
+      );
+      await worker.add(
+        DirectDownloadJob(
+          id: 'p1',
+          request: DownloadRequest(
+            url: 'https://cdn.example.com/p1.mp4',
+            suggestedFileName: 'p1.mp4',
+            detectedAt: DateTime(2026),
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      direct.complete('/tmp/p1.mp4');
+      await pumpEventQueue();
+
+      expect(stateDuringPicture, DownloadState.saved);
+      DownloadRecord row = (await store.get('p1'))!;
+      expect(row.fileName, 'p1.mp4');
+      expect(row.finishedAtMs, isNotNull);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(idles, 0, reason: 'the service would stop and lose the picture');
+
+      picture.complete('/files/thumbnails/p1.jpg');
+      await pumpEventQueue();
+      row = (await store.get('p1'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.thumbnailPath, '/files/thumbnails/p1.jpg');
+      expect(row.fileName, 'p1.mp4');
+      expect(idles, 1);
+    });
   });
 }

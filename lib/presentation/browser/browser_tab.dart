@@ -1,0 +1,521 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:downloader/domain/browser_user_agent.dart';
+import 'package:downloader/domain/i_video_detector.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
+import 'package:downloader/presentation/widgets/address_bar.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
+/// Callback used by [BrowserTab] to report URLs seen in the active page.
+typedef ReportUrlCallback = void Function(
+  String url, {
+  required String source,
+  bool isMainFrame,
+  Map<String, String>? headers,
+  String? title,
+  String? qualityLabel,
+  bool isGenericTitle,
+});
+
+/// Returns the `m.facebook.com` equivalent of a `www.facebook.com` URL.
+///
+/// The mobile host is served with fewer bot checks and renders better in a
+/// WebView. Returns null for non-Facebook URLs or unparsable input.
+String? facebookMobileFallback(String url) {
+  try {
+    final Uri uri = Uri.parse(url.trim());
+    if (uri.host.toLowerCase() == 'www.facebook.com') {
+      return uri.replace(host: 'm.facebook.com').toString();
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Handle allowing a parent widget to drive [BrowserTab] navigation.
+class BrowserTabController {
+  _BrowserTabState? _state;
+  String? _pendingPageUrl;
+
+  void _attach(_BrowserTabState state) {
+    _state = state;
+    final String? pending = _pendingPageUrl;
+    if (pending != null) {
+      _pendingPageUrl = null;
+      state._openPage(pending);
+    }
+  }
+
+  void _detach(_BrowserTabState state) {
+    if (_state == state) _state = null;
+  }
+
+  /// Opens [url] in the WebView, updates the address bar, and restarts periodic
+  /// DOM scans.
+  void openPage(String url) {
+    final _BrowserTabState? state = _state;
+    if (state == null) {
+      _pendingPageUrl = url;
+      return;
+    }
+    state._openPage(url);
+  }
+
+  /// Clears remembered intent fallbacks so redirects can be tried again.
+  void clearFallbacks() {
+    _state?._followedFallbacks.clear();
+  }
+}
+
+/// Address bar, progress bar, error banner, and WebView with page scanning.
+class BrowserTab extends StatefulWidget {
+  /// Creates the browser tab.
+  const BrowserTab({
+    super.key,
+    required this.controller,
+    required this.detector,
+    required this.onReportUrl,
+    required this.onBeforeLoad,
+    required this.onAddressSubmitted,
+    required this.onPageStarted,
+    required this.onFragmentNavigation,
+    this.onPageUrlChanged,
+    this.onSettings,
+    this.noticeBanner,
+  });
+
+  /// Controller used by the parent to open pages and reset fallback state.
+  final BrowserTabController controller;
+
+  /// Video detector supplying injected network hook and DOM scan scripts.
+  final IVideoDetector detector;
+
+  /// Called for every URL observed by interception, resources, JS, or DOM scan.
+  final ReportUrlCallback onReportUrl;
+
+  /// Called right before navigating the WebView to a URL.
+  final VoidCallback onBeforeLoad;
+
+  /// Called when the user submits an address in the address bar.
+  final ValueChanged<String> onAddressSubmitted;
+
+  /// Called when a new page starts loading in the WebView.
+  final VoidCallback onPageStarted;
+
+  /// Called when visited history updates with a fragment (`#part`) URL.
+  final VoidCallback onFragmentNavigation;
+
+  /// Called when the WebView moves to a new page URL.
+  final ValueChanged<String>? onPageUrlChanged;
+
+  /// Opens downloader settings when non-null.
+  final VoidCallback? onSettings;
+
+  /// Optional banner rendered under the address bar and load progress bar.
+  final Widget? noticeBanner;
+
+  @override
+  State<BrowserTab> createState() => _BrowserTabState();
+}
+
+class _BrowserTabState extends State<BrowserTab> {
+  InAppWebViewController? _webCtrl;
+  final TextEditingController _urlCtrl = TextEditingController(
+    text: 'https://www.google.com',
+  );
+
+  /// URL requested before the WebView existed, opened once it is created.
+  ///
+  /// A share that launches the app arrives before the native view is ready.
+  String? _pendingUrl;
+
+  /// Intent fallbacks opened since a page last loaded.
+  final Set<String> _followedFallbacks = <String>{};
+
+  double _pageProgress = 0;
+
+  /// Last main-frame load failure, shown as a retry banner.
+  ///
+  /// Covers blocked responses (e.g. Facebook rejecting the default WebView
+  /// UA) and HTTP errors. Cleared when a new navigation starts.
+  String? _pageError;
+
+  Timer? _scanTimer;
+  bool _canGoBack = false;
+  bool _canGoForward = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller._attach(this);
+  }
+
+  @override
+  void didUpdateWidget(BrowserTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller._detach(this);
+      widget.controller._attach(this);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller._detach(this);
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation helpers
+  // ---------------------------------------------------------------------------
+
+  void _openPage(String url) {
+    _urlCtrl.text = url;
+    _loadUrl(url);
+    // Holds the next scan back until the old page is gone, and still scans
+    // pages that never report a finished load.
+    _restartScanTimer();
+  }
+
+  String _normalizeInput(String raw) {
+    final String input = raw.trim();
+    if (input.isEmpty) return input;
+    final String lower = input.toLowerCase();
+    if (lower.startsWith('https://')) return input;
+    // Android blocks cleartext pages for this app, so an http:// link can
+    // only ever load over HTTPS.
+    if (lower.startsWith('http://')) {
+      return 'https://${input.substring('http://'.length)}';
+    }
+    return 'https://$input';
+  }
+
+  void _loadUrl(String value) {
+    final String normalized = _normalizeInput(value);
+    if (normalized.isEmpty) return;
+    widget.onBeforeLoad();
+    if (_webCtrl == null) {
+      _pendingUrl = normalized;
+      return;
+    }
+    try {
+      unawaited(
+        _webCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(normalized))) ??
+            Future<void>.value(),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Invalid URL')));
+    }
+  }
+
+  /// Decides whether the WebView may follow [action].
+  ///
+  /// Sites redirect to app links (`intent://`, `fb://`, ...) to open their own
+  /// app. The WebView cannot load those and would replace the page — and its
+  /// video — with an error, so they are cancelled. After a server redirect
+  /// there is no page to stay on, so the link's web fallback is opened — once,
+  /// because a fallback may redirect straight back to the app link.
+  NavigationActionPolicy _navigationPolicy(NavigationAction action) {
+    final String url = action.request.url?.toString() ?? '';
+    if (!VideoUrlMatcher.isAppDeepLink(url)) {
+      return NavigationActionPolicy.ALLOW;
+    }
+    if (action.isForMainFrame && (action.isRedirect ?? false)) {
+      final String? fallback = VideoUrlMatcher.intentFallbackUrl(url);
+      if (fallback != null) {
+        if (_followedFallbacks.add(fallback)) {
+          _loadUrl(fallback);
+        } else {
+          setState(() => _pageError = 'This link only opens in its own app');
+        }
+      }
+    }
+    return NavigationActionPolicy.CANCEL;
+  }
+
+  void _onAddressSubmitted(String value) {
+    widget.onAddressSubmitted(value);
+    _followedFallbacks.clear();
+    _loadUrl(value);
+  }
+
+  /// Handles a new page replacing the previous one.
+  void _onPageStarted() {
+    widget.onPageStarted();
+    _followedFallbacks.clear();
+    if (mounted && _pageError != null) setState(() => _pageError = null);
+  }
+
+  Future<void> _refreshNavState(InAppWebViewController controller) async {
+    try {
+      final bool back = await controller.canGoBack();
+      final bool forward = await controller.canGoForward();
+      if (!mounted) return;
+      setState(() {
+        _canGoBack = back;
+        _canGoForward = forward;
+      });
+    } catch (_) {}
+  }
+
+  void _restartScanTimer() {
+    _scanTimer?.cancel();
+    _scanTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(_runDomScan());
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // DOM scan — parses rich objects from videoScanJs
+  // ---------------------------------------------------------------------------
+
+  Future<void> _runDomScan() async {
+    final InAppWebViewController? ctrl = _webCtrl;
+    final String? script = widget.detector.pageScanScript;
+    if (ctrl == null || script == null) return;
+    try {
+      final dynamic result = await ctrl.evaluateJavascript(source: script);
+      final List<dynamic>? items = _parseJsonList(result);
+      if (items == null) return;
+
+      for (final dynamic item in items) {
+        // The new JS returns objects; the old plain-string format is still
+        // supported as a safe fallback.
+        if (item is Map<dynamic, dynamic> || item is Map<String, dynamic>) {
+          final Map<dynamic, dynamic> obj = item as Map<dynamic, dynamic>;
+          final String url = (obj['url'] ?? '').toString();
+          if (url.isEmpty || url == 'null') continue;
+          final String rawTitle = (obj['title'] ?? '').toString().trim();
+          final String rawQl = (obj['ql'] ?? '').toString().trim();
+          final String tSrc = (obj['tSrc'] ?? 'doc').toString();
+          final bool isGeneric = tSrc != 'video-attr' && tSrc != 'anchor';
+          widget.onReportUrl(
+            url,
+            source: 'dom-scan',
+            title: rawTitle.isEmpty ? null : rawTitle,
+            qualityLabel: rawQl.isEmpty ? null : rawQl,
+            isGenericTitle: isGeneric,
+          );
+        } else {
+          // Legacy fallback: plain URL string.
+          final String u = item.toString();
+          if (u.isEmpty || u == 'null') continue;
+          widget.onReportUrl(u, source: 'dom-scan');
+        }
+      }
+    } catch (_) {}
+  }
+
+  List<dynamic>? _parseJsonList(dynamic result) {
+    try {
+      if (result == null) return null;
+      if (result is List) return result;
+      if (result is String && result.isNotEmpty) {
+        final dynamic decoded = jsonDecode(result);
+        if (decoded is List) return decoded;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Banner shown when the main frame fails to load (blocked response,
+  /// HTTP error, no connectivity).
+  ///
+  /// Offers Retry plus, for Facebook links, a switch to the mobile host
+  /// which is served with fewer bot checks.
+  Widget _buildPageErrorBanner() {
+    final String? fallback = facebookMobileFallback(_urlCtrl.text);
+    return Container(
+      width: double.infinity,
+      color: Theme.of(context).colorScheme.errorContainer,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              _pageError ?? 'Page failed to load',
+              style: Theme.of(context).textTheme.bodySmall,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          TextButton(
+            onPressed: () =>
+                unawaited(_webCtrl?.reload() ?? Future<void>.value()),
+            child: const Text('Retry'),
+          ),
+          if (fallback != null)
+            TextButton(
+              onPressed: () => _loadUrl(fallback),
+              child: const Text('Mobile site'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget? noticeBanner = widget.noticeBanner;
+    return Column(
+      children: <Widget>[
+        AddressBar(
+          controller: _urlCtrl,
+          onBack: () => unawaited(_webCtrl?.goBack() ?? Future<void>.value()),
+          onForward: () =>
+              unawaited(_webCtrl?.goForward() ?? Future<void>.value()),
+          onReload: () => unawaited(_webCtrl?.reload() ?? Future<void>.value()),
+          onSubmitted: _onAddressSubmitted,
+          canGoBack: _canGoBack,
+          canGoForward: _canGoForward,
+          onSettings: widget.onSettings,
+        ),
+        if (_pageProgress < 1) LinearProgressIndicator(value: _pageProgress),
+        ?noticeBanner,
+        if (_pageError != null) _buildPageErrorBanner(),
+        Expanded(
+          child: InAppWebView(
+            initialUrlRequest: URLRequest(
+              url: WebUri('https://www.google.com'),
+            ),
+            initialSettings: InAppWebViewSettings(
+              useShouldInterceptRequest: true,
+              useOnLoadResource: true,
+              useShouldInterceptAjaxRequest: true,
+              useShouldInterceptFetchRequest: true,
+              allowsInlineMediaPlayback: true,
+              mediaPlaybackRequiresUserGesture: false,
+              javaScriptEnabled: true,
+              domStorageEnabled: true,
+              // Sites with bot checks (e.g. Facebook) block the default
+              // WebView UA; send stock Chrome-mobile instead. Third-party
+              // cookies keep logged-in sessions working. No cleartext is
+              // allowed — HTTPS-only is unchanged.
+              userAgent: kChromeMobileUserAgent,
+              thirdPartyCookiesEnabled: true,
+              useWideViewPort: true,
+              loadWithOverviewMode: true,
+              databaseEnabled: true,
+              cacheEnabled: true,
+            ),
+            onWebViewCreated: (controller) {
+              _webCtrl = controller;
+              try {
+                controller.addJavaScriptHandler(
+                  handlerName: 'videoHit',
+                  callback: (args) {
+                    try {
+                      if (args.isNotEmpty) {
+                        final String url = args[0].toString();
+                        if (url.isNotEmpty && url != 'null') {
+                          widget.onReportUrl(url, source: 'js');
+                        }
+                      }
+                    } catch (_) {}
+                    return null;
+                  },
+                );
+              } catch (_) {}
+              final String? pending = _pendingUrl;
+              if (pending != null) {
+                _pendingUrl = null;
+                _loadUrl(pending);
+              }
+            },
+            onLoadStart: (controller, url) {
+              _onPageStarted();
+              if (url != null) {
+                widget.onPageUrlChanged?.call(url.toString());
+              }
+            },
+            onUpdateVisitedHistory: (controller, url, isReload) {
+              if (url != null) {
+                final String pageUrl = url.toString();
+                _urlCtrl.text = pageUrl;
+                widget.onPageUrlChanged?.call(pageUrl);
+              }
+              // A link into the page already shown (`#part`) loads nothing.
+              if (url != null && url.hasFragment) {
+                widget.onFragmentNavigation();
+              }
+              unawaited(_refreshNavState(controller));
+            },
+            shouldOverrideUrlLoading: (controller, navigationAction) async {
+              return _navigationPolicy(navigationAction);
+            },
+            shouldInterceptRequest: (controller, request) async {
+              try {
+                final String url = request.url.toString();
+                if (url.isNotEmpty && url != 'null') {
+                  final bool isMainFrame = request.isForMainFrame ?? false;
+                  widget.onReportUrl(
+                    url,
+                    source: isMainFrame ? 'main-frame' : 'intercept',
+                    headers: request.headers,
+                    isMainFrame: isMainFrame,
+                  );
+                }
+              } catch (_) {}
+              return null;
+            },
+            onLoadResource: (controller, resource) {
+              try {
+                final String? url = resource.url?.toString();
+                if (url == null || url.isEmpty || url == 'null') return;
+                widget.onReportUrl(url, source: 'resource');
+              } catch (_) {}
+            },
+            onProgressChanged: (controller, progress) {
+              if (!mounted) return;
+              setState(() => _pageProgress = progress / 100);
+            },
+            onReceivedError: (controller, request, error) {
+              try {
+                if ((request.isForMainFrame ?? false) && mounted) {
+                  setState(() {
+                    _pageError = 'Page failed to load (${error.description})';
+                  });
+                }
+              } catch (_) {}
+            },
+            onReceivedHttpError: (controller, request, errorResponse) {
+              try {
+                if ((request.isForMainFrame ?? false) && mounted) {
+                  final int? status = errorResponse.statusCode;
+                  if (status != null && status >= 400) {
+                    setState(() {
+                      _pageError = 'Page failed to load (HTTP $status)';
+                    });
+                  }
+                }
+              } catch (_) {}
+            },
+            onLoadStop: (controller, url) async {
+              try {
+                final String? currentUrl = (await controller.getUrl())
+                    ?.toString();
+                if (url != null && currentUrl == url.toString()) {
+                  final String? hookScript = widget.detector.networkHookScript;
+                  if (hookScript != null) {
+                    await controller.evaluateJavascript(source: hookScript);
+                  }
+                  _restartScanTimer();
+                }
+              } catch (_) {}
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}

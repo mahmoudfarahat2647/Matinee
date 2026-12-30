@@ -4,12 +4,16 @@ Usage: share_smoke_test.py <apk> [link]. Needs one booted emulator on adb, and
 ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
+import argparse
+from dataclasses import dataclass
 import functools
 import hashlib
 import http.server
 import json
 import os
 import re
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,21 +21,51 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-PACKAGE = "com.example.downloader"
-ACTIVITY = f"{PACKAGE}/.MainActivity"
-DOWNLOADS = "/sdcard/Download"
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from compare_speed_and_size import find_aapt2
+from verify_apk_signature import extract_cert_sha256_digests, find_apksigner
+
+PACKAGE = "io.github.mahmoudfarahat2647.matinee"
+OLD_PACKAGE = "com.example.downloader"
+ACTIVITY = f"{PACKAGE}/com.example.downloader.MainActivity"
+ROOT_DOWNLOADS = "/sdcard/Download"
+DOWNLOADS = f"{ROOT_DOWNLOADS}/Matinee"
 SAVED = f"{DOWNLOADS}/smoke_clip.mp4"
+DB_PATH = f"/data/data/{PACKAGE}/databases/downloads.db"
+CACHE_DIR = f"/data/data/{PACKAGE}/cache"
+FILES_DIR = f"/data/data/{PACKAGE}/files"
+FILES_MEDIA = f"{FILES_DIR}/media"
+FILES_DOWNLOADS = f"{FILES_DIR}/downloads"
+FILES_THUMBNAILS = f"{FILES_DIR}/thumbnails"
 TITLE = "Smoke clip فيديو"
 YTDLP_VERSION = "2026.12.12"
+_rooted = False
 
 
-def adb(*args, check=True):
+@dataclass(frozen=True)
+class ApkInfo:
+    """Identity, version, and signing certificate of an APK."""
+
+    package: str
+    version_code: int
+    version_name: str
+    cert_sha256: str
+
+
+def adb_result(*args, check=True):
     result = subprocess.run(
         ["adb", *args], capture_output=True, text=True, timeout=120
     )
     if check and result.returncode != 0:
         raise RuntimeError(f"adb {args} failed: {result.stdout}{result.stderr}")
-    return result.stdout
+    return result
+
+
+def adb(*args, check=True):
+    return adb_result(*args, check=check).stdout
 
 
 def share(text):
@@ -189,6 +223,14 @@ def make_dash_page(folder, port):
         ],
         check=True,
     )
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=1",
+            "-frames:v", "1", os.path.join(folder, "thumb.jpg"),
+        ],
+        check=True,
+    )
     for name, prefix in (("watch", ""), ("watchslow", "/slow")):
         video = {
             "@context": "https://schema.org",
@@ -196,6 +238,7 @@ def make_dash_page(folder, port):
             "name": TITLE,
             "thumbnailUrl": f"http://10.0.2.2:{port}/thumb.jpg",
             "uploadDate": "2026-01-01",
+            "duration": "PT20S",
             # yt-dlp resolves the pieces against this address.
             "contentUrl": f"http://10.0.2.2:{port}{prefix}/clip.mpd",
         }
@@ -207,6 +250,197 @@ def make_dash_page(folder, port):
                 '<script type="application/ld+json">'
                 f"{json.dumps(video, ensure_ascii=False)}</script>"
             )
+
+
+def make_hls_clip(folder):
+    """Makes a 20s unencrypted HLS VOD stream whose segments take time on /slow."""
+    hls_dir = os.path.join(folder, "hls")
+    os.makedirs(hls_dir, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=20",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-g", "30", "-b:v", "3500k", "-minrate", "3500k",
+            "-maxrate", "3500k", "-bufsize", "3500k",
+            "-c:a", "aac", "-b:a", "128k",
+            "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+            "-hls_segment_filename", os.path.join(hls_dir, "seg_%03d.ts"),
+            os.path.join(hls_dir, "clip.m3u8"),
+        ],
+        check=True,
+    )
+
+
+def ensure_root():
+    global _rooted
+    if _rooted:
+        return
+    output = adb("root", check=False)
+    print(f"adb root: {output.strip()}", flush=True)
+    adb("wait-for-device")
+    _rooted = True
+
+
+def list_dir(path):
+    """Returns entries strictly inside [path] on the emulator."""
+    ensure_root()
+    output = adb(
+        "shell",
+        f"if [ -d {shlex.quote(path)} ]; then find {shlex.quote(path)} -mindepth 1; fi",
+        check=False,
+    )
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def clear_cache():
+    """Empties the app's cache directory as Android may do at any time."""
+    ensure_root()
+    adb(
+        "shell",
+        f"if [ -d {shlex.quote(CACHE_DIR)} ]; then "
+        f"find {shlex.quote(CACHE_DIR)} -mindepth 1 -exec rm -rf {{}} +; fi",
+    )
+    left = list_dir(CACHE_DIR)
+    assert not left, f"cache not empty after clear: {left}"
+    print("ok: emptied app cache", flush=True)
+
+
+def assert_no_download_leftovers(label):
+    media_left = list_dir(FILES_MEDIA)
+    downloads_left = list_dir(FILES_DOWNLOADS)
+    assert not media_left and not downloads_left, (
+        f"{label} left files behind: media={media_left}, downloads={downloads_left}"
+    )
+    print(f"ok: {label} leaves nothing behind in app files", flush=True)
+
+
+def saved_rows(folder):
+    """Returns all saved rows from downloads.db on the emulator."""
+    return [row for row in all_rows(folder) if row["state"] == "saved"]
+
+
+def all_rows(folder):
+    """Returns all rows from downloads.db on the emulator."""
+    ensure_root()
+    with tempfile.TemporaryDirectory(dir=folder) as db_dir:
+        local_db = os.path.join(db_dir, "downloads.db")
+        adb("pull", DB_PATH, local_db)
+        for suffix in ("-wal", "-shm"):
+            remote = f"{DB_PATH}{suffix}"
+            if adb("shell", f"test -f {remote} && echo yes", check=False).strip() == "yes":
+                adb("pull", remote, f"{local_db}{suffix}")
+        conn = sqlite3.connect(local_db)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM downloads ORDER BY position ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+def wait_for_saved_row(folder, description, predicate, timeout=45):
+    def probe():
+        for row in saved_rows(folder):
+            if predicate(row):
+                return row
+        return None
+
+    try:
+        return wait_for(description, probe, timeout=timeout)
+    except AssertionError:
+        for row in all_rows(folder):
+            shown = ("state", "failure_reason", "file_name", "page_url", "thumbnail_path")
+            print(f"row: { {key: row[key] for key in shown} }", flush=True)
+        raise
+
+
+def assert_row_matches_file(row, folder):
+    """Verifies a saved row's uri, name, size and folder match Android."""
+    file_uri = row["file_uri"] or ""
+    file_name = row["file_name"] or ""
+    size_bytes = row["size_bytes"]
+    assert file_uri.startswith("content://media/external/downloads/"), (
+        f"unexpected file_uri: {file_uri}"
+    )
+    assert file_name, f"missing file_name in row: {row}"
+    assert size_bytes is not None and size_bytes > 0, f"bad size_bytes: {row}"
+    assert row["finished_at_ms"] and row["finished_at_ms"] > 0, (
+        f"missing finished_at_ms: {row}"
+    )
+
+    disk_path = f"{DOWNLOADS}/{file_name}"
+    remote_size = adb(
+        "shell", f"stat -c %s {shlex.quote(disk_path)}", check=False
+    ).strip()
+    assert remote_size.isdigit() and int(remote_size) == size_bytes, (
+        f"size mismatch for {disk_path}: row={size_bytes}, disk={remote_size!r}"
+    )
+
+    row_id = file_uri.rstrip("/").split("/")[-1]
+    query = adb(
+        "shell",
+        "content query --uri content://media/external/downloads "
+        "--projection _id:_display_name:_size:relative_path "
+        f"--where '_id={row_id}'",
+    )
+    assert f"_display_name={file_name}" in query, (
+        f"MediaStore name mismatch for {file_name}: {query}"
+    )
+    assert f"_size={size_bytes}" in query, (
+        f"MediaStore size mismatch for {size_bytes}: {query}"
+    )
+    assert "relative_path=Download/Matinee" in query, (
+        f"expected Download/Matinee relative_path: {query}"
+    )
+
+
+def assert_small_jpeg(path, folder):
+    """Verifies [path] is a small JPEG stored inside the app's own files."""
+    ensure_root()
+    assert path and f"/data/" in path and "/files/thumbnails/" in path, (
+        f"thumbnail not in app files: {path!r}"
+    )
+    local_thumb = os.path.join(folder, "thumb_check.jpg")
+    adb("pull", path, local_thumb)
+    size = os.path.getsize(local_thumb)
+    with open(local_thumb, "rb") as handle:
+        magic = handle.read(3)
+    os.remove(local_thumb)
+    assert magic == b"\xff\xd8\xff", f"thumbnail is not a JPEG: {magic!r}"
+    assert 0 < size < 512 * 1024, f"thumbnail is not small: {size} bytes"
+
+
+def media_rows(name):
+    """Returns Android's own rows for the file called [name] in our folder."""
+    path = f"/storage/emulated/0/Download/Matinee/{name}"
+    listing = adb(
+        "shell",
+        "content query --uri content://media/external/file "
+        "--projection _id:_data:is_pending:owner_package_name "
+        f"--where {shlex.quote(f"_data='{path}'")}",
+    )
+    return [line for line in listing.splitlines() if line.startswith("Row:")]
+
+
+def remove_saved_row(row):
+    """Removes a saved file and Android's row for it.
+
+    Done as the shell user: Android refuses root, and a file that root deletes
+    keeps its row. No other file can then be saved under that name.
+    """
+    name = row["file_name"]
+    answer = adb(
+        "shell",
+        f"su shell content delete --uri {shlex.quote(row['file_uri'])} 2>&1; "
+        f"su shell rm -f {shlex.quote(f'{DOWNLOADS}/{name}')} 2>&1",
+        check=False,
+    )
+    left = media_rows(name)
+    assert not left, f"Android still lists the removed {name}: {left}\n{answer}"
 
 
 def notifications():
@@ -298,21 +532,32 @@ def streams(path):
     )
 
 
+def media_duration(path):
+    """Returns duration in seconds reported by ffprobe."""
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    return float(probe.stdout.strip())
+
+
 def saved_streams(pattern, folder):
-    """Waits for a saved file and returns its streams, then removes it."""
+    """Waits for a saved file and returns its streams."""
     wait_for(
         f"{pattern} is saved",
         lambda: "Saved to Downloads" in notifications()
         and pull(pattern, folder),
         timeout=180,
     )
-    found = streams(os.path.join(folder, "pulled"))
-    adb("shell", f"rm {DOWNLOADS}/{pattern}")
-    return found
+    return streams(os.path.join(folder, "pulled"))
 
 
-def check_background_downloads(server, folder, expected):
+def check_background_downloads(server, folder, expected, kept_thumb):
     base = f"http://10.0.2.2:{server.server_port}"
+    seen_ids = {row["id"] for row in saved_rows(folder)}
 
     share(f"{base}/slow/smoke_clip.mp4?background")
     tap(wait_for("a slow video is offered", open_picker))
@@ -328,7 +573,15 @@ def check_background_downloads(server, folder, expected):
         lambda: "Saved to Downloads" in notifications(),
         timeout=20,
     )
-    adb("shell", f"rm {SAVED}")
+    bg_row = wait_for_saved_row(
+        folder,
+        "the background direct download has a saved row",
+        lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(bg_row, folder)
+    assert_no_download_leftovers("background direct download")
+    seen_ids.add(bg_row["id"])
+    remove_saved_row(bg_row)
 
     share(f"{base}/slow/smoke_clip.mp4?pause")
     tap(wait_for("a slow video is offered again", open_picker))
@@ -347,33 +600,220 @@ def check_background_downloads(server, folder, expected):
     assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
         "a cancelled download was saved"
     )
-    print("ok: cancelling saves nothing", flush=True)
+    wait_for(
+        "the service ends after cancel",
+        lambda: "DownloadService"
+        not in adb("shell", f"dumpsys activity services {PACKAGE}"),
+        timeout=20,
+    )
+    assert_no_download_leftovers("cancelled direct download")
+    print("ok: cancelling saves nothing and leaves nothing behind", flush=True)
+
+    # Ends the entire process, foreground service included, mid-download.
+    share(f"{base}/slow/smoke_clip.mp4?resume")
+    tap(wait_for("a slow video is offered to interrupt", open_picker))
+    wait_for("the notification shows progress before kill", is_downloading)
+    adb("shell", f"am force-stop {PACKAGE}")
+    wait_for(
+        "the app and service are stopped",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
+    )
+    assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
+        "the download finished before the app was stopped"
+    )
+    # Plant leftover files while stopped to verify service-start cleanup runs
+    # before recovery and never touches files/thumbnails.
+    ensure_root()
+    orphan_dir = f"{FILES_MEDIA}/orphan_job"
+    leftover_direct = f"{FILES_DOWNLOADS}/vd_leftover.tmp"
+    adb(
+        "shell",
+        f"mkdir -p {shlex.quote(orphan_dir)} && "
+        f"printf 'orphan' > {shlex.quote(orphan_dir)}/media.mp4.part && "
+        f"mkdir -p {shlex.quote(FILES_DOWNLOADS)} && "
+        f"printf 'leftover' > {shlex.quote(leftover_direct)}",
+    )
+    assert adb("shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False).strip() == "yes"
+    reopen()
+    wait_for(
+        "the interrupted download finishes after reopen without a tap",
+        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    wait_for(
+        "the resumed download is announced",
+        lambda: "Saved to Downloads" in notifications(),
+        timeout=20,
+    )
+    assert not list_dir(orphan_dir) and adb(
+        "shell", f"test -d {shlex.quote(orphan_dir)} && echo yes", check=False
+    ).strip() != "yes", f"orphan folder survived service start: {orphan_dir}"
+    assert adb(
+        "shell", f"test -e {shlex.quote(leftover_direct)} && echo yes", check=False
+    ).strip() != "yes", f"leftover direct file survived service start: {leftover_direct}"
+    assert adb(
+        "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+    ).strip() == "yes", f"thumbnail was deleted by cleanup: {kept_thumb}"
+    resumed_row = wait_for_saved_row(
+        folder,
+        "the resumed download has a saved row",
+        lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(resumed_row, folder)
+    assert_no_download_leftovers("resumed direct download")
+    remove_saved_row(resumed_row)
+    print("ok: interrupted download continues and startup cleanup keeps thumbnails", flush=True)
+
+
+def check_cache_clear(server, folder, expected):
+    """Empties Android's cache mid-download for direct files and HLS."""
+    base = f"http://10.0.2.2:{server.server_port}"
+    seen_ids = {row["id"] for row in saved_rows(folder)}
+
+    # Direct download: temp file lives in files/downloads, survives cache wipe.
+    share(f"{base}/slow/smoke_clip.mp4?cache-direct")
+    tap(wait_for("a slow direct video is offered for cache clear", open_picker))
+    wait_for("direct download shows progress before cache clear", is_downloading)
+    assert any("vd_" in p for p in list_dir(FILES_DOWNLOADS)), (
+        f"direct temp file not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    )
+    assert not any("vd_" in p for p in list_dir(CACHE_DIR)), (
+        f"direct temp file unexpectedly in cache: {list_dir(CACHE_DIR)}"
+    )
+    clear_cache()
+    wait_for(
+        "direct download finishes complete after cache clear",
+        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    direct_row = wait_for_saved_row(
+        folder,
+        "cache-cleared direct download has a saved row",
+        lambda r: r["id"] not in seen_ids and r["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(direct_row, folder)
+    assert_no_download_leftovers("cache-cleared direct download")
+    seen_ids.add(direct_row["id"])
+    remove_saved_row(direct_row)
+    print("ok: direct download completes intact after emptying cache", flush=True)
+
+    # HLS download: work dir & output live in files/downloads, survive cache wipe.
+    share(f"{base}/slow/hls/clip.m3u8")
+    tap(wait_for("an HLS stream is offered for cache clear", open_picker))
+    wait_for("HLS download shows progress before cache clear", is_downloading)
+    assert any(
+        "hls_" in p or "vd_hls_" in p for p in list_dir(FILES_DOWNLOADS)
+    ), f"HLS temp files not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    assert not any(
+        "hls_" in p or "vd_hls_" in p for p in list_dir(CACHE_DIR)
+    ), f"HLS temp files unexpectedly in cache: {list_dir(CACHE_DIR)}"
+    clear_cache()
+    found = saved_streams("clip*.ts", folder)
+    assert found == [("audio", "aac", None), ("video", "h264", 720)], (
+        f"wrong HLS streams after cache clear: {found}"
+    )
+    duration = media_duration(os.path.join(folder, "pulled"))
+    assert 18.0 <= duration <= 22.0, f"incomplete HLS duration: {duration}s"
+    hls_row = wait_for_saved_row(
+        folder,
+        "cache-cleared HLS download has a saved row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".ts"),
+    )
+    assert_row_matches_file(hls_row, folder)
+    assert_no_download_leftovers("cache-cleared HLS download")
+    seen_ids.add(hls_row["id"])
+    remove_saved_row(hls_row)
+    print("ok: HLS download completes intact after emptying cache", flush=True)
 
 
 def check_ytdlp(server, folder):
     base = f"http://10.0.2.2:{server.server_port}"
     video = [("audio", "aac", None), ("video", "h264", 720)]
+    seen_ids = {row["id"] for row in saved_rows(folder)}
 
     share(f"{base}/watch.html")
     wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
     tap_text("720p ·")
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
-    print("ok: picture and sound are merged", flush=True)
+    row = wait_for_saved_row(
+        folder,
+        "yt-dlp video has a saved history row",
+        lambda r: r["id"] not in seen_ids
+        and (r["file_name"] or "").endswith(".mp4")
+        and r["thumbnail_path"],
+    )
+    assert_row_matches_file(row, folder)
+    assert row["quality_label"] == "720p", f"wrong quality: {row}"
+    assert row["duration_ms"] and 18000 <= row["duration_ms"] <= 22000, (
+        f"unexpected duration_ms: {row}"
+    )
+    assert row["page_url"] == f"{base}/watch.html", f"wrong page_url: {row}"
+    assert row["video_key"], f"missing video_key: {row}"
+    assert_small_jpeg(row["thumbnail_path"], folder)
+    assert_no_download_leftovers("yt-dlp video download")
+    seen_ids.add(row["id"])
+    remove_saved_row(row)
+    print("ok: picture and sound are merged and recorded", flush=True)
 
     share(f"{base}/watch.html")
     tap_text("Audio only")
     found = saved_streams("Smoke*.m4a", folder)
     assert found == [("audio", "aac", None)], f"wrong streams: {found}"
-    print("ok: only the sound is saved", flush=True)
+    audio_row = wait_for_saved_row(
+        folder,
+        "audio download has a saved history row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".m4a"),
+    )
+    assert_row_matches_file(audio_row, folder)
+    # The picture is added after the row is saved, and the service waits for it.
+    wait_for(
+        "the service has ended",
+        lambda: "DownloadService"
+        not in adb("shell", f"dumpsys activity services {PACKAGE}"),
+    )
+    audio_row = next(r for r in saved_rows(folder) if r["id"] == audio_row["id"])
+    assert audio_row["thumbnail_path"] is None, (
+        f"expected no thumbnail for audio without cover: {audio_row}"
+    )
+    assert_no_download_leftovers("yt-dlp audio download")
+    seen_ids.add(audio_row["id"])
+    remove_saved_row(audio_row)
+    print("ok: only the sound is saved and recorded without a picture", flush=True)
 
     share(f"{base}/watchslow.html")
     tap_text("720p ·")
     wait_for("yt-dlp shows progress", is_downloading)
+    assert list_dir(FILES_MEDIA), (
+        f"yt-dlp download files not in files/media: {list_dir(FILES_MEDIA)}"
+    )
+    assert not list_dir(f"{CACHE_DIR}/media"), (
+        f"yt-dlp download files unexpectedly in cache/media: {list_dir(f'{CACHE_DIR}/media')}"
+    )
+    clear_cache()
     close_app()
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
-    print("ok: yt-dlp finishes with the app closed", flush=True)
+    duration = media_duration(os.path.join(folder, "pulled"))
+    assert 18.0 <= duration <= 22.0, f"incomplete yt-dlp duration: {duration}s"
+    closed_row = wait_for_saved_row(
+        folder,
+        "yt-dlp download finished with app closed has a full history row",
+        lambda r: r["id"] not in seen_ids
+        and r["page_url"] == f"{base}/watchslow.html"
+        and r["thumbnail_path"],
+    )
+    assert_row_matches_file(closed_row, folder)
+    assert closed_row["title"] == TITLE, f"wrong title: {closed_row}"
+    assert closed_row["quality_label"] == "720p", f"wrong quality: {closed_row}"
+    assert closed_row["duration_ms"] and 18000 <= closed_row["duration_ms"] <= 22000, (
+        f"unexpected duration_ms: {closed_row}"
+    )
+    assert closed_row["video_key"], f"missing video_key: {closed_row}"
+    assert_small_jpeg(closed_row["thumbnail_path"], folder)
+    assert_no_download_leftovers("cache-cleared yt-dlp download")
+    remove_saved_row(closed_row)
+    print("ok: yt-dlp finishes intact after emptying cache with app closed", flush=True)
+    return closed_row["thumbnail_path"]
 
 
 def check_link(apk, link):
@@ -396,7 +836,390 @@ def check_link(apk, link):
     print(adb("shell", f"ls -l {DOWNLOADS}"), flush=True)
 
 
-def main(apk):
+def assert_both_installed(when):
+    packages = set(adb("shell", "pm list packages").splitlines())
+    for pkg in (OLD_PACKAGE, PACKAGE):
+        assert f"package:{pkg}" in packages, (
+            f"expected {pkg} to be installed {when}"
+        )
+    print(f"ok: {OLD_PACKAGE} and {PACKAGE} are both installed {when}", flush=True)
+
+
+def install_alongside_old(apk, old_apk):
+    """Installs the released v1.0.1 APK first, then Matinee, keeping both."""
+    adb("install", "-r", old_apk)
+    assert adb("shell", f"pm path {OLD_PACKAGE}", check=False).startswith("package:"), (
+        f"old app {OLD_PACKAGE} did not install"
+    )
+    adb("install", "-r", apk)
+    assert_both_installed("after installing Matinee next to v1.0.1")
+
+
+def assert_launcher_activity():
+    resolved = (
+        adb(
+            "shell",
+            "cmd package resolve-activity --brief "
+            f"-a android.intent.action.MAIN -c android.intent.category.LAUNCHER {PACKAGE}",
+        )
+        .strip()
+        .splitlines()
+    )
+    assert resolved and resolved[-1] == ACTIVITY, (
+        f"expected launcher activity {ACTIVITY}, got {resolved}"
+    )
+    print(f"ok: launcher activity resolves to {ACTIVITY}", flush=True)
+
+
+def assert_recent_apps_label():
+    """Checks the task description set from MaterialApp(title: 'Matinee')."""
+    dump = adb("shell", "dumpsys activity activities")
+    task_match = None
+    for block in re.split(r"(?=\n\s*\* Task\{)", dump):
+        if ACTIVITY in block:
+            task_match = block
+            break
+    assert task_match, f"task for {ACTIVITY} not found in dumpsys"
+    td_lines = [
+        line.strip()
+        for line in task_match.splitlines()
+        if "taskDescription" in line
+    ]
+    assert any(re.search(r'label\s*[:=]\s*"?Matinee"?', line) for line in td_lines), (
+        f"expected recent apps label 'Matinee', got: {td_lines}"
+    )
+    print("ok: recent apps label is Matinee", flush=True)
+
+
+def inspect_apk_info(apk_path):
+    """Reads package, versionCode, versionName, and signing SHA-256 from an APK."""
+    aapt2 = find_aapt2()
+    badging_proc = subprocess.run(
+        [aapt2, "dump", "badging", apk_path],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    badging = badging_proc.stdout
+    pkg_match = re.search(r"^package:\s+name='([^']+)'", badging, re.MULTILINE)
+    if not pkg_match:
+        raise RuntimeError(f"Could not read package name from {apk_path}")
+    vc_match = re.search(r"^package:[^\n]*\bversionCode='(\d+)'", badging, re.MULTILINE)
+    if not vc_match:
+        raise RuntimeError(f"Could not read versionCode from {apk_path}")
+    vn_match = re.search(r"^package:[^\n]*\bversionName='([^']*)'", badging, re.MULTILINE)
+    if not vn_match:
+        raise RuntimeError(f"Could not read versionName from {apk_path}")
+
+    apksigner = find_apksigner()
+    cert_proc = subprocess.run(
+        [apksigner, "verify", "--print-certs", apk_path],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    details = f"{cert_proc.stdout}\n{cert_proc.stderr}".strip()
+    if cert_proc.returncode != 0:
+        raise RuntimeError(f"apksigner verify failed for {apk_path}: {details}")
+    digests = extract_cert_sha256_digests(cert_proc.stdout)
+    if not digests:
+        digests = extract_cert_sha256_digests(cert_proc.stderr)
+    unique_digests = set(digests)
+    if len(unique_digests) != 1:
+        raise RuntimeError(
+            f"Expected 1 distinct signer certificate in {apk_path}, "
+            f"found {len(unique_digests)}:\n{details}"
+        )
+
+    return ApkInfo(
+        package=pkg_match.group(1),
+        version_code=int(vc_match.group(1)),
+        version_name=vn_match.group(1),
+        cert_sha256=digests[0],
+    )
+
+
+def parse_package_info(dumpsys_output):
+    """Returns (version_code, first_install_time) parsed from dumpsys package."""
+    vc_match = re.search(r"^\s*versionCode=(\d+)\b", dumpsys_output, re.MULTILINE)
+    fi_match = re.search(r"^\s*firstInstallTime=(.+?)\s*$", dumpsys_output, re.MULTILINE)
+    version_code = int(vc_match.group(1)) if vc_match else None
+    first_install = fi_match.group(1) if fi_match else None
+    return version_code, first_install
+
+
+def decide_release_update(current, release, *, release_tag=None, no_release=False):
+    """Decides whether to test updating from the latest published release."""
+    label = release_tag or "latest release"
+    if no_release or release is None:
+        return False, "skipped release update check: no published release"
+    if release.package != current.package:
+        return (
+            False,
+            f"skipped release update check from {label}: "
+            f"package id differs ({release.package} != {current.package})",
+        )
+    if release.cert_sha256 != current.cert_sha256:
+        return (
+            False,
+            f"skipped release update check from {label}: "
+            f"signing key differs ({release.cert_sha256} != {current.cert_sha256})",
+        )
+    return (
+        True,
+        f"updating from {label} "
+        f"({release.package} v{release.version_name}, versionCode {release.version_code}) "
+        f"to this build (v{current.version_name}, versionCode {current.version_code})",
+    )
+
+
+def validate_update_pair(current, newer):
+    """Checks that newer can update current in-place with a higher versionCode."""
+    assert newer.package == current.package, (
+        f"update APK package mismatch: {newer.package!r} != {current.package!r}"
+    )
+    assert newer.version_code > current.version_code, (
+        f"update APK versionCode must be higher than current: "
+        f"{newer.version_code} <= {current.version_code}"
+    )
+    assert newer.cert_sha256 == current.cert_sha256, (
+        f"update APK signing key mismatch: {newer.cert_sha256} != {current.cert_sha256}"
+    )
+
+
+def install_without_uninstall(
+    apk_path,
+    package,
+    *,
+    expected_version_code,
+    require_higher_version=True,
+    run_adb=adb_result,
+):
+    """Installs apk_path over an installed package and fails if uninstalled."""
+    before_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
+    before_vc, before_first_install = parse_package_info(before_dump)
+    assert before_vc is not None and before_first_install is not None, (
+        f"{package} is not installed before update"
+    )
+
+    install_proc = run_adb("install", "-r", apk_path, check=False)
+    combined = f"{install_proc.stdout or ''}\n{install_proc.stderr or ''}".strip()
+    if install_proc.returncode != 0 or "Failure [" in combined:
+        raise RuntimeError(
+            f"in-place update failed for {apk_path} (no uninstall allowed): {combined}"
+        )
+
+    after_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
+    after_vc, after_first_install = parse_package_info(after_dump)
+    assert after_vc is not None and after_first_install is not None, (
+        f"{package} is missing after update"
+    )
+    assert after_first_install == before_first_install, (
+        f"{package} firstInstallTime changed ({before_first_install!r} -> "
+        f"{after_first_install!r}); app appears to have been uninstalled"
+    )
+    assert after_vc == expected_version_code, (
+        f"expected {package} versionCode {expected_version_code} after update, "
+        f"got {after_vc}"
+    )
+    if require_higher_version:
+        assert after_vc > before_vc, (
+            f"expected higher versionCode after update: {after_vc} <= {before_vc}"
+        )
+    return before_vc, after_vc
+
+
+def save_direct_video(server, folder, expected, query, label, seen_ids=frozenset()):
+    """Shares a direct video, downloads it, and returns its new history row."""
+
+    def intact_copies():
+        # A second copy gets another name, such as "smoke_clip (1).mp4".
+        return adb(
+            "shell", f"sha256sum {DOWNLOADS}/smoke_clip*.mp4", check=False
+        ).count(expected)
+
+    copies = intact_copies()
+    share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4?{query}")
+    tap(wait_for(f"a video is offered {label}", open_picker))
+    # Before the first download there may be no database to read yet.
+    wait_for(f"the video {label} is saved intact", lambda: intact_copies() > copies)
+    row = wait_for_saved_row(
+        folder,
+        f"the video {label} has a saved history row",
+        lambda r: r["id"] not in seen_ids
+        and (r["file_name"] or "").startswith("smoke_clip"),
+    )
+    assert_row_matches_file(row, folder)
+    return row
+
+
+def assert_history_survived(pre_row, folder, expected):
+    """Checks that the row and file of [pre_row] are still as they were."""
+    post_row = next(
+        (r for r in saved_rows(folder) if r["id"] == pre_row["id"]),
+        None,
+    )
+    assert post_row is not None, f"history row {pre_row['id']} missing after update"
+    preserved_fields = (
+        "state",
+        "file_uri",
+        "file_name",
+        "size_bytes",
+        "page_url",
+        "video_key",
+        "finished_at_ms",
+        "title",
+        "quality_label",
+        "duration_ms",
+        "thumbnail_path",
+    )
+    for field in preserved_fields:
+        assert post_row[field] == pre_row[field], (
+            f"history row field {field} changed after update: "
+            f"{pre_row[field]!r} -> {post_row[field]!r}"
+        )
+    assert_row_matches_file(post_row, folder)
+    saved_path = f"{DOWNLOADS}/{post_row['file_name']}"
+    assert expected in adb("shell", f"sha256sum {shlex.quote(saved_path)}", check=False), (
+        f"saved file changed or missing after update: {saved_path}"
+    )
+
+
+def update_and_check_history(
+    server,
+    folder,
+    new_apk,
+    expected,
+    *,
+    seen_ids=frozenset(),
+    expected_version_code,
+    require_higher_version,
+):
+    """Installs new_apk over the installed app and checks that history survives."""
+    pre_row = save_direct_video(
+        server, folder, expected, "before-update", "before the update", seen_ids
+    )
+    versions = install_without_uninstall(
+        new_apk,
+        PACKAGE,
+        expected_version_code=expected_version_code,
+        require_higher_version=require_higher_version,
+    )
+    reopen()
+    wait_for("the updated app opens", lambda: on_screen("Paste video URL"))
+    # The screen can show before the database is opened and upgraded. A new
+    # download needs the database, so the old row is checked after one.
+    new_row = save_direct_video(
+        server,
+        folder,
+        expected,
+        "after-update",
+        "after the update",
+        {*seen_ids, pre_row["id"]},
+    )
+    assert_history_survived(pre_row, folder, expected)
+    remove_saved_row(new_row)
+    remove_saved_row(pre_row)
+    return versions
+
+
+def check_release_update(server, folder, current_apk, latest_release_meta_path, expected):
+    """Updates from the latest release to current_apk when id and key match.
+
+    Only here do the two builds have different code, so only this check can
+    catch a database upgrade that loses the history. The release is used through
+    its own screens: when those differ from this build's, save_direct_video has
+    to know both.
+    """
+    with open(latest_release_meta_path, encoding="utf-8") as handle:
+        meta = json.load(handle)
+
+    current_info = inspect_apk_info(current_apk)
+    if meta.get("no_release", False):
+        should_run, reason = decide_release_update(
+            current_info, None, no_release=True
+        )
+        print(reason, flush=True)
+        return should_run
+
+    release_tag = meta.get("tag_name")
+    release_apk = meta.get("x86_64_apk")
+    if not release_apk or not os.path.isfile(release_apk):
+        raise RuntimeError(f"latest release APK missing: {release_apk!r}")
+
+    release_info = inspect_apk_info(release_apk)
+    should_run, reason = decide_release_update(
+        current_info, release_info, release_tag=release_tag
+    )
+    print(reason, flush=True)
+    if not should_run:
+        return False
+
+    adb("install", "-r", release_apk)
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS", check=False)
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        current_apk,
+        expected,
+        expected_version_code=current_info.version_code,
+        require_higher_version=False,
+    )
+    # The checks that follow need an app without history.
+    adb("uninstall", PACKAGE)
+    print(
+        f"ok: updated in-place from {release_tag or 'latest release'} "
+        f"(versionCode {before_vc}) to this build (versionCode {after_vc}) "
+        "without uninstall; history row and file survived",
+        flush=True,
+    )
+    return True
+
+
+def check_update_install(
+    server,
+    folder,
+    current_apk,
+    update_apk,
+    expected,
+    kept_thumb=None,
+):
+    """Downloads a video, installs update_apk in-place, and verifies data survives."""
+    current_info = inspect_apk_info(current_apk)
+    update_info = inspect_apk_info(update_apk)
+    validate_update_pair(current_info, update_info)
+
+    if kept_thumb:
+        assert adb(
+            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+        ).strip() == "yes", f"thumbnail missing before update: {kept_thumb}"
+
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        update_apk,
+        expected,
+        seen_ids={row["id"] for row in saved_rows(folder)},
+        expected_version_code=update_info.version_code,
+        require_higher_version=True,
+    )
+
+    if kept_thumb:
+        assert adb(
+            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+        ).strip() == "yes", f"thumbnail missing after update: {kept_thumb}"
+
+    print(
+        f"ok: updated in-place from versionCode {before_vc} to {after_vc} "
+        "without uninstall; history row and file survived",
+        flush=True,
+    )
+
+
+def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
+    if update_apk:
+        validate_update_pair(inspect_apk_info(apk), inspect_apk_info(update_apk))
+
     with tempfile.TemporaryDirectory() as folder:
         clip = os.urandom(8 * 1024 * 1024)
         with open(os.path.join(folder, "smoke_clip.mp4"), "wb") as handle:
@@ -407,16 +1230,30 @@ def main(apk):
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        make_dash_page(folder, server.server_port)
+        expected = hashlib.sha256(clip).hexdigest()
 
-        adb("install", "-r", apk)
+        make_dash_page(folder, server.server_port)
+        make_hls_clip(folder)
+
+        if latest_release_meta:
+            check_release_update(server, folder, apk, latest_release_meta, expected)
+
+        if old_apk:
+            install_alongside_old(apk, old_apk)
+        else:
+            adb("install", "-r", apk)
+        assert_launcher_activity()
         adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+
+        existing_file = f"{ROOT_DOWNLOADS}/already_here.txt"
+        adb("shell", f"printf 'keep-me' > {existing_file}")
 
         share("Look https://example.com/cold-start")
         wait_for(
             "a share that launches the app opens the link",
             lambda: on_screen("example.com/cold-start"),
         )
+        assert_recent_apps_label()
 
         share("Look https://example.com/while-running")
         wait_for(
@@ -449,20 +1286,64 @@ def main(apk):
         adb("shell", "input keyevent KEYCODE_BACK")
 
         # 10.0.2.2 is the host machine as seen from the emulator.
-        share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")
+        direct_url = f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4"
+        share(direct_url)
         tap(wait_for("the shared video is offered", open_picker))
 
-        expected = hashlib.sha256(clip).hexdigest()
         wait_for(
-            "the video is saved intact to Downloads",
+            "the video is saved intact to Download/Matinee",
             lambda: expected
             in adb("shell", f"sha256sum {SAVED}", check=False),
         )
         assert_single_instance()
-        adb("shell", f"rm {SAVED}")
+        first_row = wait_for_saved_row(
+            folder,
+            "the first direct video has a saved history row",
+            lambda r: r["file_name"] == "smoke_clip.mp4",
+        )
+        assert_row_matches_file(first_row, folder)
+        assert first_row["page_url"] == direct_url, f"wrong page_url: {first_row}"
+        assert first_row["video_key"] == direct_url, f"wrong video_key: {first_row}"
+        assert first_row["duration_ms"] is None, f"expected null duration: {first_row}"
+        assert first_row["quality_label"] is None, f"expected null quality: {first_row}"
+        print("ok: direct video saved in Download/Matinee with identity and page URL", flush=True)
 
-        check_ytdlp(server, folder)
-        check_background_downloads(server, folder, expected)
+        # Download the same filename again without deleting the first one to
+        # prove Android's renamed file name is written into the history row.
+        share(f"{direct_url}?copy=2")
+        tap(wait_for("the duplicate video is offered", open_picker))
+        renamed_row = wait_for_saved_row(
+            folder,
+            "the duplicate download stores Android's changed name",
+            lambda r: r["id"] != first_row["id"]
+            and (r["file_name"] or "").startswith("smoke_clip")
+            and r["file_name"] != "smoke_clip.mp4",
+        )
+        assert_row_matches_file(renamed_row, folder)
+        assert renamed_row["size_bytes"] == len(clip), f"wrong duplicate size: {renamed_row}"
+        assert renamed_row["file_uri"] != first_row["file_uri"], (
+            f"duplicate reused first URI: {renamed_row}"
+        )
+        print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
+        remove_saved_row(renamed_row)
+        remove_saved_row(first_row)
+
+        kept_thumb = check_ytdlp(server, folder)
+        check_cache_clear(server, folder, expected)
+        check_background_downloads(server, folder, expected, kept_thumb)
+
+        if update_apk:
+            check_update_install(
+                server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
+            )
+
+        kept = adb("shell", f"cat {existing_file}", check=False)
+        assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"
+        adb("shell", f"rm -f {existing_file}", check=False)
+        print("ok: existing files in Download stay where they are", flush=True)
+
+        if old_apk:
+            assert_both_installed("at the end of the smoke test")
 
 
 def report_failure():
@@ -473,6 +1354,8 @@ def report_failure():
         "crash log": "logcat -d -b crash",
         "activity events": "logcat -d -b events"
         " | grep -E 'wm_|am_(proc|kill|crash|anr)' | tail -n 80",
+        "saving files": "logcat -d"
+        " | grep -E 'MediaProvider: |SQLiteConstraint' | tail -n 60",
         "last log lines": "logcat -d | tail -n 200",
     }
     for title, command in commands.items():
@@ -484,11 +1367,32 @@ def report_failure():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", help="Path to the Matinee APK to test")
+    parser.add_argument("link", nargs="?", help="Optional real link to download")
+    parser.add_argument(
+        "--old-apk",
+        help="Optional v1.0.1 APK to install first to check side-by-side install",
+    )
+    parser.add_argument(
+        "--update-apk",
+        help="Optional newer-versionCode APK to install over apk without uninstalling",
+    )
+    parser.add_argument(
+        "--latest-release-meta",
+        help="Optional release.json from compare_speed_and_size.py fetch-latest",
+    )
+    args = parser.parse_args()
     try:
-        if len(sys.argv) > 2:
-            check_link(sys.argv[1], sys.argv[2])
+        if args.link:
+            check_link(args.apk, args.link)
         else:
-            main(sys.argv[1])
+            main(
+                args.apk,
+                old_apk=args.old_apk,
+                update_apk=args.update_apk,
+                latest_release_meta=args.latest_release_meta,
+            )
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)

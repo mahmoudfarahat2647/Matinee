@@ -79,6 +79,7 @@ class DownloadVideoUseCase {
     required void Function(String savedPath) onComplete,
     required void Function(String error) onError,
     void Function()? onSaving,
+    void Function(SavedFile savedFile)? onSaved,
   }) async {
     if (request.needsResolve || request.kind == VideoKind.blob) {
       onError('Stream is still resolving...');
@@ -96,6 +97,7 @@ class DownloadVideoUseCase {
         onComplete: onComplete,
         onError: onError,
         onSaving: onSaving,
+        onSaved: onSaved,
       );
       return;
     }
@@ -106,9 +108,12 @@ class DownloadVideoUseCase {
         onComplete: (String tempPath) async {
           onSaving?.call();
           try {
-            final String saved =
-                await storage.saveToDownloads(tempPath, request.suggestedFileName);
-            onComplete(saved);
+            final SavedFile saved = await storage.saveToDownloads(
+              tempPath,
+              request.suggestedFileName,
+            );
+            onSaved?.call(saved);
+            onComplete(saved.uri);
           } catch (e) {
             await deleteTemp?.call(tempPath);
             onError('Save failed: $e');
@@ -136,6 +141,7 @@ class DownloadVideoUseCase {
     required void Function(String savedPath) onComplete,
     required void Function(String error) onError,
     void Function()? onSaving,
+    void Function(SavedFile savedFile)? onSaved,
   }) async {
     final IHlsDownloader? hls = hlsDownloader;
     if (hls == null) {
@@ -162,14 +168,15 @@ class DownloadVideoUseCase {
         onComplete: (String tempPath) async {
           onSaving?.call();
           try {
-            final String saved = await storage.saveToDownloads(
+            final SavedFile saved = await storage.saveToDownloads(
               tempPath,
               VideoUrlMatcher.alignFileNameWithContainer(
                 request.suggestedFileName,
                 tempPath,
               ),
             );
-            onComplete(saved);
+            onSaved?.call(saved);
+            onComplete(saved.uri);
           } catch (e) {
             await deleteTemp?.call(tempPath);
             onError('Save failed: $e');

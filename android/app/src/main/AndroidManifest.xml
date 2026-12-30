@@ -10,9 +10,12 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
-        android:label="downloader"
+        android:label="Matinee"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <!-- singleTask: a share from another app must reach the running
              instance instead of opening a second copy in the sender's task. -->
         <activity

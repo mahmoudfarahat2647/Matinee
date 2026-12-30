@@ -50,6 +50,17 @@ object DownloadHub : EventChannel.StreamHandler {
                         call.argument<String>("id")?.let { service?.cancelJob(it) }
                         result.success(null)
                     }
+                    "resume" -> {
+                        if (service == null) {
+                            try {
+                                DownloadService.resume(appContext)
+                            } catch (e: IllegalStateException) {
+                                result.error("NOT_ALLOWED", e.message, null)
+                                return@setMethodCallHandler
+                            }
+                        }
+                        result.success(null)
+                    }
                     "isRunning" -> result.success(service != null)
                     else -> result.notImplemented()
                 }

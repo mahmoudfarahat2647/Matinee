@@ -36,7 +36,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - run: flutter analyze --no-pub
       - run: flutter test --no-pub
-      - name: Test the signature check
+      - name: Test CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
   test_signing_setup:
@@ -141,6 +141,38 @@ jobs:
       - name: Build release APKs with temporary debug key
         if: steps.signing.outputs.enabled != 'true'
         run: flutter build apk --release --split-per-abi --no-pub
+      - name: Save release APKs and prepare update test version
+        id: first_build
+        run: |
+          mkdir -p release-apks
+          mv build/app/outputs/flutter-apk/app-*-release.apk release-apks/
+          build_number=$(sed -nE 's/^version: *[0-9]+\.[0-9]+\.[0-9]+\+([0-9]+).*/\1/p' pubspec.yaml)
+          if [ -z "$build_number" ]; then
+            build_number=1
+          fi
+          next_build=$((build_number + 1))
+          echo "next_build=$next_build" >> "$GITHUB_OUTPUT"
+          echo "Saved release APKs; update test APK will use build number $next_build (was $build_number)."
+      - name: Build newer x86_64 APK for update test (signed)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NEXT_BUILD: ${{ steps.first_build.outputs.next_build }}
+        run: |
+          flutter build apk --release --split-per-abi --target-platform android-x64 --build-number="$NEXT_BUILD" --no-pub
+          mkdir -p update-apk
+          mv build/app/outputs/flutter-apk/app-x86_64-release.apk update-apk/app-x86_64-update-test.apk
+      - name: Build newer x86_64 APK for update test (debug key)
+        if: steps.signing.outputs.enabled != 'true'
+        env:
+          NEXT_BUILD: ${{ steps.first_build.outputs.next_build }}
+        run: |
+          flutter build apk --release --split-per-abi --target-platform android-x64 --build-number="$NEXT_BUILD" --no-pub
+          mkdir -p update-apk
+          mv build/app/outputs/flutter-apk/app-x86_64-release.apk update-apk/app-x86_64-update-test.apk
       - name: Remove temporary keystore copy
         if: always()
         run: rm -f "$RUNNER_TEMP/matinee-release.jks"
@@ -148,15 +180,162 @@ jobs:
         if: steps.signing.outputs.enabled == 'true'
         env:
           EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
-        run: python3 .github/scripts/verify_apk_signature.py --expected "$EXPECTED_SHA256" build/app/outputs/flutter-apk/app-*-release.apk
+        run: python3 .github/scripts/verify_apk_signature.py --expected "$EXPECTED_SHA256" release-apks/app-*-release.apk update-apk/app-x86_64-update-test.apk
       - name: Show APK sizes
-        run: ls -l build/app/outputs/flutter-apk/app-*-release.apk
+        run: ls -l release-apks/app-*-release.apk update-apk/app-x86_64-update-test.apk
+      - name: Check arm64 APK size limit
+        run: python3 .github/scripts/compare_speed_and_size.py check-size release-apks/app-arm64-v8a-release.apk
+      - name: Verify backup is disabled in built APK
+        run: |
+          python3 - "$ANDROID_HOME" release-apks/app-*-release.apk <<'PY'
+          import glob
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          sdk = sys.argv[1]
+          apks = sys.argv[2:]
+          if not apks:
+              raise SystemExit("No APKs found")
+          apkanalyzer = os.path.join(sdk, "cmdline-tools", "latest", "bin", "apkanalyzer")
+          aapt2_candidates = sorted(
+              glob.glob(os.path.join(sdk, "build-tools", "*", "aapt2")),
+              key=lambda p: tuple(int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(p)))),
+          )
+          if not aapt2_candidates:
+              raise SystemExit("aapt2 not found in ANDROID_HOME/build-tools")
+          aapt2 = aapt2_candidates[-1]
+
+          required_domains = {
+              "root", "file", "database", "sharedpref", "external",
+              "device_root", "device_file", "device_database", "device_sharedpref",
+          }
+          ns = "{http://schemas.android.com/apk/res/android}"
+
+          def resolve_xml_path(apk, rules_ref):
+              dump = subprocess.check_output([aapt2, "dump", "resources", apk], text=True)
+              target = rules_ref.lstrip("@")
+              if target.startswith("ref/"):
+                  target = target[4:]
+              if target.startswith("0x"):
+                  pattern = rf"resource\s+{re.escape(target)}\b[^\n]*\n\s*\([^)]*\)\s*\(file\)\s*(\S+)"
+              else:
+                  pattern = rf"resource\s+0x[0-9a-f]+\s+{re.escape(target)}\b[^\n]*\n\s*\([^)]*\)\s*\(file\)\s*(\S+)"
+              match = re.search(pattern, dump, re.IGNORECASE)
+              if match:
+                  return match.group(1)
+              matching_lines = [
+                  line for line in dump.splitlines()
+                  if "data_extraction_rules" in line or target.lower() in line.lower()
+              ]
+              raise SystemExit(
+                  f"{apk}: could not resolve {rules_ref!r} in aapt2 dump resources: {matching_lines}"
+              )
+
+          for apk in apks:
+              manifest_xml = subprocess.check_output(
+                  [apkanalyzer, "manifest", "print", apk], text=True
+              )
+              root = ET.fromstring(manifest_xml)
+              app = root.find("application")
+              if app is None:
+                  raise SystemExit(f"{apk}: missing <application>")
+              if app.get(f"{ns}allowBackup") != "false":
+                  raise SystemExit(f"{apk}: expected allowBackup=false, got {app.get(f'{ns}allowBackup')!r}")
+              if app.get(f"{ns}fullBackupContent") != "false":
+                  raise SystemExit(f"{apk}: expected fullBackupContent=false, got {app.get(f'{ns}fullBackupContent')!r}")
+              rules_ref = app.get(f"{ns}dataExtractionRules")
+              if not rules_ref:
+                  raise SystemExit(f"{apk}: missing android:dataExtractionRules")
+
+              xml_path = resolve_xml_path(apk, rules_ref)
+              rules_xml = subprocess.check_output(
+                  [apkanalyzer, "resources", "xml", apk, "--file", xml_path], text=True
+              )
+              rules = ET.fromstring(rules_xml)
+              for section in ("cloud-backup", "device-transfer"):
+                  node = rules.find(section)
+                  if node is None:
+                      raise SystemExit(f"{apk}: missing <{section}> in {xml_path}")
+                  excluded = {
+                      el.get("domain")
+                      for el in node.findall("exclude")
+                      if el.get("path") == "."
+                  }
+                  missing = required_domains - excluded
+                  if missing:
+                      raise SystemExit(
+                          f"{apk}: <{section}> in {xml_path} missing path='.' excludes for {sorted(missing)}"
+                      )
+              print(f"ok: {apk} disables backup and excludes all domains via {xml_path}")
+          PY
+      - name: Verify app id and name in built APK
+        run: |
+          python3 - "$ANDROID_HOME" release-apks/app-*-release.apk <<'PY'
+          import glob
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          sdk = sys.argv[1]
+          apks = sys.argv[2:]
+          if not apks:
+              raise SystemExit("No APKs found")
+          apkanalyzer = os.path.join(sdk, "cmdline-tools", "latest", "bin", "apkanalyzer")
+          aapt2_candidates = sorted(
+              glob.glob(os.path.join(sdk, "build-tools", "*", "aapt2")),
+              key=lambda p: tuple(int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(p)))),
+          )
+          if not aapt2_candidates:
+              raise SystemExit("aapt2 not found in ANDROID_HOME/build-tools")
+          aapt2 = aapt2_candidates[-1]
+
+          expected_id = "io.github.mahmoudfarahat2647.matinee"
+          expected_label = "Matinee"
+          expected_activity = "com.example.downloader.MainActivity"
+          expected_service = "com.example.downloader.DownloadService"
+          ns = "{http://schemas.android.com/apk/res/android}"
+
+          for apk in apks:
+              badging = subprocess.check_output([aapt2, "dump", "badging", apk], text=True)
+              pkg_match = re.search(r"^package:\s+name='([^']+)'", badging, re.MULTILINE)
+              if not pkg_match or pkg_match.group(1) != expected_id:
+                  raise SystemExit(f"{apk}: expected package {expected_id!r}, got {pkg_match.group(1) if pkg_match else None!r}")
+              label_match = re.search(r"^application-label:'([^']*)'", badging, re.MULTILINE)
+              if not label_match or label_match.group(1) != expected_label:
+                  raise SystemExit(f"{apk}: expected application-label {expected_label!r}, got {label_match.group(1) if label_match else None!r}")
+              act_match = re.search(r"^launchable-activity:\s+name='([^']+)'", badging, re.MULTILINE)
+              if not act_match or act_match.group(1) != expected_activity:
+                  raise SystemExit(f"{apk}: expected launchable-activity {expected_activity!r}, got {act_match.group(1) if act_match else None!r}")
+
+              manifest_xml = subprocess.check_output([apkanalyzer, "manifest", "print", apk], text=True)
+              root = ET.fromstring(manifest_xml)
+              if root.get("package") != expected_id:
+                  raise SystemExit(f"{apk}: manifest package={root.get('package')!r}, expected {expected_id!r}")
+              app = root.find("application")
+              if app is None or app.get(f"{ns}label") != expected_label:
+                  raise SystemExit(f"{apk}: manifest application label={app.get(f'{ns}label') if app is not None else None!r}")
+              services = {el.get(f"{ns}name") for el in app.findall("service")}
+              if expected_service not in services:
+                  raise SystemExit(f"{apk}: expected service {expected_service!r} in {sorted(services)}")
+              print(f"ok: {apk} id={expected_id} label={expected_label} activity={expected_activity}")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: downloader-apk
-          path: build/app/outputs/flutter-apk/app-*-release.apk
+          path: release-apks/app-*-release.apk
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-test-apk
+          path: update-apk/app-x86_64-update-test.apk
+          if-no-files-found: error
+          retention-days: 7
 
   test_signing:
     name: Test release signing
@@ -229,7 +408,7 @@ jobs:
     name: Share and download on an emulator
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -238,6 +417,21 @@ jobs:
         with:
           name: downloader-apk
           path: apk
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-test-apk
+          path: update-apk
+      - name: Download released v1.0.1 APK for side-by-side install check
+        run: |
+          mkdir -p old-apk
+          curl -fsSL -o old-apk/app-x86_64-release.apk \
+            https://github.com/mahmoudfarahat2647/downloader/releases/download/v1.0.1/app-x86_64-release.apk
+          echo "0b2f20148a249bb9379926399887bde7549c7d6da07ec9ea566c7605423fa285  old-apk/app-x86_64-release.apk" | sha256sum --check --strict
+      - name: Download latest published release for speed and size comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/compare_speed_and_size.py fetch-latest --repo "$GH_REPO" --out-dir latest-release
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -253,12 +447,24 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk
+          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk --old-apk old-apk/app-x86_64-release.apk --update-apk update-apk/app-x86_64-update-test.apk --latest-release-meta latest-release/release.json
+      - name: Compare speed and size with latest release
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          # Not google_apis: Play services update themselves after boot, and
+          # Android then kills every app using one of their providers.
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: python3 .github/scripts/compare_speed_and_size.py compare --apk apk/app-x86_64-release.apk --arm64-apk apk/app-arm64-v8a-release.apk --baseline-meta latest-release/release.json --summary-out compare-summary.md --json-out compare-report.json
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-test-failure
-          path: smoke-*
+          path: |
+            smoke-*
+            compare-*
           retention-days: 7
 
   site:
