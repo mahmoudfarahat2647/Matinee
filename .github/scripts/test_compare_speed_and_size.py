@@ -358,6 +358,117 @@ class InstallApkTest(unittest.TestCase):
         self.assertEqual(calls, [("install", "-r", "/tmp/app.apk")])
 
 
+class AlternatingRunsTest(unittest.TestCase):
+    """The machine's speed drifts, so neither build may be measured in one go."""
+
+    def _measure(self, baseline, rounds=3):
+        """Runs measure_builds without a device; returns (events, results)."""
+        events = []
+
+        def fake_prepare(label, apk_path, watch_url, other_package=None):
+            events.append(("prepare", apk_path, other_package))
+            return apk_path
+
+        def fake_launch(prepared, number):
+            events.append(("launch", prepared))
+            return float(len(events)), 1.0
+
+        def fake_share(prepared, number):
+            events.append(("share", prepared))
+            return float(len(events)), 2.0
+
+        with (
+            mock.patch.object(cmp_tool, "prepare_build", side_effect=fake_prepare),
+            mock.patch.object(cmp_tool, "time_launch", side_effect=fake_launch),
+            mock.patch.object(cmp_tool, "time_share", side_effect=fake_share),
+        ):
+            results = cmp_tool.measure_builds(
+                baseline,
+                cmp_tool.Build("this build", "new.apk", "io.example.new"),
+                "http://10.0.2.2/watch.html",
+                rounds=rounds,
+            )
+        return events, results
+
+    def test_schedule_alternates_and_swaps_who_goes_first(self):
+        # One round each: old new | new old | old new. Neighbours are joined,
+        # because staying on a build needs no new install.
+        self.assertEqual(
+            cmp_tool.build_schedule(3, has_baseline=True),
+            [("baseline", 1), ("current", 2), ("baseline", 2), ("current", 1)],
+        )
+
+    def test_schedule_without_a_release_is_this_build_alone(self):
+        self.assertEqual(
+            cmp_tool.build_schedule(3, has_baseline=False), [("current", 3)]
+        )
+
+    def test_builds_take_turns_and_get_the_same_number_of_runs(self):
+        events, (base, curr) = self._measure(
+            cmp_tool.Build("latest release", "old.apk", "com.example.old")
+        )
+        self.assertEqual(
+            [e for e in events if e[0] == "prepare"],
+            [
+                ("prepare", "old.apk", "io.example.new"),
+                ("prepare", "new.apk", "com.example.old"),
+                ("prepare", "old.apk", "io.example.new"),
+                ("prepare", "new.apk", "com.example.old"),
+            ],
+        )
+        launches, shares = 3 * cmp_tool.LAUNCHES_PER_ROUND, 3 * cmp_tool.SHARES_PER_ROUND
+        for result in (base, curr):
+            self.assertEqual(len(result[0].samples_ms), launches)
+            self.assertEqual(len(result[0].poll_errors_ms), launches)
+            self.assertEqual(len(result[1].samples_ms), shares)
+            self.assertEqual(result[1].poll_errors_ms, [2.0] * shares)
+        for apk in ("old.apk", "new.apk"):
+            self.assertEqual(events.count(("launch", apk)), launches)
+            self.assertEqual(events.count(("share", apk)), shares)
+
+    def test_each_run_belongs_to_the_build_prepared_just_before_it(self):
+        # With one id, installing a build removes the other, so timing a build
+        # that was not prepared last would time the wrong one.
+        events, _ = self._measure(
+            cmp_tool.Build("latest release", "old.apk", "io.example.new")
+        )
+        installed = None
+        for event in events:
+            if event[0] == "prepare":
+                installed = event[1]
+            else:
+                self.assertEqual(event[1], installed)
+
+    def test_no_release_measures_this_build_alone(self):
+        events, (base, curr) = self._measure(None)
+        self.assertIsNone(base)
+        self.assertEqual(
+            [e for e in events if e[0] == "prepare"], [("prepare", "new.apk", None)]
+        )
+        self.assertEqual(len(curr[0].samples_ms), 3 * cmp_tool.LAUNCHES_PER_ROUND)
+
+    def test_too_few_runs_for_a_median_are_refused(self):
+        with self.assertRaises(ValueError):
+            self._measure(None, rounds=1)
+
+    def test_summary_says_how_the_runs_were_taken(self):
+        launch = cmp_tool.TimingResult(samples_ms=[1000] * 9, poll_errors_ms=[50] * 9)
+        share = cmp_tool.TimingResult(samples_ms=[5000] * 6, poll_errors_ms=[50] * 6)
+        report = cmp_tool.ComparisonReport(
+            baseline_tag="v1.0.1",
+            no_release=False,
+            launch_baseline=launch,
+            launch_current=launch,
+            qualities_baseline=share,
+            qualities_current=share,
+            arm64_baseline_bytes=63_101_286,
+            arm64_current_bytes=63_101_286,
+        )
+        md = cmp_tool.format_summary_markdown(report, [], [])
+        self.assertIn("median of 9 launches and 6 shares", md)
+        self.assertIn("take turns", md)
+
+
 class ScreencapHelpersTest(unittest.TestCase):
     def test_parse_screencap_supports_12_and_16_byte_headers(self):
         for header_size in (12, 16):

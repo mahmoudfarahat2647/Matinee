@@ -3,7 +3,7 @@
 Subcommands:
   check-size <arm64_apk>
   fetch-latest --repo <owner/repo> --out-dir <dir>
-  compare --apk <x86_64_apk> --arm64-apk <arm64_apk> [--baseline-meta <release.json>] [--runs 5]
+  compare --apk <x86_64_apk> --arm64-apk <arm64_apk> [--baseline-meta <release.json>] [--rounds 3]
 """
 
 import argparse
@@ -31,7 +31,10 @@ MAX_ARM64_BYTES = 70_000_000
 SLOWDOWN_WARN_NUMERATOR = 6  # 120% = 6/5 (exact rational boundary for +20%)
 SLOWDOWN_WARN_DENOMINATOR = 5
 MIN_RUNS = 3
-DEFAULT_RUNS = 5
+DEFAULT_ROUNDS = 3
+# Launches are short and vary the most, so they get more runs.
+LAUNCHES_PER_ROUND = 3
+SHARES_PER_ROUND = 2
 
 ARM64_ASSET_NAME = "app-arm64-v8a-release.apk"
 X86_64_ASSET_NAME = "app-x86_64-release.apk"
@@ -64,6 +67,29 @@ class ApkMetadata:
 
     package: str
     activity: str
+
+
+@dataclass(frozen=True)
+class Build:
+    """One of the two builds being compared."""
+
+    label: str
+    apk_path: str
+    package: str
+
+
+@dataclass(frozen=True)
+class PreparedBuild:
+    """An installed, warmed-up build with the pixels its timed runs wait for."""
+
+    label: str
+    package: str
+    activity: str
+    watch_url: str
+    launch_ref: bytes
+    launch_slices: list[tuple[int, int]]
+    qual_ref: bytes
+    qual_slices: list[tuple[int, int]]
 
 
 @dataclass(frozen=True)
@@ -738,19 +764,39 @@ def make_dash_fixture(folder: str, port: int) -> None:
         )
 
 
-def measure_build(
+def build_schedule(rounds: int, has_baseline: bool) -> list[tuple[str, int]]:
+    """Returns which build is measured when, as (build, rounds in a row).
+
+    The speed of a CI machine drifts, so the builds take turns, and swap who
+    goes first every round. Neighbouring rounds of one build are joined, which
+    saves an install and a warm-up.
+    """
+    if not has_baseline:
+        return [("current", rounds)]
+    schedule: list[tuple[str, int]] = []
+    for index in range(rounds):
+        pair = ("baseline", "current") if index % 2 == 0 else ("current", "baseline")
+        for build in pair:
+            if schedule and schedule[-1][0] == build:
+                schedule[-1] = (build, schedule[-1][1] + 1)
+            else:
+                schedule.append((build, 1))
+    return schedule
+
+
+def prepare_build(
     label: str,
     apk_path: str,
     watch_url: str,
-    runs: int,
     other_package: str | None = None,
-) -> tuple[TimingResult, TimingResult]:
-    """Installs apk_path, runs 1 uncounted warm-up, then runs timed launch and qualities checks."""
-    if runs < MIN_RUNS:
-        raise ValueError(f"runs must be at least {MIN_RUNS}, got {runs}")
+) -> PreparedBuild:
+    """Installs apk_path with no data and warms it up, without counting anything.
 
+    Runs at every turn, because installing one build removes the other when both
+    have the same id and different keys.
+    """
     meta = inspect_apk(apk_path)
-    print(f"\n=== Measuring {label} ({meta.package}) ===", flush=True)
+    print(f"\n=== Preparing {label} ({meta.package}) ===", flush=True)
     if other_package and other_package != meta.package:
         adb("shell", f"am force-stop {shlex.quote(other_package)}", check=False)
 
@@ -799,54 +845,92 @@ def measure_build(
         flush=True,
     )
 
-    # Timed launch runs (cold start after yt-dlp warm-up).
-    launch_samples: list[float] = []
-    launch_errors: list[float] = []
-    launch_cmd = _launch_cmd(meta.activity)
-    for i in range(1, runs + 1):
-        adb("shell", f"am force-stop {shlex.quote(meta.package)}")
-        adb("shell", "input keyevent KEYCODE_HOME")
-        time.sleep(0.8)
-        _wait_until_differs(launch_ref, launch_slices, f"{label} pre-launch #{i}")
-        elapsed_ms, err_ms, score = _measure_event_on_device(
-            launch_cmd, launch_ref, launch_slices, timeout=90.0
-        )
-        # Confirm outside the timer that the real accessibility node is present.
-        wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{label} launch #{i} confirm", timeout=15.0)
-        launch_samples.append(elapsed_ms)
-        launch_errors.append(err_ms)
-        print(
-            f"[{label}] launch {i}/{runs}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
-            flush=True,
-        )
+    return PreparedBuild(
+        label=label,
+        package=meta.package,
+        activity=meta.activity,
+        watch_url=watch_url,
+        launch_ref=launch_ref,
+        launch_slices=launch_slices,
+        qual_ref=qual_ref,
+        qual_slices=qual_slices,
+    )
 
-    # Timed share -> qualities runs (app process warm in background, sheet closed).
-    qual_samples: list[float] = []
-    qual_errors: list[float] = []
-    share_cmd = _share_cmd(meta.activity, watch_url)
-    for i in range(1, runs + 1):
-        adb("shell", "input keyevent KEYCODE_HOME")
-        time.sleep(0.8)
-        pid = adb("shell", f"pidof {shlex.quote(meta.package)}", check=False).strip()
-        if not pid:
-            raise RuntimeError(f"[{label}] app process died before qualities run #{i}")
-        _wait_until_differs(qual_ref, qual_slices, f"{label} pre-share #{i}")
-        elapsed_ms, err_ms, score = _measure_event_on_device(
-            share_cmd, qual_ref, qual_slices, timeout=120.0
+
+def time_launch(build: PreparedBuild, number: int) -> tuple[float, float]:
+    """Times one cold start and returns (elapsed_ms, poll_error_ms)."""
+    adb("shell", f"am force-stop {shlex.quote(build.package)}")
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(0.8)
+    _wait_until_differs(build.launch_ref, build.launch_slices, f"{build.label} pre-launch #{number}")
+    elapsed_ms, err_ms, score = _measure_event_on_device(
+        _launch_cmd(build.activity), build.launch_ref, build.launch_slices, timeout=90.0
+    )
+    # Confirm outside the timer that the real accessibility node is present.
+    wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{build.label} launch #{number} confirm", timeout=15.0)
+    print(
+        f"[{build.label}] launch {number}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
+        flush=True,
+    )
+    return elapsed_ms, err_ms
+
+
+def time_share(build: PreparedBuild, number: int) -> tuple[float, float]:
+    """Times one share to the running app and returns (elapsed_ms, poll_error_ms)."""
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(0.8)
+    pid = adb("shell", f"pidof {shlex.quote(build.package)}", check=False).strip()
+    if not pid:
+        raise RuntimeError(f"[{build.label}] app process died before qualities run #{number}")
+    _wait_until_differs(build.qual_ref, build.qual_slices, f"{build.label} pre-share #{number}")
+    elapsed_ms, err_ms, score = _measure_event_on_device(
+        _share_cmd(build.activity, build.watch_url), build.qual_ref, build.qual_slices, timeout=120.0
+    )
+    wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{build.label} qualities #{number} confirm", timeout=15.0)
+    print(
+        f"[{build.label}] qualities {number}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
+        flush=True,
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+    _wait_until_differs(build.qual_ref, build.qual_slices, f"{build.label} post-share #{number}")
+    return elapsed_ms, err_ms
+
+
+def measure_builds(
+    baseline: Build | None,
+    current: Build,
+    watch_url: str,
+    rounds: int = DEFAULT_ROUNDS,
+) -> tuple[tuple[TimingResult, TimingResult] | None, tuple[TimingResult, TimingResult]]:
+    """Measures both builds in turns and returns (launch, qualities) for each."""
+    if rounds * min(LAUNCHES_PER_ROUND, SHARES_PER_ROUND) < MIN_RUNS:
+        raise ValueError(f"{rounds} round(s) give fewer than {MIN_RUNS} runs")
+
+    builds = {"current": current}
+    if baseline is not None:
+        builds["baseline"] = baseline
+    launches: dict[str, list[tuple[float, float]]] = {name: [] for name in builds}
+    shares: dict[str, list[tuple[float, float]]] = {name: [] for name in builds}
+
+    for name, count in build_schedule(rounds, has_baseline=baseline is not None):
+        build = builds[name]
+        other = next((b.package for n, b in builds.items() if n != name), None)
+        prepared = prepare_build(build.label, build.apk_path, watch_url, other_package=other)
+        for _ in range(count * LAUNCHES_PER_ROUND):
+            launches[name].append(time_launch(prepared, len(launches[name]) + 1))
+        # The last launch leaves the app running, which the shares need.
+        for _ in range(count * SHARES_PER_ROUND):
+            shares[name].append(time_share(prepared, len(shares[name]) + 1))
+
+    def result(runs: list[tuple[float, float]]) -> TimingResult:
+        return TimingResult(
+            samples_ms=[elapsed for elapsed, _ in runs],
+            poll_errors_ms=[error for _, error in runs],
         )
-        wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{label} qualities #{i} confirm", timeout=15.0)
-        qual_samples.append(elapsed_ms)
-        qual_errors.append(err_ms)
-        print(
-            f"[{label}] qualities {i}/{runs}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
-            flush=True,
-        )
-        adb("shell", "input keyevent KEYCODE_BACK")
-        _wait_until_differs(qual_ref, qual_slices, f"{label} post-share #{i}")
 
     return (
-        TimingResult(samples_ms=launch_samples, poll_errors_ms=launch_errors),
-        TimingResult(samples_ms=qual_samples, poll_errors_ms=qual_errors),
+        (result(launches["baseline"]), result(shares["baseline"])) if baseline is not None else None,
+        (result(launches["current"]), result(shares["current"])),
     )
 
 
@@ -954,8 +1038,10 @@ def format_summary_markdown(
 
     lines.append("")
     lines.append(
-        f"Measured on the same emulator: 1 uncounted warm-up per build (unpacks yt-dlp), "
-        f"then median of {len(report.launch_current.samples_ms)} runs. "
+        f"Measured on the same emulator: median of {len(report.launch_current.samples_ms)} launches "
+        f"and {len(report.qualities_current.samples_ms)} shares per build. "
+        + ("" if report.no_release else "The builds take turns, so a slow moment hits both. ")
+        + "An uncounted warm-up (unpacks yt-dlp) follows every install. "
         "Slowdown over 20% warns only; arm64 APK over 70,000,000 bytes fails."
     )
     lines.append("")
@@ -1085,9 +1171,6 @@ def _cmd_fetch_latest(repo: str, out_dir: str) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    if args.runs < MIN_RUNS:
-        _emit_annotation("error", f"--runs must be at least {MIN_RUNS}, got {args.runs}")
-        return 1
     if not os.path.isfile(args.apk):
         _emit_annotation("error", f"x86_64 APK not found: {args.apk}")
         return 1
@@ -1128,24 +1211,15 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         watch_url = f"http://10.0.2.2:{server.server_port}/watch.html"
 
         try:
-            launch_base: TimingResult | None = None
-            qual_base: TimingResult | None = None
-            if baseline_apk and baseline_meta:
-                launch_base, qual_base = measure_build(
-                    f"latest release ({baseline_tag})",
-                    baseline_apk,
-                    watch_url,
-                    runs=args.runs,
-                    other_package=current_meta.package,
-                )
-
-            launch_curr, qual_curr = measure_build(
-                "this build",
-                args.apk,
+            base_result, (launch_curr, qual_curr) = measure_builds(
+                Build(f"latest release ({baseline_tag})", baseline_apk, baseline_meta.package)
+                if baseline_apk and baseline_meta
+                else None,
+                Build("this build", args.apk, current_meta.package),
                 watch_url,
-                runs=args.runs,
-                other_package=baseline_meta.package if baseline_meta else None,
+                rounds=args.rounds,
             )
+            launch_base, qual_base = base_result or (None, None)
         except BaseException:
             with open("compare-screen.png", "wb") as shot:
                 subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
@@ -1202,7 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--apk", required=True, help="Path to this build's x86_64 APK")
     p_cmp.add_argument("--arm64-apk", required=True, help="Path to this build's arm64 APK")
     p_cmp.add_argument("--baseline-meta", help="Path to release.json produced by fetch-latest")
-    p_cmp.add_argument("--runs", type=int, default=DEFAULT_RUNS)
+    p_cmp.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     p_cmp.add_argument("--summary-out", help="Optional path to write Markdown summary")
     p_cmp.add_argument("--json-out", help="Optional path to write JSON report")
 
