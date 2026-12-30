@@ -59,8 +59,67 @@ jobs:
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"'
       - name: Verify the bundled yt-dlp
         run: sha256sum --check --strict android/ytdlp.sha256
+      - name: Prepare release signing
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          missing=()
+          [ -n "$KEYSTORE_B64" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "$KEYSTORE_PASSWORD" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "$KEY_ALIAS" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "$KEY_PASSWORD" ] || missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -eq 4 ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release signing secrets are not set; building with a temporary debug key and skipping release publishing."
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Incomplete release signing secrets. Missing: ${missing[*]}"
+            exit 1
+          fi
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::ANDROID_CERT_SHA256 repository variable is not set; cannot verify release APK signatures."
+            exit 1
+          fi
+          keystore_path="$RUNNER_TEMP/matinee-release.jks"
+          python3 - "$keystore_path" <<'PY'
+          import base64, os, sys
+          raw = "".join(os.environ["KEYSTORE_B64"].split())
+          data = base64.b64decode(raw, validate=True)
+          if not data:
+              raise SystemExit("Decoded keystore is empty")
+          path = sys.argv[1]
+          fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as f:
+              f.write(data)
+          PY
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "keystore_path=$keystore_path" >> "$GITHUB_OUTPUT"
       - run: flutter pub get --enforce-lockfile
-      - run: flutter build apk --release --split-per-abi --no-pub
+      - name: Build signed release APKs
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --split-per-abi --no-pub
+      - name: Build release APKs with temporary debug key
+        if: steps.signing.outputs.enabled != 'true'
+        run: flutter build apk --release --split-per-abi --no-pub
+      - name: Remove temporary keystore copy
+        if: always()
+        run: rm -f "$RUNNER_TEMP/matinee-release.jks"
+      - name: Verify release APK signatures
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: python3 .github/scripts/verify_apk_signature.py --expected "$EXPECTED_SHA256" build/app/outputs/flutter-apk/app-*-release.apk
       - name: Show APK sizes
         run: ls -l build/app/outputs/flutter-apk/app-*-release.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -69,6 +128,79 @@ jobs:
           path: build/app/outputs/flutter-apk/app-*-release.apk
           if-no-files-found: error
           retention-days: 14
+
+  test_signing:
+    name: Test release signing
+    # Proves the Gradle signing config and fingerprint check with a throwaway
+    # key until the owner stores ANDROID_CERT_SHA256.
+    if: vars.ANDROID_CERT_SHA256 == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Install Android SDK platform
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"'
+      - name: Generate throwaway signing key
+        id: throwaway
+        run: |
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          password_path="$RUNNER_TEMP/throwaway-password"
+          keystore_path="$RUNNER_TEMP/throwaway-release.jks"
+          (umask 077 && printf '%s' "$password" > "$password_path")
+          export THROWAWAY_PASSWORD="$password"
+          keytool -genkeypair -J-Duser.language=en -storetype PKCS12 \
+            -keystore "$keystore_path" \
+            -storepass:env THROWAWAY_PASSWORD \
+            -keypass:env THROWAWAY_PASSWORD \
+            -alias matinee -keyalg RSA -keysize 2048 -validity 1 \
+            -dname "CN=Matinee CI Throwaway, O=Matinee, C=EG"
+          fingerprint="$(keytool -list -v -J-Duser.language=en \
+            -keystore "$keystore_path" \
+            -storepass:env THROWAWAY_PASSWORD \
+            -alias matinee | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | tr -d ':' | tr 'A-F' 'a-f')"
+          test "${#fingerprint}" -eq 64
+          echo "keystore_path=$keystore_path" >> "$GITHUB_OUTPUT"
+          echo "password_path=$password_path" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - run: flutter pub get --enforce-lockfile
+      - name: Build APK with throwaway signing key
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.throwaway.outputs.keystore_path }}
+          PASSWORD_PATH: ${{ steps.throwaway.outputs.password_path }}
+          ANDROID_KEY_ALIAS: matinee
+        run: |
+          password="$(cat "$PASSWORD_PATH")"
+          echo "::add-mask::$password"
+          export ANDROID_KEYSTORE_PASSWORD="$password"
+          export ANDROID_KEY_PASSWORD="$password"
+          flutter build apk --release --split-per-abi --target-platform android-x64 --no-pub
+      - name: Verify matching fingerprint passes and wrong fingerprint fails
+        env:
+          EXPECTED_SHA256: ${{ steps.throwaway.outputs.fingerprint }}
+        run: |
+          apk="build/app/outputs/flutter-apk/app-x86_64-release.apk"
+          python3 .github/scripts/verify_apk_signature.py --expected "$EXPECTED_SHA256" "$apk"
+          if python3 .github/scripts/verify_apk_signature.py --expected "0000000000000000000000000000000000000000000000000000000000000000" "$apk"; then
+            echo "::error::Expected wrong fingerprint check to fail"
+            exit 1
+          fi
+          echo "Confirmed wrong fingerprint check fails as expected."
+      - name: Remove throwaway signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/throwaway-release.jks" "$RUNNER_TEMP/throwaway-password"
 
   smoke:
     name: Share and download on an emulator
@@ -142,7 +274,8 @@ jobs:
 
   release:
     name: Publish release
-    # Publishes the tested APKs once per pubspec.yaml version.
+    # Publishes the tested APKs once per pubspec.yaml version when fixed
+    # release signing is configured and verified.
     needs: [check, smoke]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -153,11 +286,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check release signing configuration
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          missing=()
+          [ -n "$KEYSTORE_B64" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "$KEYSTORE_PASSWORD" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "$KEY_ALIAS" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "$KEY_PASSWORD" ] || missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -eq 4 ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release signing secrets are not set; skipping release publishing."
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Incomplete release signing secrets. Missing: ${missing[*]}"
+            exit 1
+          fi
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::ANDROID_CERT_SHA256 repository variable is not set; refusing to publish without fingerprint check."
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.signing.outputs.ready == 'true'
         with:
           name: downloader-apk
           path: apk
-      - name: Publish the version unless it is already released
+      - name: Check whether version is already released
+        id: version
+        if: steps.signing.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -167,11 +331,26 @@ jobs:
           tag="v$version"
           if gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' | grep -Fxq "$tag"; then
             echo "::notice::$tag is already released; raise the version in pubspec.yaml to publish a new one"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Verify APK signatures against stored fingerprint
+        if: steps.signing.outputs.ready == 'true' && steps.version.outputs.publish == 'true'
+        env:
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: python3 .github/scripts/verify_apk_signature.py --expected "$EXPECTED_SHA256" apk/app-*-release.apk
+      - name: Publish release
+        if: steps.signing.outputs.ready == 'true' && steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
           cat > notes.md <<'EOF'
           Install `app-arm64-v8a-release.apk` on most phones, or `app-armeabi-v7a-release.apk` on older 32-bit ones. `app-x86_64-release.apk` is for emulators.
-
-          Builds are signed with a temporary key. If Android refuses to install over an older copy, uninstall that copy first.
           EOF
-          gh release create "$tag" apk/app-*-release.apk --target "$GITHUB_SHA" --title "Video Downloader $version" --notes-file notes.md --generate-notes
+          gh release create "$TAG" apk/app-*-release.apk --target "$GITHUB_SHA" --title "Matinee $VERSION" --notes-file notes.md --generate-notes
