@@ -128,7 +128,7 @@ class VerifyApkSignatureTest(unittest.TestCase):
 
             with (
                 mock.patch.object(verifier.shutil, "which", return_value=None),
-                mock.patch.dict(os.environ, {"ANDROID_HOME": tmp}, clear=False),
+                mock.patch.dict(os.environ, {"ANDROID_HOME": tmp}, clear=True),
             ):
                 self.assertEqual(verifier.find_apksigner(), new_tool)
 
