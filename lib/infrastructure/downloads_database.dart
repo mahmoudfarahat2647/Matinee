@@ -1,0 +1,135 @@
+import 'package:sqflite/sqflite.dart';
+
+/// Opens and migrates the shared `downloads.db` database.
+///
+/// Both the screen and download service engines share one connection through
+/// sqflite's static table, so every store opens it through this class with the
+/// same version and options and never closes it.
+class DownloadsDatabase {
+  /// Creates a handle opening [path] through [factory].
+  ///
+  /// Defaults to `downloads.db` in sqflite's database directory.
+  DownloadsDatabase({
+    DatabaseFactory? factory,
+    Future<String> Function()? path,
+  }) : _factory = factory ?? databaseFactory,
+       _path = path ?? _defaultPath;
+
+  /// Current schema version for `downloads.db`.
+  static const int schemaVersion = 2;
+
+  /// Name of the downloads table.
+  static const String downloadsTable = 'downloads';
+
+  /// Name of the settings table.
+  static const String settingsTable = 'settings';
+
+  /// Busy timeout in milliseconds shared across both engines.
+  static const int busyTimeoutMs = 5000;
+
+  static const int _sqliteBusy = 5;
+
+  final DatabaseFactory _factory;
+  final Future<String> Function() _path;
+  Future<Database>? _db;
+
+  static Future<String> _defaultPath() async =>
+      '${await getDatabasesPath()}/downloads.db';
+
+  /// Returns the open database, opening and migrating it on first use.
+  Future<Database> open() {
+    final Future<Database>? existing = _db;
+    if (existing != null) return existing;
+    final Future<Database> opening = _open().catchError((Object e) {
+      _db = null;
+      throw e;
+    });
+    return _db = opening;
+  }
+
+  Future<Database> _open() async => _factory.openDatabase(
+    await _path(),
+    options: OpenDatabaseOptions(
+      version: schemaVersion,
+      singleInstance: true,
+      // Debug builds default to true, which could undo the other engine's work.
+      rollbackActiveTransactionOnOpen: false,
+      onConfigure: (Database db) async {
+        // rawQuery avoids execSQL errors on Android SQLite when PRAGMA returns a row.
+        await withBusyRetry(
+          () => db.rawQuery('PRAGMA busy_timeout = $busyTimeoutMs'),
+        );
+      },
+      onCreate: (Database db, int _) async {
+        await _createDownloadsTable(db);
+        await _createSettingsTable(db);
+      },
+      onUpgrade: (Database db, int oldVersion, int _) async {
+        if (oldVersion < 2) {
+          await _createSettingsTable(db);
+        }
+      },
+    ),
+  );
+
+  static Future<void> _createDownloadsTable(Database db) async {
+    await db.execute('''
+          CREATE TABLE $downloadsTable (
+            id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            page_url TEXT,
+            video_key TEXT,
+            title TEXT NOT NULL,
+            thumbnail_path TEXT,
+            duration_ms INTEGER,
+            quality_label TEXT,
+            job_json TEXT NOT NULL,
+            progress REAL,
+            failure_reason TEXT,
+            failure_unseen INTEGER NOT NULL DEFAULT 0,
+            use_mobile_data_once INTEGER NOT NULL DEFAULT 0,
+            remove_at_ms INTEGER,
+            file_uri TEXT,
+            file_name TEXT,
+            size_bytes INTEGER,
+            finished_at_ms INTEGER
+          )
+        ''');
+    await db.execute(
+      'CREATE INDEX idx_downloads_state_position '
+      'ON $downloadsTable (state, position)',
+    );
+  }
+
+  static Future<void> _createSettingsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE $settingsTable (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+  }
+
+  /// Retries `SQLITE_BUSY` for up to [busyTimeoutMs] ms.
+  ///
+  /// Android's SQLite honors `PRAGMA busy_timeout = 5000`, whereas the Linux
+  /// binary shipped with `package:sqlite3` 3.5.2 is built without `HAVE_USLEEP`
+  /// and gives up after ~70 ms.
+  static Future<T> withBusyRetry<T>(Future<T> Function() action) async {
+    final Stopwatch timer = Stopwatch()..start();
+    int delayMs = 2;
+    while (true) {
+      try {
+        return await action();
+      } on DatabaseException catch (e) {
+        final int? code = e.getResultCode();
+        final bool isBusy = (code != null && (code & 0xFF) == _sqliteBusy) ||
+            e.toString().contains('database is locked');
+        if (!isBusy || timer.elapsedMilliseconds >= busyTimeoutMs) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+        if (delayMs < 50) delayMs *= 2;
+      }
+    }
+  }
+}
