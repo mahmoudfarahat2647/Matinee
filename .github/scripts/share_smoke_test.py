@@ -1029,105 +1029,32 @@ def install_without_uninstall(
     return before_vc, after_vc
 
 
-def check_release_update(current_apk, latest_release_meta_path):
-    """Updates from the latest release to current_apk when id and key match."""
-    with open(latest_release_meta_path, encoding="utf-8") as handle:
-        meta = json.load(handle)
+def save_direct_video(server, folder, expected, query, label, seen_ids=frozenset()):
+    """Shares a direct video, downloads it, and returns its new history row."""
 
-    current_info = inspect_apk_info(current_apk)
-    if meta.get("no_release", False):
-        should_run, reason = decide_release_update(
-            current_info, None, no_release=True
-        )
-        print(reason, flush=True)
-        return should_run
+    def intact_copies():
+        # A second copy gets another name, such as "smoke_clip (1).mp4".
+        return adb(
+            "shell", f"sha256sum {DOWNLOADS}/smoke_clip*.mp4", check=False
+        ).count(expected)
 
-    release_tag = meta.get("tag_name")
-    release_apk = meta.get("x86_64_apk")
-    if not release_apk or not os.path.isfile(release_apk):
-        raise RuntimeError(f"latest release APK missing: {release_apk!r}")
-
-    release_info = inspect_apk_info(release_apk)
-    should_run, reason = decide_release_update(
-        current_info, release_info, release_tag=release_tag
-    )
-    print(reason, flush=True)
-    if not should_run:
-        return False
-
-    adb("install", "-r", release_apk)
-    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS", check=False)
-    reopen()
-    wait_for(
-        f"release {release_tag or 'baseline'} opens before update",
-        lambda: adb("shell", f"pidof {PACKAGE}", check=False).strip(),
-        timeout=30,
-    )
-    before_vc, after_vc = install_without_uninstall(
-        current_apk,
-        PACKAGE,
-        expected_version_code=current_info.version_code,
-        require_higher_version=False,
-    )
-    reopen()
-    wait_for(
-        "the app opens after updating from the latest release",
-        lambda: on_screen("Paste video URL"),
-    )
-    print(
-        f"ok: updated in-place from {release_tag or 'latest release'} "
-        f"(versionCode {before_vc}) to this build (versionCode {after_vc}) "
-        "without uninstall",
-        flush=True,
-    )
-    return True
-
-
-def check_update_install(
-    server,
-    folder,
-    current_apk,
-    update_apk,
-    expected,
-    kept_thumb=None,
-):
-    """Downloads a video, installs update_apk in-place, and verifies data survives."""
-    current_info = inspect_apk_info(current_apk)
-    update_info = inspect_apk_info(update_apk)
-    validate_update_pair(current_info, update_info)
-
-    base = f"http://10.0.2.2:{server.server_port}"
-    seen_ids = {row["id"] for row in saved_rows(folder)}
-    share(f"{base}/smoke_clip.mp4?update-install")
-    tap(wait_for("a video is offered before update install", open_picker))
-    wait_for(
-        "pre-update video is saved intact to Download/Matinee",
-        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
-    )
-    pre_row = wait_for_saved_row(
+    copies = intact_copies()
+    share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4?{query}")
+    tap(wait_for(f"a video is offered {label}", open_picker))
+    # Before the first download there may be no database to read yet.
+    wait_for(f"the video {label} is saved intact", lambda: intact_copies() > copies)
+    row = wait_for_saved_row(
         folder,
-        "pre-update video has a saved history row",
-        lambda r: r["id"] not in seen_ids and r["file_name"] == "smoke_clip.mp4",
+        f"the video {label} has a saved history row",
+        lambda r: r["id"] not in seen_ids
+        and (r["file_name"] or "").startswith("smoke_clip"),
     )
-    assert_row_matches_file(pre_row, folder)
-    if kept_thumb:
-        assert adb(
-            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
-        ).strip() == "yes", f"thumbnail missing before update: {kept_thumb}"
+    assert_row_matches_file(row, folder)
+    return row
 
-    before_vc, after_vc = install_without_uninstall(
-        update_apk,
-        PACKAGE,
-        expected_version_code=update_info.version_code,
-        require_higher_version=True,
-    )
 
-    reopen()
-    wait_for(
-        "the updated app opens",
-        lambda: on_screen("Paste video URL"),
-    )
-
+def assert_history_survived(pre_row, folder, expected):
+    """Checks that the row and file of [pre_row] are still as they were."""
     post_row = next(
         (r for r in saved_rows(folder) if r["id"] == pre_row["id"]),
         None,
@@ -1156,12 +1083,132 @@ def check_update_install(
     assert expected in adb("shell", f"sha256sum {shlex.quote(saved_path)}", check=False), (
         f"saved file changed or missing after update: {saved_path}"
     )
+
+
+def update_and_check_history(
+    server,
+    folder,
+    new_apk,
+    expected,
+    *,
+    seen_ids=frozenset(),
+    expected_version_code,
+    require_higher_version,
+):
+    """Installs new_apk over the installed app and checks that history survives."""
+    pre_row = save_direct_video(
+        server, folder, expected, "before-update", "before the update", seen_ids
+    )
+    versions = install_without_uninstall(
+        new_apk,
+        PACKAGE,
+        expected_version_code=expected_version_code,
+        require_higher_version=require_higher_version,
+    )
+    reopen()
+    wait_for("the updated app opens", lambda: on_screen("Paste video URL"))
+    # The screen can show before the database is opened and upgraded. A new
+    # download needs the database, so the old row is checked after one.
+    new_row = save_direct_video(
+        server,
+        folder,
+        expected,
+        "after-update",
+        "after the update",
+        {*seen_ids, pre_row["id"]},
+    )
+    assert_history_survived(pre_row, folder, expected)
+    remove_saved_row(new_row)
+    remove_saved_row(pre_row)
+    return versions
+
+
+def check_release_update(server, folder, current_apk, latest_release_meta_path, expected):
+    """Updates from the latest release to current_apk when id and key match.
+
+    Only here do the two builds have different code, so only this check can
+    catch a database upgrade that loses the history. The release is used through
+    its own screens: when those differ from this build's, save_direct_video has
+    to know both.
+    """
+    with open(latest_release_meta_path, encoding="utf-8") as handle:
+        meta = json.load(handle)
+
+    current_info = inspect_apk_info(current_apk)
+    if meta.get("no_release", False):
+        should_run, reason = decide_release_update(
+            current_info, None, no_release=True
+        )
+        print(reason, flush=True)
+        return should_run
+
+    release_tag = meta.get("tag_name")
+    release_apk = meta.get("x86_64_apk")
+    if not release_apk or not os.path.isfile(release_apk):
+        raise RuntimeError(f"latest release APK missing: {release_apk!r}")
+
+    release_info = inspect_apk_info(release_apk)
+    should_run, reason = decide_release_update(
+        current_info, release_info, release_tag=release_tag
+    )
+    print(reason, flush=True)
+    if not should_run:
+        return False
+
+    adb("install", "-r", release_apk)
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS", check=False)
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        current_apk,
+        expected,
+        expected_version_code=current_info.version_code,
+        require_higher_version=False,
+    )
+    # The checks that follow need an app without history.
+    adb("uninstall", PACKAGE)
+    print(
+        f"ok: updated in-place from {release_tag or 'latest release'} "
+        f"(versionCode {before_vc}) to this build (versionCode {after_vc}) "
+        "without uninstall; history row and file survived",
+        flush=True,
+    )
+    return True
+
+
+def check_update_install(
+    server,
+    folder,
+    current_apk,
+    update_apk,
+    expected,
+    kept_thumb=None,
+):
+    """Downloads a video, installs update_apk in-place, and verifies data survives."""
+    current_info = inspect_apk_info(current_apk)
+    update_info = inspect_apk_info(update_apk)
+    validate_update_pair(current_info, update_info)
+
+    if kept_thumb:
+        assert adb(
+            "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+        ).strip() == "yes", f"thumbnail missing before update: {kept_thumb}"
+
+    before_vc, after_vc = update_and_check_history(
+        server,
+        folder,
+        update_apk,
+        expected,
+        seen_ids={row["id"] for row in saved_rows(folder)},
+        expected_version_code=update_info.version_code,
+        require_higher_version=True,
+    )
+
     if kept_thumb:
         assert adb(
             "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
         ).strip() == "yes", f"thumbnail missing after update: {kept_thumb}"
 
-    remove_saved_row(post_row)
     print(
         f"ok: updated in-place from versionCode {before_vc} to {after_vc} "
         "without uninstall; history row and file survived",
@@ -1183,11 +1230,13 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+        expected = hashlib.sha256(clip).hexdigest()
+
         make_dash_page(folder, server.server_port)
         make_hls_clip(folder)
 
         if latest_release_meta:
-            check_release_update(apk, latest_release_meta)
+            check_release_update(server, folder, apk, latest_release_meta, expected)
 
         if old_apk:
             install_alongside_old(apk, old_apk)
@@ -1241,7 +1290,6 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
         share(direct_url)
         tap(wait_for("the shared video is offered", open_picker))
 
-        expected = hashlib.sha256(clip).hexdigest()
         wait_for(
             "the video is saved intact to Download/Matinee",
             lambda: expected

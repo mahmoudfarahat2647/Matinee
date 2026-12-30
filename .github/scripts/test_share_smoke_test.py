@@ -1,8 +1,12 @@
 """Unit tests for update-install and release-update helpers in share_smoke_test.py."""
 
+import contextlib
+import io
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -299,97 +303,143 @@ class InstallWithoutUninstallTest(unittest.TestCase):
             )
 
 
+def _row(row_id, **changes):
+    row = {
+        "id": row_id,
+        "state": "saved",
+        "file_uri": f"content://media/external/downloads/{row_id}",
+        "file_name": "smoke_clip.mp4",
+        "size_bytes": 8,
+        "page_url": "http://10.0.2.2/smoke_clip.mp4",
+        "video_key": "key",
+        "finished_at_ms": 1,
+        "title": "smoke_clip",
+        "quality_label": None,
+        "duration_ms": None,
+        "thumbnail_path": None,
+    }
+    row.update(changes)
+    return row
+
+
 class CheckReleaseUpdateTest(unittest.TestCase):
-    def test_skips_and_logs_reason_when_latest_release_has_different_id(self):
-        import json
-        import tempfile
+    """Runs the release check against a fake device that logs what happens."""
+
+    def setUp(self):
+        self.steps = []
+        self.release = _info(version_code=4002, version_name="1.1.0")
+        self.current = _info(version_code=4003, version_name="1.2.0")
+        # What the history holds once the update is installed and in use.
+        self.rows_after = [_row("old"), _row("new")]
+        self.file_survives = True
+
+    def _check(self, no_release=False):
+        def save(server, folder, expected, query, label, seen_ids=frozenset()):
+            updated = any(step.startswith("update") for step in self.steps)
+            self.steps.append(f"save {'new' if updated else 'old'}")
+            return _row("new" if updated else "old")
+
+        def adb(*args, check=True):
+            if args[0] in ("install", "uninstall"):
+                self.steps.append(" ".join(args))
+            if "sha256sum" in args[-1]:
+                return "expected-hash" if self.file_survives else ""
+            return ""
+
+        def update(apk, package, **kwargs):
+            self.assertEqual(kwargs["expected_version_code"], 4003)
+            self.assertFalse(kwargs["require_higher_version"])
+            self.steps.append(f"update {apk}")
+            return 4002, 4003
 
         with tempfile.TemporaryDirectory() as tmp:
-            rel_apk = os.path.join(tmp, "rel.apk")
-            open(rel_apk, "wb").close()
+            release_apk = os.path.join(tmp, "release.apk")
+            open(release_apk, "wb").close()
             meta_path = os.path.join(tmp, "release.json")
-            with open(meta_path, "w", encoding="utf-8") as f:
+            with open(meta_path, "w", encoding="utf-8") as handle:
                 json.dump(
                     {
-                        "no_release": False,
-                        "tag_name": "v1.0.1",
-                        "x86_64_apk": rel_apk,
-                    },
-                    f,
-                )
-
-            current_info = _info(package=smoke.PACKAGE, cert_sha256=_CERT_A)
-            release_info = _info(
-                package="com.example.downloader", cert_sha256=_CERT_A
-            )
-            printed = []
-            with (
-                mock.patch.object(
-                    smoke,
-                    "inspect_apk_info",
-                    side_effect=[current_info, release_info],
-                ),
-                mock.patch.object(smoke, "adb_result") as mock_adb,
-                mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))),
-            ):
-                ran = smoke.check_release_update("curr.apk", meta_path)
-
-            self.assertFalse(ran)
-            mock_adb.assert_not_called()
-            joined = "\n".join(printed)
-            self.assertIn("skipped", joined.lower())
-            self.assertIn("v1.0.1", joined)
-            self.assertIn("com.example.downloader", joined)
-
-    def test_updates_in_place_when_latest_release_matches_id_and_key(self):
-        import json
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            rel_apk = os.path.join(tmp, "rel.apk")
-            open(rel_apk, "wb").close()
-            meta_path = os.path.join(tmp, "release.json")
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "no_release": False,
+                        "no_release": no_release,
                         "tag_name": "v1.1.0",
-                        "x86_64_apk": rel_apk,
+                        "x86_64_apk": release_apk,
                     },
-                    f,
+                    handle,
                 )
-
-            release_info = _info(version_code=4002, version_name="1.1.0", cert_sha256=_CERT_A)
-            current_info = _info(version_code=4003, version_name="1.2.0", cert_sha256=_CERT_A)
+            output = io.StringIO()
             with (
                 mock.patch.object(
                     smoke,
                     "inspect_apk_info",
-                    side_effect=[current_info, release_info],
+                    side_effect=lambda apk: self.release
+                    if apk == release_apk
+                    else self.current,
                 ),
-                mock.patch.object(smoke, "adb") as mock_adb,
-                mock.patch.object(smoke, "reopen") as mock_reopen,
+                mock.patch.object(smoke, "adb", adb),
+                mock.patch.object(smoke, "save_direct_video", save),
+                mock.patch.object(smoke, "install_without_uninstall", update),
+                mock.patch.object(smoke, "reopen"),
+                mock.patch.object(smoke, "wait_for"),
                 mock.patch.object(
-                    smoke, "wait_for", return_value=True
-                ) as mock_wait_for,
+                    smoke, "saved_rows", side_effect=lambda folder: self.rows_after
+                ),
+                mock.patch.object(smoke, "assert_row_matches_file"),
                 mock.patch.object(
                     smoke,
-                    "install_without_uninstall",
-                    return_value=(4002, 4003),
-                ) as mock_update,
+                    "remove_saved_row",
+                    side_effect=lambda row: self.steps.append(f"remove {row['id']}"),
+                ),
+                contextlib.redirect_stdout(output),
             ):
-                ran = smoke.check_release_update("curr.apk", meta_path)
+                ran = smoke.check_release_update(
+                    mock.Mock(server_port=1), tmp, "this.apk", meta_path, "expected-hash"
+                )
+            self.steps = [step.replace(release_apk, "release.apk") for step in self.steps]
+            return ran, output.getvalue()
 
-            self.assertTrue(ran)
-            mock_adb.assert_any_call("install", "-r", rel_apk)
-            mock_update.assert_called_once_with(
-                "curr.apk",
-                smoke.PACKAGE,
-                expected_version_code=4003,
-                require_higher_version=False,
-            )
-            self.assertEqual(mock_reopen.call_count, 2)
-            self.assertEqual(mock_wait_for.call_count, 2)
+    def test_skips_and_logs_reason_when_latest_release_has_different_id(self):
+        self.release = _info(package="com.example.downloader")
+        ran, output = self._check()
+        self.assertFalse(ran)
+        self.assertEqual(self.steps, [])
+        self.assertIn("skipped", output)
+        self.assertIn("com.example.downloader", output)
+
+    def test_skips_and_logs_reason_without_a_release(self):
+        ran, output = self._check(no_release=True)
+        self.assertFalse(ran)
+        self.assertEqual(self.steps, [])
+        self.assertIn("no published release", output)
+
+    def test_saves_a_video_on_both_sides_of_the_update_and_cleans_up(self):
+        ran, _ = self._check()
+        self.assertTrue(ran)
+        self.assertEqual(
+            self.steps,
+            [
+                "install -r release.apk",
+                "save old",
+                "update this.apk",
+                "save new",
+                "remove new",
+                "remove old",
+                f"uninstall {smoke.PACKAGE}",
+            ],
+        )
+
+    def test_fails_when_the_update_loses_the_history_row(self):
+        self.rows_after = [_row("new")]
+        with self.assertRaisesRegex(AssertionError, "missing after update"):
+            self._check()
+
+    def test_fails_when_the_update_changes_the_history_row(self):
+        self.rows_after = [_row("old", quality_label="720p"), _row("new")]
+        with self.assertRaisesRegex(AssertionError, "quality_label"):
+            self._check()
+
+    def test_fails_when_the_update_loses_the_file(self):
+        self.file_survives = False
+        with self.assertRaisesRegex(AssertionError, "saved file changed or missing"):
+            self._check()
 
 
 if __name__ == "__main__":
