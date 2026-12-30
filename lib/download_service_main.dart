@@ -13,7 +13,7 @@ import 'package:downloader/domain/download_worker.dart';
 import 'package:downloader/infrastructure/dio_download_service.dart';
 import 'package:downloader/infrastructure/hls_download_service.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
-import 'package:downloader/infrastructure/pending_job_store.dart';
+import 'package:downloader/infrastructure/sqflite_download_store.dart';
 import 'package:downloader/infrastructure/webview_cookie_bridge.dart';
 import 'package:downloader/infrastructure/ytdlp_download_service.dart';
 import 'package:downloader/infrastructure/ytdlp_process.dart';
@@ -45,7 +45,7 @@ Future<void> downloadServiceMain() async {
     ),
     media: YtDlpDownloadService(ChannelYtDlpProcess()),
     storage: storage,
-    pending: PendingJobStore(),
+    store: SqfliteDownloadStore(),
     onSnapshot: (DownloadSnapshot snapshot) => unawaited(
       channel.invokeMethod<void>('snapshot', jsonEncode(snapshot.toJson())),
     ),
@@ -73,5 +73,7 @@ Future<void> downloadServiceMain() async {
         worker.cancel(call.arguments as String);
     }
   });
-  await channel.invokeMethod<void>('ready');
+  final int recovered = await worker.recover();
+  added += recovered;
+  await channel.invokeMethod<void>('ready', recovered);
 }

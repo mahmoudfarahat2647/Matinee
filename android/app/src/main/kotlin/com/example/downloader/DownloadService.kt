@@ -63,11 +63,16 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         val job = intent?.getStringExtra(EXTRA_JOB)
-        if (job != null) {
+        val resume = intent?.getBooleanExtra(EXTRA_RESUME, false) == true
+        if (job != null || resume) {
             // Android expects this within seconds of every foreground start.
             if (engine == null) goForeground()
             startEngine()
-            if (workerReady) send(job) else earlyJobs.add(job)
+            if (job != null) {
+                if (workerReady) send(job) else earlyJobs.add(job)
+            } else if (workerReady && isIdle) {
+                stopSelf(startId)
+            }
         } else {
             intent?.getStringExtra(EXTRA_CANCEL_ID)?.let(::cancelJob)
             // A stale notification button can start the service with no work,
@@ -112,9 +117,12 @@ class DownloadService : Service() {
                 when (call.method) {
                     "ready" -> {
                         workerReady = true
+                        val recovered = (call.arguments as? Int) ?: 0
+                        jobsSent += recovered
                         earlyJobs.forEach(::send)
                         earlyJobs.clear()
-                        // Every early job may have been cancelled meanwhile.
+                        // Every early job may have been cancelled meanwhile and
+                        // nothing may have been waiting in the database.
                         if (jobsSent == 0) stopIdle()
                     }
                     "snapshot" -> onSnapshot(call.arguments as String)
@@ -198,12 +206,21 @@ class DownloadService : Service() {
 
     companion object {
         private const val EXTRA_JOB = "job"
+        private const val EXTRA_RESUME = "resume"
         private const val EXTRA_CANCEL_ID = "cancelId"
         private const val MIN_UPDATE_GAP_MS = 500L
 
         /** Hands [job] (JSON) to the service, starting it if needed. */
         fun add(context: Context, job: String) {
-            val intent = Intent(context, DownloadService::class.java).putExtra(EXTRA_JOB, job)
+            start(context, Intent(context, DownloadService::class.java).putExtra(EXTRA_JOB, job))
+        }
+
+        /** Starts the service so unfinished rows in the database continue. */
+        fun resume(context: Context) {
+            start(context, Intent(context, DownloadService::class.java).putExtra(EXTRA_RESUME, true))
+        }
+
+        private fun start(context: Context, intent: Intent) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
@@ -660,7 +661,7 @@ void main() {
       await tearDownPage(tester);
     });
 
-    testWidgets('a download cut short earlier can be retried', (
+    testWidgets('an unseen failure from earlier can be retried', (
       WidgetTester tester,
     ) async {
       final DirectDownloadJob job = DirectDownloadJob(
@@ -674,10 +675,21 @@ void main() {
       await pumpPage(
         tester,
         setUpQueue: (InProcessDownloadQueue queue) =>
-            queue.interrupted = <DownloadJob>[job],
+            queue.unseenFailures = <DownloadRecord>[
+              DownloadRecord(
+                id: job.id,
+                state: DownloadState.failed,
+                position: 1,
+                title: job.displayName,
+                job: job,
+                failureReason: 'timeout',
+                failureUnseen: true,
+              ),
+            ],
       );
       await tester.pumpAndSettle();
-      expect(find.text('cut.mp4 did not finish'), findsOneWidget);
+      expect(queue.resumeCalls, 1);
+      expect(find.text('Download failed: timeout'), findsOneWidget);
       await tester.tap(find.text('Retry'));
       await tester.pumpAndSettle();
 
