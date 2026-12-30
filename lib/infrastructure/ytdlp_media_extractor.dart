@@ -4,8 +4,10 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 
+import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/media_info.dart';
+import 'download_files_cleanup.dart';
 import 'ytdlp_args.dart';
 import 'ytdlp_error_classifier.dart';
 import 'ytdlp_info_parser.dart';
@@ -13,17 +15,24 @@ import 'ytdlp_process.dart';
 
 /// Reads videos behind page links with yt-dlp.
 class YtDlpMediaExtractor implements IMediaExtractor {
-  /// Creates an extractor; [cacheDir] defaults to the app's cache.
-  YtDlpMediaExtractor(this._process, {Future<Directory> Function()? cacheDir})
-    : _cacheDir = cacheDir ?? getTemporaryDirectory;
-
-  /// Saved details and abandoned partial downloads are kept this long.
-  static const Duration _keepFiles = Duration(days: 2);
+  /// Creates an extractor; [cacheDir] defaults to the app's cache and
+  /// [filesDir] defaults to the app's own files directory.
+  YtDlpMediaExtractor(
+    this._process, {
+    Future<Directory> Function()? cacheDir,
+    Future<Directory> Function()? filesDir,
+    this._store,
+    this._now,
+  }) : _cacheDir = cacheDir ?? getTemporaryDirectory,
+       _filesDir = filesDir ?? getApplicationSupportDirectory;
 
   static final RegExp _http = RegExp('^http://', caseSensitive: false);
 
   final YtDlpProcess _process;
   final Future<Directory> Function() _cacheDir;
+  final Future<Directory> Function() _filesDir;
+  final IDownloadStore? _store;
+  final DateTime Function()? _now;
 
   /// Number of [cancel] calls, so a run notices one made meanwhile.
   int _cancelCount = 0;
@@ -39,7 +48,10 @@ class YtDlpMediaExtractor implements IMediaExtractor {
     }
 
     final Directory cache = await _cacheDir();
-    final Directory folder = Directory('${cache.path}/media');
+    final Directory files = await _filesDir();
+    final Directory folder = Directory(
+      '${files.path}/${DownloadFilesCleanup.mediaDirName}',
+    );
     await folder.create(recursive: true);
     await _deleteOldFiles(folder);
     checkCancelled();
@@ -136,16 +148,10 @@ class YtDlpMediaExtractor implements IMediaExtractor {
     return MediaFailure.unsupported;
   }
 
-  static Future<void> _deleteOldFiles(Directory folder) async {
-    final DateTime limit = DateTime.now().subtract(_keepFiles);
-    try {
-      await for (final FileSystemEntity entry in folder.list()) {
-        if ((await entry.stat()).modified.isBefore(limit)) {
-          await entry.delete(recursive: true);
-        }
-      }
-    } catch (_) {
-      // Leftovers only cost space; the next extraction tries again.
-    }
-  }
+  Future<void> _deleteOldFiles(Directory folder) =>
+      DownloadFilesCleanup.deleteOldInfoFiles(
+        folder,
+        store: _store,
+        now: _now,
+      );
 }

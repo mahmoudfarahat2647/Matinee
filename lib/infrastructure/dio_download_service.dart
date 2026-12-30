@@ -8,6 +8,7 @@ import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'download_dio.dart';
+import 'download_files_cleanup.dart';
 import 'webview_cookie_bridge.dart';
 
 /// Downloads video files to a temporary path via Dio.
@@ -16,9 +17,12 @@ import 'webview_cookie_bridge.dart';
 /// working. The [onComplete] callback receives a TEMP path; persisting it
 /// into Downloads is the job of the storage gateway.
 class DioDownloadService implements IFileDownloader {
-  DioDownloadService({Dio? dio}) : _dio = dio ?? createDownloadDio();
+  DioDownloadService({Dio? dio, Future<Directory> Function()? filesDir})
+    : _dio = dio ?? createDownloadDio(),
+      _filesDir = filesDir ?? getApplicationSupportDirectory;
 
   final Dio _dio;
+  final Future<Directory> Function() _filesDir;
   CancelToken? _cancelToken;
 
   /// Files smaller than this are assumed to be error pages, not videos.
@@ -45,7 +49,10 @@ class DioDownloadService implements IFileDownloader {
       ...?request.headers,
     };
 
-    final Directory tempDir = await getTemporaryDirectory();
+    final Directory tempDir = Directory(
+      '${(await _filesDir()).path}/${DownloadFilesCleanup.directDirName}',
+    );
+    await tempDir.create(recursive: true);
     final String tempPath =
         '${tempDir.path}/vd_${DateTime.now().millisecondsSinceEpoch}.tmp';
 

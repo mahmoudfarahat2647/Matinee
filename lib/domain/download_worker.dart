@@ -123,7 +123,10 @@ class DownloadWorker {
       failure = _explainStore(e);
     }
     final bool isCancelled = _adding[job.id]!;
-    if (isCancelled) await _deleteUnfinished(job.id);
+    if (isCancelled) {
+      await _deleteUnfinished(job.id);
+      if (job is MediaDownloadJob) await _media.discard(job);
+    }
     _adding.remove(job.id);
     if (isCancelled) {
       _reportEnd(job, DownloadPhase.cancelled);
@@ -189,6 +192,7 @@ class DownloadWorker {
     }
     final DownloadJob job = _jobs.removeAt(index);
     unawaited(_inOrder(() => _deleteUnfinished(jobId)));
+    if (job is MediaDownloadJob) unawaited(_media.discard(job));
     _reportEnd(job, DownloadPhase.cancelled);
     _report();
   }
@@ -237,6 +241,9 @@ class DownloadWorker {
     }
     if (run.isCancelled) {
       await _storeSettled();
+      if (run.job case final MediaDownloadJob media) {
+        await _media.discard(media);
+      }
       return (DownloadPhase.cancelled, null, null);
     }
     if (failure != null) {
@@ -369,7 +376,7 @@ class DownloadWorker {
       );
     } catch (e) {
       if (_isDiskFull(e)) {
-        await _media.discard(job);
+        await _media.discard(_withoutInfoFile(job));
         throw const _DirectFailure(_noSpaceText);
       }
       throw _DirectFailure('Save failed: $e');
@@ -377,6 +384,18 @@ class DownloadWorker {
     await _media.discard(job);
     return saved;
   }
+
+  /// [job] as [IMediaDownloader.discard] needs it to keep the info file, which
+  /// a retry reads again.
+  static MediaDownloadJob _withoutInfoFile(MediaDownloadJob job) =>
+      MediaDownloadJob(
+        id: job.id,
+        title: job.title,
+        pageUrl: job.pageUrl,
+        infoFilePath: '',
+        formatSelector: job.formatSelector,
+        kind: job.kind,
+      );
 
   void _onProgress(_Run run, double fraction) {
     final int percent = (fraction.clamp(0, 1) * 100).floor();

@@ -73,6 +73,7 @@ class _RecordedFile extends Fake implements File {
 
 void main() {
   late Directory cache;
+  late Directory files;
   late File info;
   late FakeYtDlpProcess process;
   late YtDlpDownloadService service;
@@ -81,16 +82,17 @@ void main() {
   MediaDownloadJob job({
     MediaOptionKind kind = MediaOptionKind.video,
     String selector = '137+140/b',
+    String? infoPath,
   }) => MediaDownloadJob(
     id: 'j1',
     title: 't',
     pageUrl: 'https://v.example.com/a',
-    infoFilePath: info.path,
+    infoFilePath: infoPath ?? info.path,
     formatSelector: selector,
     kind: kind,
   );
 
-  Directory folder() => Directory('${cache.path}/media/j1');
+  Directory folder() => Directory('${files.path}/media/j1');
 
   void produce(String name) =>
       File('${folder().path}/$name').writeAsStringSync('x');
@@ -102,17 +104,25 @@ void main() {
       seen.map((MediaProgress p) => p.fraction).toList();
 
   setUp(() {
-    cache = Directory.systemTemp.createTempSync('ytdl');
-    info = File('${cache.path}/info.json')..writeAsStringSync('{}');
+    cache = Directory.systemTemp.createTempSync('ytdl_cache');
+    files = Directory.systemTemp.createTempSync('ytdl_files');
+    info = File('${files.path}/info.json')..writeAsStringSync('{}');
     process = FakeYtDlpProcess()
       ..onRun = (_, _) {
         produce('media.mp4');
         return FakeYtDlpProcess.ok('');
       };
-    service = YtDlpDownloadService(process, cacheDir: () async => cache);
+    service = YtDlpDownloadService(
+      process,
+      cacheDir: () async => cache,
+      filesDir: () async => files,
+    );
     seen = <MediaProgress>[];
   });
-  tearDown(() => cache.deleteSync(recursive: true));
+  tearDown(() {
+    cache.deleteSync(recursive: true);
+    files.deleteSync(recursive: true);
+  });
 
   group('command', () {
     List<String> common() => <String>[
@@ -252,6 +262,22 @@ void main() {
     expect(folder().existsSync(), isFalse);
   });
 
+  test('discard deletes the info file inside media dir only', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    folder().createSync(recursive: true);
+    produce('media.mp4.part');
+    await service.discard(job(infoPath: mediaInfo.path));
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isFalse);
+
+    folder().createSync(recursive: true);
+    await service.discard(job(infoPath: info.path));
+    expect(folder().existsSync(), isFalse);
+    expect(info.existsSync(), isTrue);
+  });
+
   test('a full disk is reported and the partial files are removed', () async {
     process.onRun = (_, _) {
       produce('media.mp4.part');
@@ -261,6 +287,43 @@ void main() {
     };
     await expectLater(download(job()), _fails(MediaFailure.noSpace));
     expect(folder().existsSync(), isFalse);
+  });
+
+  test('a full disk keeps the info file for a retry', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    process.onRun = (_, _) => FakeYtDlpProcess.failed(
+      'ERROR: unable to write data: [Errno 28] No space left on device',
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+
+    process.onRun = (_, _) => throw const FileSystemException(
+      'write',
+      '',
+      OSError('No space left on device', 28),
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+  });
+
+  test('discard without an info file deletes only the folder', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    folder().createSync(recursive: true);
+    await service.discard(job(infoPath: ''));
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
   });
 
   test('a disk that fills up while merging is recognised', () async {

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
@@ -9,6 +11,7 @@ import 'package:downloader/infrastructure/ytdlp_process.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_ytdlp_process.dart';
+import 'support/in_process_download_queue.dart';
 
 Matcher _fails(MediaFailure failure) => throwsA(
   isA<MediaExtractionException>().having(
@@ -32,20 +35,42 @@ Map<String, dynamic> _entry(String title, {bool drm = false}) =>
       ],
     };
 
+class _FailingStore extends MemoryDownloadStore {
+  @override
+  Future<List<DownloadRecord>> listByState(Set<DownloadState> states) async {
+    throw StateError('database unreadable');
+  }
+}
+
 void main() {
   late Directory cache;
+  late Directory files;
   late FakeYtDlpProcess process;
+  late MemoryDownloadStore store;
+  late DateTime now;
   late YtDlpMediaExtractor extractor;
 
   void answer(Object? json) => process.onRun =
       (_, _) => FakeYtDlpProcess.ok(jsonEncode(json));
 
   setUp(() {
-    cache = Directory.systemTemp.createTempSync('extract');
+    cache = Directory.systemTemp.createTempSync('extract_cache');
+    files = Directory.systemTemp.createTempSync('extract_files');
     process = FakeYtDlpProcess();
-    extractor = YtDlpMediaExtractor(process, cacheDir: () async => cache);
+    store = MemoryDownloadStore();
+    now = DateTime(2026, 12, 30, 12);
+    extractor = YtDlpMediaExtractor(
+      process,
+      cacheDir: () async => cache,
+      filesDir: () async => files,
+      store: store,
+      now: () => now,
+    );
   });
-  tearDown(() => cache.deleteSync(recursive: true));
+  tearDown(() {
+    cache.deleteSync(recursive: true);
+    files.deleteSync(recursive: true);
+  });
 
   test('the command matches', () async {
     answer(_entry('a'));
@@ -284,15 +309,123 @@ void main() {
     expect(process.commands, isEmpty);
   });
 
-  test('details older than two days are deleted', () async {
+  test('saves info files in app files and keeps yt-dlp cache in cache', () async {
     answer(_entry('a'));
-    final DateTime old = DateTime.now().subtract(const Duration(days: 3));
-    final File stale = File('${cache.path}/media/info_1.json')
-      ..createSync(recursive: true)
-      ..setLastModifiedSync(old);
-    final File recent = File('${cache.path}/media/info_2.json')..createSync();
-    await extractor.extract('https://x.test/');
-    expect(stale.existsSync(), isFalse);
-    expect(recent.existsSync(), isTrue);
+    final List<MediaInfo> found = await extractor.extract('https://x.test/');
+    expect(found.single.infoFilePath, startsWith('${files.path}/media/'));
+    expect(File(found.single.infoFilePath).existsSync(), isTrue);
+    expect(Directory('${cache.path}/media').existsSync(), isFalse);
+  });
+
+  group('cleaning old files', () {
+    final DateTime threeDaysAgo = DateTime(2026, 12, 27, 12);
+    final DateTime oneDayAgo = DateTime(2026, 12, 29, 12);
+
+    MediaDownloadJob mediaJob(String id, String infoPath) => MediaDownloadJob(
+      id: id,
+      title: 't',
+      pageUrl: 'https://x.test/$id',
+      infoFilePath: infoPath,
+      formatSelector: 'best',
+      kind: MediaOptionKind.video,
+    );
+
+    File oldInfo(String name, {DateTime? modified}) =>
+        File('${files.path}/media/$name')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{}')
+          ..setLastModifiedSync(modified ?? threeDaysAgo);
+
+    test('deletes unchosen details older than two days', () async {
+      answer(_entry('a'));
+      final File stale = oldInfo('info_1.json');
+      final File recent = oldInfo('info_2.json', modified: oneDayAgo);
+      await extractor.extract('https://x.test/');
+      expect(stale.existsSync(), isFalse);
+      expect(recent.existsSync(), isTrue);
+    });
+
+    test('never deletes unfinished download folders even when old', () async {
+      answer(_entry('a'));
+      final Directory jobDir = Directory('${files.path}/media/j1')
+        ..createSync(recursive: true);
+      File('${jobDir.path}/media.mp4.part')
+        ..writeAsStringSync('part')
+        ..setLastModifiedSync(threeDaysAgo);
+      Process.runSync('touch', <String>[
+        '-m',
+        '-d',
+        threeDaysAgo.toUtc().toIso8601String(),
+        jobDir.path,
+      ]);
+      await extractor.extract('https://x.test/');
+      expect(jobDir.existsSync(), isTrue);
+    });
+
+    test('keeps info files referenced by waiting or running rows', () async {
+      answer(_entry('a'));
+      final File waitingInfo = oldInfo('info_waiting.json');
+      final File runningInfo = oldInfo('info_running.json');
+      await store.addWaiting(mediaJob('w1', waitingInfo.path));
+      await store.addWaiting(mediaJob('r1', runningInfo.path));
+      await store.transition(
+        jobId: 'r1',
+        from: DownloadState.waiting,
+        to: DownloadState.running,
+      );
+      await extractor.extract('https://x.test/');
+      expect(waitingInfo.existsSync(), isTrue);
+      expect(runningInfo.existsSync(), isTrue);
+    });
+
+    test('keeps failed info files for two days and removes older ones', () async {
+      answer(_entry('a'));
+      final File recentFailed = oldInfo('info_failed_recent.json');
+      final File oldFailed = oldInfo(
+        'info_failed_old.json',
+        modified: oneDayAgo,
+      );
+      await store.addWaiting(mediaJob('f1', recentFailed.path));
+      await store.transition(
+        jobId: 'f1',
+        from: DownloadState.waiting,
+        to: DownloadState.running,
+      );
+      await store.transition(
+        jobId: 'f1',
+        from: DownloadState.running,
+        to: DownloadState.failed,
+        finishedAtMs: oneDayAgo.millisecondsSinceEpoch,
+      );
+      await store.addWaiting(mediaJob('f2', oldFailed.path));
+      await store.transition(
+        jobId: 'f2',
+        from: DownloadState.waiting,
+        to: DownloadState.running,
+      );
+      await store.transition(
+        jobId: 'f2',
+        from: DownloadState.running,
+        to: DownloadState.failed,
+        finishedAtMs: threeDaysAgo.millisecondsSinceEpoch,
+      );
+      await extractor.extract('https://x.test/');
+      expect(recentFailed.existsSync(), isTrue);
+      expect(oldFailed.existsSync(), isFalse);
+    });
+
+    test('deletes nothing when the database cannot be read', () async {
+      answer(_entry('a'));
+      final File stale = oldInfo('info_stale.json');
+      final YtDlpMediaExtractor guarded = YtDlpMediaExtractor(
+        process,
+        cacheDir: () async => cache,
+        filesDir: () async => files,
+        store: _FailingStore(),
+        now: () => now,
+      );
+      await guarded.extract('https://x.test/');
+      expect(stale.existsSync(), isTrue);
+    });
   });
 }

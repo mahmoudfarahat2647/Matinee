@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:downloader/domain/i_hls_downloader.dart';
 
 import 'download_dio.dart';
+import 'download_files_cleanup.dart';
 import 'hls_playlist_parser.dart';
 import 'webview_cookie_bridge.dart';
 
@@ -23,9 +24,12 @@ import 'webview_cookie_bridge.dart';
 /// (no init segment) is written as `.ts`. No transcode is performed.
 class HlsDownloadService implements IHlsDownloader {
   /// Creates a service, optionally sharing a [dio] instance (for tests).
-  HlsDownloadService({Dio? dio}) : _dio = dio ?? createDownloadDio();
+  HlsDownloadService({Dio? dio, Future<Directory> Function()? filesDir})
+    : _dio = dio ?? createDownloadDio(),
+      _filesDir = filesDir ?? getApplicationSupportDirectory;
 
   final Dio _dio;
+  final Future<Directory> Function() _filesDir;
   CancelToken? _cancelToken;
 
   /// Maximum concurrent segment downloads.
@@ -56,7 +60,10 @@ class HlsDownloadService implements IHlsDownloader {
     final CancelToken effectiveToken = cancelToken ?? CancelToken();
     _cancelToken = effectiveToken;
 
-    final Directory tempDir = await getTemporaryDirectory();
+    final Directory tempDir = Directory(
+      '${(await _filesDir()).path}/${DownloadFilesCleanup.directDirName}',
+    );
+    await tempDir.create(recursive: true);
     final String stamp = DateTime.now().millisecondsSinceEpoch.toString();
     final String workDirPath = '${tempDir.path}/hls_$stamp';
     String? outputPath;
