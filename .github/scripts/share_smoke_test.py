@@ -4,6 +4,7 @@ Usage: share_smoke_test.py <apk> [link]. Needs one booted emulator on adb, and
 ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
+import argparse
 import functools
 import hashlib
 import http.server
@@ -19,8 +20,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-PACKAGE = "com.example.downloader"
-ACTIVITY = f"{PACKAGE}/.MainActivity"
+PACKAGE = "io.github.mahmoudfarahat2647.matinee"
+OLD_PACKAGE = "com.example.downloader"
+ACTIVITY = f"{PACKAGE}/com.example.downloader.MainActivity"
 ROOT_DOWNLOADS = "/sdcard/Download"
 DOWNLOADS = f"{ROOT_DOWNLOADS}/Matinee"
 SAVED = f"{DOWNLOADS}/smoke_clip.mp4"
@@ -812,7 +814,62 @@ def check_link(apk, link):
     print(adb("shell", f"ls -l {DOWNLOADS}"), flush=True)
 
 
-def main(apk):
+def assert_both_installed(when):
+    packages = set(adb("shell", "pm list packages").splitlines())
+    for pkg in (OLD_PACKAGE, PACKAGE):
+        assert f"package:{pkg}" in packages, (
+            f"expected {pkg} to be installed {when}"
+        )
+    print(f"ok: {OLD_PACKAGE} and {PACKAGE} are both installed {when}", flush=True)
+
+
+def install_alongside_old(apk, old_apk):
+    """Installs the released v1.0.1 APK first, then Matinee, keeping both."""
+    adb("install", "-r", old_apk)
+    assert adb("shell", f"pm path {OLD_PACKAGE}", check=False).startswith("package:"), (
+        f"old app {OLD_PACKAGE} did not install"
+    )
+    adb("install", "-r", apk)
+    assert_both_installed("after installing Matinee next to v1.0.1")
+
+
+def assert_launcher_activity():
+    resolved = (
+        adb(
+            "shell",
+            "cmd package resolve-activity --brief "
+            f"-a android.intent.action.MAIN -c android.intent.category.LAUNCHER {PACKAGE}",
+        )
+        .strip()
+        .splitlines()
+    )
+    assert resolved and resolved[-1] == ACTIVITY, (
+        f"expected launcher activity {ACTIVITY}, got {resolved}"
+    )
+    print(f"ok: launcher activity resolves to {ACTIVITY}", flush=True)
+
+
+def assert_recent_apps_label():
+    """Checks the task description set from MaterialApp(title: 'Matinee')."""
+    dump = adb("shell", "dumpsys activity activities")
+    task_match = None
+    for block in re.split(r"(?=\n\s*\* Task\{)", dump):
+        if ACTIVITY in block:
+            task_match = block
+            break
+    assert task_match, f"task for {ACTIVITY} not found in dumpsys"
+    td_lines = [
+        line.strip()
+        for line in task_match.splitlines()
+        if "taskDescription" in line
+    ]
+    assert any(re.search(r'label\s*[:=]\s*"?Matinee"?', line) for line in td_lines), (
+        f"expected recent apps label 'Matinee', got: {td_lines}"
+    )
+    print("ok: recent apps label is Matinee", flush=True)
+
+
+def main(apk, old_apk=None):
     with tempfile.TemporaryDirectory() as folder:
         clip = os.urandom(8 * 1024 * 1024)
         with open(os.path.join(folder, "smoke_clip.mp4"), "wb") as handle:
@@ -826,7 +883,11 @@ def main(apk):
         make_dash_page(folder, server.server_port)
         make_hls_clip(folder)
 
-        adb("install", "-r", apk)
+        if old_apk:
+            install_alongside_old(apk, old_apk)
+        else:
+            adb("install", "-r", apk)
+        assert_launcher_activity()
         adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
 
         existing_file = f"{ROOT_DOWNLOADS}/already_here.txt"
@@ -837,6 +898,7 @@ def main(apk):
             "a share that launches the app opens the link",
             lambda: on_screen("example.com/cold-start"),
         )
+        assert_recent_apps_label()
 
         share("Look https://example.com/while-running")
         wait_for(
@@ -921,6 +983,9 @@ def main(apk):
         adb("shell", f"rm -f {existing_file}", check=False)
         print("ok: existing files in Download stay where they are", flush=True)
 
+        if old_apk:
+            assert_both_installed("at the end of the smoke test")
+
 
 def report_failure():
     """Prints what the device was doing; job logs outlive the artifacts."""
@@ -943,11 +1008,19 @@ def report_failure():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", help="Path to the Matinee APK to test")
+    parser.add_argument("link", nargs="?", help="Optional real link to download")
+    parser.add_argument(
+        "--old-apk",
+        help="Optional v1.0.1 APK to install first to check side-by-side install",
+    )
+    args = parser.parse_args()
     try:
-        if len(sys.argv) > 2:
-            check_link(sys.argv[1], sys.argv[2])
+        if args.link:
+            check_link(args.apk, args.link)
         else:
-            main(sys.argv[1])
+            main(args.apk, old_apk=args.old_apk)
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
             subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)

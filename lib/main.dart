@@ -72,7 +72,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Video Downloader',
+      title: 'Matinee',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
         useMaterial3: true,
