@@ -19,9 +19,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-PACKAGE = "io.github.mahmoudfarahat2647.nazzel"
-# The classes keep the namespace, which differs from the application ID.
-ACTIVITY = f"{PACKAGE}/com.example.downloader.MainActivity"
+PACKAGE = "com.example.downloader"
+ACTIVITY = f"{PACKAGE}/.MainActivity"
 ROOT_DOWNLOADS = "/sdcard/Download"
 DOWNLOADS = f"{ROOT_DOWNLOADS}/Matinee"
 SAVED = f"{DOWNLOADS}/smoke_clip.mp4"

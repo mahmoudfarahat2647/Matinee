@@ -2,7 +2,6 @@
 
 ## Project overview
 
-- The app is called Nazzel (نزّل): the launcher label and the `MaterialApp` title. The application ID is `io.github.mahmoudfarahat2647.nazzel`; never change it. The Kotlin namespace and channel names stay `com.example.downloader`, and the `Download/Matinee` folder, the signing key and the release title still use the earlier names.
 - Flutter Android app: an in-app Chromium browser (`flutter_inappwebview`) with best-effort video URL detection (network interception + fetch/XHR hook + DOM scan) and one-tap download to the Android Downloads directory (MediaStore via platform channel). Shared and pasted page links are first read by a bundled yt-dlp (youtubedl-android), which offers qualities and audio-only and merges with FFmpeg; the browser is the fallback.
 - Scope: any http(s) page link goes to yt-dlp, then to auto-open+detect when that finds nothing; in the browser, direct mp4/webm/mov/m4v + unencrypted HLS VOD supported; encrypted/DRM/live explicitly rejected with message. Out of scope: iOS, a backend, breaking DRM.
 - License: GPL-3.0 (`LICENSE`), required by youtubedl-android and its FFmpeg build. Whoever gets an APK must be able to get its source.
