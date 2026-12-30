@@ -183,6 +183,8 @@ jobs:
           def resolve_xml_path(apk, rules_ref):
               dump = subprocess.check_output([aapt2, "dump", "resources", apk], text=True)
               target = rules_ref.lstrip("@")
+              if target.startswith("ref/"):
+                  target = target[4:]
               if target.startswith("0x"):
                   pattern = rf"resource\s+{re.escape(target)}\b[^\n]*\n\s*\([^)]*\)\s*\(file\)\s*(\S+)"
               else:
@@ -190,9 +192,6 @@ jobs:
               match = re.search(pattern, dump, re.IGNORECASE)
               if match:
                   return match.group(1)
-              # Also check literal path in case resource shrinking did not run.
-              if not target.startswith("0x"):
-                  return f"res/{target}.xml"
               matching_lines = [
                   line for line in dump.splitlines()
                   if "data_extraction_rules" in line or target.lower() in line.lower()
