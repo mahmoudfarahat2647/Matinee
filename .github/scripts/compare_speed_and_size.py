@@ -427,6 +427,163 @@ def capture_screencap_raw() -> bytes:
     return proc.stdout
 
 
+def build_row_slices(
+    width: int,
+    height: int,
+    header_size: int,
+    boxes: list[tuple[int, int, int, int]],
+    rows_per_box: int = 3,
+) -> list[tuple[int, int]]:
+    """Returns (skip_pixels, count_pixels) in 4-byte units for fast on-device dd reads."""
+    if header_size % 4 != 0:
+        raise ValueError(f"header_size must be divisible by 4, got {header_size}")
+    hdr_pixels = header_size // 4
+    slices: list[tuple[int, int]] = []
+    for left, top, right, bottom in boxes:
+        x0 = max(0, min(width, left))
+        x1 = max(0, min(width, right))
+        y0 = max(0, min(height, top))
+        y1 = max(0, min(height, bottom))
+        box_w = x1 - x0
+        box_h = y1 - y0
+        if box_w <= 0 or box_h <= 0:
+            continue
+        ys = []
+        for idx in range(rows_per_box):
+            y = y0 + ((idx + 1) * box_h) // (rows_per_box + 1)
+            y = max(y0, min(y1 - 1, y))
+            if y not in ys:
+                ys.append(y)
+        for y in ys:
+            slices.append((hdr_pixels + y * width + x0, box_w))
+    return slices
+
+
+def extract_slices_from_raw(raw: bytes, slices: list[tuple[int, int]]) -> bytes:
+    """Extracts the exact byte slices described by build_row_slices from a raw screencap."""
+    out = bytearray()
+    for skip_px, count_px in slices:
+        start = skip_px * 4
+        end = start + count_px * 4
+        out.extend(raw[start:end])
+    return bytes(out)
+
+
+def build_poll_shell_script(trigger_cmd: str, slices: list[tuple[int, int]]) -> str:
+    """Builds a POSIX sh script that triggers an action and streams tiny row slices with device ms timestamps."""
+    frame_path = "/data/local/tmp/bench_frame.raw"
+    dd_cmds = "; ".join(
+        f'dd if="{frame_path}" bs=4 skip={skip_px} count={count_px} 2>/dev/null'
+        for skip_px, count_px in slices
+    )
+    return (
+        f'F="{frame_path}"; '
+        f'trap \'rm -f "$F"\' EXIT INT TERM; '
+        f't_start=$(date +%s%3N); '
+        f'({trigger_cmd}) >/dev/null 2>&1 & '
+        f'echo "S $t_start"; '
+        f'while :; do '
+        f't0=$(date +%s%3N); '
+        f'screencap > "$F" 2>/dev/null; '
+        f't1=$(date +%s%3N); '
+        f'echo "F $t0 $t1"; '
+        f'{{ {dd_cmds}; }} | base64; '
+        f'echo "E"; '
+        f'done'
+    )
+
+
+def _measure_event_on_device(
+    trigger_cmd: str,
+    ref_slice_bytes: bytes,
+    slices: list[tuple[int, int]],
+    timeout: float = 120.0,
+    threshold: float = PIXEL_DIFF_THRESHOLD,
+) -> tuple[float, float, float]:
+    """Runs trigger_cmd and polls on-device row slices until ref_slice_bytes matches.
+
+    Uses a single persistent adb shell and device-side date +%s%3N timestamps so
+    neither adb process creation nor 10 MB framebuffer transfers inflate poll error.
+    """
+    import base64
+
+    script = build_poll_shell_script(trigger_cmd, slices)
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        ["adb", "shell", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    t_start: int | None = None
+    prev_t0: int | None = None
+    last_score = float("inf")
+    poll_count = 0
+    try:
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if line.startswith("S "):
+                raw_start = line[2:].strip()
+                if not raw_start.isdigit() or len(raw_start) < 12:
+                    raise RuntimeError(f"Unexpected device millisecond timestamp: {raw_start!r}")
+                t_start = int(raw_start)
+                prev_t0 = t_start
+                continue
+            if line.startswith("F "):
+                parts = line.split()
+                if len(parts) != 3 or t_start is None:
+                    continue
+                t0 = int(parts[1])
+                t1 = int(parts[2])
+                b64_lines: list[str] = []
+                while True:
+                    chunk = proc.stdout.readline()
+                    if not chunk:
+                        break
+                    s = chunk.strip()
+                    if s == "E":
+                        break
+                    if s:
+                        b64_lines.append(s)
+                if not b64_lines:
+                    continue
+                try:
+                    data = base64.b64decode("".join(b64_lines))
+                except ValueError:
+                    continue
+                if len(data) != len(ref_slice_bytes):
+                    continue
+                score = mean_abs_diff(ref_slice_bytes, data)
+                last_score = score
+                poll_count += 1
+                if score <= threshold:
+                    assert prev_t0 is not None
+                    lo_ms = float(prev_t0 - t_start)
+                    hi_ms = float(t1 - t_start)
+                    elapsed_ms = (lo_ms + hi_ms) / 2.0
+                    error_ms = (hi_ms - lo_ms) / 2.0
+                    return elapsed_ms, error_ms, score
+                prev_t0 = t0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        adb("shell", "rm -f /data/local/tmp/bench_frame.raw", check=False)
+
+    raise TimeoutError(
+        f"Timed out after {timeout}s waiting for screen match "
+        f"(polls={poll_count}, last diff={last_score:.1f}, threshold={threshold})"
+    )
+
+
 def dump_nodes() -> list[tuple[str, tuple[int, int, int, int]]]:
     """Returns (label, bounds) pairs from uiautomator dump."""
     adb("shell", "rm -f /sdcard/bench_ui.xml; uiautomator dump /sdcard/bench_ui.xml", check=False)
@@ -472,58 +629,23 @@ def wait_for_ui_texts(
     )
 
 
-def _capture_signature(boxes: list[tuple[int, int, int, int]]) -> tuple[bytes, int, int]:
+def _capture_slice_reference(
+    boxes: list[tuple[int, int, int, int]],
+) -> tuple[bytes, list[tuple[int, int]]]:
     raw = capture_screencap_raw()
     width, height, hdr = parse_screencap_raw(raw)
-    sig = sample_boxes(raw, width, height, hdr, boxes)
-    if not sig:
-        raise RuntimeError(f"Empty pixel signature for boxes={boxes} on {width}x{height}")
-    return sig, width, height
-
-
-def _wait_until_matches(
-    ref_sig: bytes,
-    boxes: list[tuple[int, int, int, int]],
-    t_start: float,
-    timeout: float = 120.0,
-    threshold: float = PIXEL_DIFF_THRESHOLD,
-) -> tuple[float, float, float]:
-    """Polls raw screencap tightly until boxes match ref_sig.
-
-    Returns (elapsed_ms, poll_error_ms, score) where the true transition lies
-    inside [prev_before - t_start, t_after - t_start].
-    """
-    deadline = t_start + timeout
-    prev_before = t_start
-    last_score = float("inf")
-    while time.monotonic() < deadline:
-        t_before = time.monotonic()
-        raw = capture_screencap_raw()
-        t_after = time.monotonic()
-        try:
-            width, height, hdr = parse_screencap_raw(raw)
-            sig = sample_boxes(raw, width, height, hdr, boxes)
-            if len(sig) != len(ref_sig):
-                continue
-            score = mean_abs_diff(ref_sig, sig)
-            last_score = score
-        except ValueError:
-            continue
-        if score <= threshold:
-            lo = prev_before - t_start
-            hi = t_after - t_start
-            elapsed_ms = (lo + hi) * 500.0
-            error_ms = (hi - lo) * 500.0
-            return elapsed_ms, error_ms, score
-        prev_before = t_before
-    raise TimeoutError(
-        f"Timed out after {timeout}s waiting for screen match (last diff={last_score:.1f}, threshold={threshold})"
-    )
+    slices = build_row_slices(width, height, hdr, boxes)
+    if not slices:
+        raise RuntimeError(f"Empty row slices for boxes={boxes} on {width}x{height}")
+    ref_bytes = extract_slices_from_raw(raw, slices)
+    if not ref_bytes:
+        raise RuntimeError(f"Empty slice signature for boxes={boxes} on {width}x{height}")
+    return ref_bytes, slices
 
 
 def _wait_until_differs(
-    ref_sig: bytes,
-    boxes: list[tuple[int, int, int, int]],
+    ref_bytes: bytes,
+    slices: list[tuple[int, int]],
     description: str,
     timeout: float = 20.0,
     threshold: float = PIXEL_DIFF_THRESHOLD,
@@ -533,10 +655,10 @@ def _wait_until_differs(
     while time.monotonic() < deadline:
         raw = capture_screencap_raw()
         try:
-            width, height, hdr = parse_screencap_raw(raw)
-            sig = sample_boxes(raw, width, height, hdr, boxes)
-            if len(sig) == len(ref_sig):
-                last_score = mean_abs_diff(ref_sig, sig)
+            parse_screencap_raw(raw)
+            sig = extract_slices_from_raw(raw, slices)
+            if len(sig) == len(ref_bytes):
+                last_score = mean_abs_diff(ref_bytes, sig)
                 if last_score > threshold:
                     return last_score
         except ValueError:
@@ -547,20 +669,26 @@ def _wait_until_differs(
     )
 
 
-def _dispatch_launch(activity: str) -> None:
-    adb(
-        "shell",
+def _launch_cmd(activity: str) -> str:
+    return (
         "am start -a android.intent.action.MAIN "
-        f"-c android.intent.category.LAUNCHER -n {shlex.quote(activity)}",
+        f"-c android.intent.category.LAUNCHER -n {shlex.quote(activity)}"
     )
+
+
+def _share_cmd(activity: str, url: str) -> str:
+    return (
+        "am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
+        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {shlex.quote(activity)}"
+    )
+
+
+def _dispatch_launch(activity: str) -> None:
+    adb("shell", _launch_cmd(activity))
 
 
 def _dispatch_share(activity: str, url: str) -> None:
-    adb(
-        "shell",
-        "am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
-        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {shlex.quote(activity)}",
-    )
+    adb("shell", _share_cmd(activity, url))
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -641,12 +769,16 @@ def measure_build(
     launch_boxes = find_boxes(launch_nodes, LAUNCH_ANCHOR_TEXTS)
     if not launch_boxes:
         raise RuntimeError(f"No launch anchor boxes found for {label}: {launch_nodes}")
-    launch_ref, _, _ = _capture_signature(launch_boxes)
+    launch_ref, launch_slices = _capture_slice_reference(launch_boxes)
 
     # Verify Home screen does not match the usable-screen reference.
     adb("shell", "input keyevent KEYCODE_HOME")
-    home_diff = _wait_until_differs(launch_ref, launch_boxes, f"{label} launch home screen")
-    print(f"[{label}] launch reference ready ({len(launch_boxes)} box(es), home diff={home_diff:.1f})", flush=True)
+    home_diff = _wait_until_differs(launch_ref, launch_slices, f"{label} launch home screen")
+    print(
+        f"[{label}] launch reference ready ({len(launch_boxes)} box(es), "
+        f"{len(launch_slices)} slice(s), home diff={home_diff:.1f})",
+        flush=True,
+    )
 
     # Warm-up share (not counted): unpacks yt-dlp and captures quality-row reference pixels.
     print(f"[{label}] warm-up share -> qualities (unpacks yt-dlp, not counted)...", flush=True)
@@ -656,24 +788,29 @@ def measure_build(
     qual_boxes = find_boxes(qual_nodes, QUALITIES_INDICATOR_TEXTS)
     if len(qual_boxes) != len(QUALITIES_INDICATOR_TEXTS):
         raise RuntimeError(f"Missing quality anchor boxes for {label}: {qual_nodes}")
-    qual_ref, _, _ = _capture_signature(qual_boxes)
+    qual_ref, qual_slices = _capture_slice_reference(qual_boxes)
 
     # Dismiss sheet and verify closed state does not match qualities reference.
     adb("shell", "input keyevent KEYCODE_BACK")
-    closed_diff = _wait_until_differs(qual_ref, qual_boxes, f"{label} qualities dismissed screen")
-    print(f"[{label}] qualities reference ready ({len(qual_boxes)} box(es), dismissed diff={closed_diff:.1f})", flush=True)
+    closed_diff = _wait_until_differs(qual_ref, qual_slices, f"{label} qualities dismissed screen")
+    print(
+        f"[{label}] qualities reference ready ({len(qual_boxes)} box(es), "
+        f"{len(qual_slices)} slice(s), dismissed diff={closed_diff:.1f})",
+        flush=True,
+    )
 
     # Timed launch runs (cold start after yt-dlp warm-up).
     launch_samples: list[float] = []
     launch_errors: list[float] = []
+    launch_cmd = _launch_cmd(meta.activity)
     for i in range(1, runs + 1):
         adb("shell", f"am force-stop {shlex.quote(meta.package)}")
         adb("shell", "input keyevent KEYCODE_HOME")
         time.sleep(0.8)
-        _wait_until_differs(launch_ref, launch_boxes, f"{label} pre-launch #{i}")
-        t_start = time.monotonic()
-        _dispatch_launch(meta.activity)
-        elapsed_ms, err_ms, score = _wait_until_matches(launch_ref, launch_boxes, t_start, timeout=90.0)
+        _wait_until_differs(launch_ref, launch_slices, f"{label} pre-launch #{i}")
+        elapsed_ms, err_ms, score = _measure_event_on_device(
+            launch_cmd, launch_ref, launch_slices, timeout=90.0
+        )
         # Confirm outside the timer that the real accessibility node is present.
         wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{label} launch #{i} confirm", timeout=15.0)
         launch_samples.append(elapsed_ms)
@@ -686,16 +823,17 @@ def measure_build(
     # Timed share -> qualities runs (app process warm in background, sheet closed).
     qual_samples: list[float] = []
     qual_errors: list[float] = []
+    share_cmd = _share_cmd(meta.activity, watch_url)
     for i in range(1, runs + 1):
         adb("shell", "input keyevent KEYCODE_HOME")
         time.sleep(0.8)
         pid = adb("shell", f"pidof {shlex.quote(meta.package)}", check=False).strip()
         if not pid:
             raise RuntimeError(f"[{label}] app process died before qualities run #{i}")
-        _wait_until_differs(qual_ref, qual_boxes, f"{label} pre-share #{i}")
-        t_start = time.monotonic()
-        _dispatch_share(meta.activity, watch_url)
-        elapsed_ms, err_ms, score = _wait_until_matches(qual_ref, qual_boxes, t_start, timeout=120.0)
+        _wait_until_differs(qual_ref, qual_slices, f"{label} pre-share #{i}")
+        elapsed_ms, err_ms, score = _measure_event_on_device(
+            share_cmd, qual_ref, qual_slices, timeout=120.0
+        )
         wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{label} qualities #{i} confirm", timeout=15.0)
         qual_samples.append(elapsed_ms)
         qual_errors.append(err_ms)
@@ -704,7 +842,7 @@ def measure_build(
             flush=True,
         )
         adb("shell", "input keyevent KEYCODE_BACK")
-        _wait_until_differs(qual_ref, qual_boxes, f"{label} post-share #{i}")
+        _wait_until_differs(qual_ref, qual_slices, f"{label} post-share #{i}")
 
     return (
         TimingResult(samples_ms=launch_samples, poll_errors_ms=launch_errors),

@@ -144,10 +144,11 @@ class Arm64SizeLimitTest(unittest.TestCase):
             apk = os.path.join(tmp, "app-arm64-v8a-release.apk")
             with open(apk, "wb") as f:
                 f.truncate(70_000_000)
-            self.assertEqual(cmp_tool.main(["check-size", apk]), 0)
-            with open(apk, "wb") as f:
-                f.truncate(70_000_001)
-            self.assertEqual(cmp_tool.main(["check-size", apk]), 1)
+            with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}):
+                self.assertEqual(cmp_tool.main(["check-size", apk]), 0)
+                with open(apk, "wb") as f:
+                    f.truncate(70_000_001)
+                self.assertEqual(cmp_tool.main(["check-size", apk]), 1)
 
 
 class LatestReleaseTest(unittest.TestCase):
@@ -375,6 +376,24 @@ class ScreencapHelpersTest(unittest.TestCase):
         diff_sig = cmp_tool.sample_boxes(different, w, h, hdr, boxes)
         self.assertLessEqual(cmp_tool.mean_abs_diff(ref_sig, same_sig), cmp_tool.PIXEL_DIFF_THRESHOLD)
         self.assertGreater(cmp_tool.mean_abs_diff(ref_sig, diff_sig), cmp_tool.PIXEL_DIFF_THRESHOLD * 3)
+
+    def test_build_row_slices_and_extract_exact_pixels(self):
+        for header_size in (12, 16):
+            raw = bytearray(_make_raw_frame(16, 12, color=(0, 0, 0, 255), header_size=header_size))
+            # Paint pixel (x, y) uniquely as (x, y, 7, 255).
+            for y in range(12):
+                for x in range(16):
+                    off = header_size + (y * 16 + x) * 4
+                    raw[off : off + 4] = bytes((x, y, 7, 255))
+            boxes = [(2, 3, 10, 9)]
+            slices = cmp_tool.build_row_slices(16, 12, header_size, boxes)
+            self.assertEqual(len(slices), 3)
+            extracted = cmp_tool.extract_slices_from_raw(bytes(raw), slices)
+            self.assertEqual(len(extracted), sum(c for _, c in slices) * 4)
+            # First pixel of first slice starts at x=2 in the box.
+            self.assertEqual(extracted[0], 2)
+            self.assertEqual(extracted[2], 7)
+            self.assertEqual(extracted[3], 255)
 
 
 if __name__ == "__main__":
