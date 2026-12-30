@@ -235,6 +235,11 @@ def ensure_root():
 
 def saved_rows(folder):
     """Returns all saved rows from downloads.db on the emulator."""
+    return [row for row in all_rows(folder) if row["state"] == "saved"]
+
+
+def all_rows(folder):
+    """Returns all rows from downloads.db on the emulator."""
     ensure_root()
     with tempfile.TemporaryDirectory(dir=folder) as db_dir:
         local_db = os.path.join(db_dir, "downloads.db")
@@ -247,7 +252,7 @@ def saved_rows(folder):
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                "SELECT * FROM downloads WHERE state = 'saved' ORDER BY position ASC"
+                "SELECT * FROM downloads ORDER BY position ASC"
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
@@ -261,7 +266,13 @@ def wait_for_saved_row(folder, description, predicate, timeout=45):
                 return row
         return None
 
-    return wait_for(description, probe, timeout=timeout)
+    try:
+        return wait_for(description, probe, timeout=timeout)
+    except AssertionError:
+        for row in all_rows(folder):
+            shown = ("state", "failure_reason", "file_name", "page_url", "thumbnail_path")
+            print(f"row: { {key: row[key] for key in shown} }", flush=True)
+        raise
 
 
 def assert_row_matches_file(row, folder):
@@ -320,14 +331,36 @@ def assert_small_jpeg(path, folder):
     assert 0 < size < 512 * 1024, f"thumbnail is not small: {size} bytes"
 
 
+def media_rows(name):
+    """Returns Android's own rows for the file called [name] in our folder."""
+    path = f"/storage/emulated/0/Download/Matinee/{name}"
+    listing = adb(
+        "shell",
+        "content query --uri content://media/external/file "
+        "--projection _id:_data:is_pending:owner_package_name "
+        f"--where {shlex.quote(f"_data='{path}'")}",
+    )
+    return [line for line in listing.splitlines() if line.startswith("Row:")]
+
+
 def remove_saved_row(row):
-    """Removes a saved file through MediaStore so no stale row lingers."""
-    uri = row.get("file_uri") or ""
-    if uri.startswith("content://"):
-        adb("shell", f"content delete --uri {shlex.quote(uri)}", check=False)
-    name = row.get("file_name")
-    if name:
-        adb("shell", f"rm -f {shlex.quote(f'{DOWNLOADS}/{name}')}", check=False)
+    """Removes a saved file and Android's row for it.
+
+    `rm` alone leaves the row, and Android then refuses to save another file
+    under the same name.
+    """
+    uri = row["file_uri"]
+    name = row["file_name"]
+    before = media_rows(name)
+    answer = adb("shell", f"content delete --uri {shlex.quote(uri)} 2>&1", check=False)
+    adb("shell", f"rm -f {shlex.quote(f'{DOWNLOADS}/{name}')}")
+    left = media_rows(name)
+    print(f"removed {uri}: {before} -> {left} {answer.strip()}", flush=True)
+    for line in left:
+        media_id = re.search(r"_id=(\d+)", line)[1]
+        adb("shell", f"content delete --uri content://media/external/file/{media_id}")
+    left = media_rows(name)
+    assert not left, f"Android still lists the removed {name}: {left}"
 
 
 def notifications():
@@ -726,6 +759,8 @@ def report_failure():
         "crash log": "logcat -d -b crash",
         "activity events": "logcat -d -b events"
         " | grep -E 'wm_|am_(proc|kill|crash|anr)' | tail -n 80",
+        "saving files": "logcat -d"
+        " | grep -E 'MediaProvider: |SQLiteConstraint' | tail -n 60",
         "last log lines": "logcat -d | tail -n 200",
     }
     for title, command in commands.items():
