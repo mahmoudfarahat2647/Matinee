@@ -38,7 +38,7 @@ Local development (device or emulator must be attached):
 ```powershell
 flutter run
 flutter run -v        # verbose
-flutter run --release # release signing currently uses debug keys (see build.gradle.kts)
+flutter run --release # signed with the debug key unless the ANDROID_KEYSTORE_* variables are set (see build.gradle.kts)
 ```
 
 Static analysis, format check, tests (all verified working):
@@ -60,7 +60,7 @@ flutter build apk --release         # single universal APK (larger)
 
 Build workaround (do not remove): `receive_sharing_intent` declares `compileSdk 37`, but Google only publishes a broken `37.0` platform package AGP can't resolve, so `android/app/build.gradle.kts` pins that module to `compileSdk 36` (safe: the plugin uses no API above 33) and the app compiles against 36 (`targetSdk` stays 34). `android/gradle.properties` sets `kotlin.incremental=false` because the Kotlin 2.x incremental compiler crashes when the project (e.g. `D:`) and pub-cache (e.g. `C:`) are on different drives. It also sets `android.r8.proguardAndroidTxt.disallowed=false` because `flutter_inappwebview_android` 1.1.3 uses a ProGuard default that AGP 9 rejects. If the build fails after SDK updates, run `flutter clean`, kill stale `GradleDaemon`/`KotlinCompileDaemon` processes, and retry.
 
-Environment variables: none required by the app (no `.env`, no `--dart-define`). Only the Android toolchain vars above (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`).
+Environment variables: none required by the app (no `.env`, no `--dart-define`). Only the Android toolchain vars above (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`), and `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` for a release build with the fixed key (all four or none).
 
 ## Coding conventions
 
@@ -92,7 +92,8 @@ Environment variables: none required by the app (no `.env`, no `--dart-define`).
 - Branches: `main` + `feature/<short-slug>` (observed: `feature/video-metadata-and-share-intent`). Branch from and target `main` unless told otherwise.
 - Commits: Conventional Commits style as observed (`feat: ...`, `fix: ...`). Keep messages imperative, scope to the diff; do not amend pushed commits.
 - PRs: title mirrors the head commit summary; description links the task/spec and lists verification (`flutter analyze`, `flutter test`). No PR template, signed commits, or labels observed — follow maintainer direction when opening.
-- Required checks: `.github/workflows/android.yml` runs on every push (analyze + test, a release APK uploaded as the `downloader-apk` artifact, and `.github/scripts/share_smoke_test.py`, which shares links into that APK on an emulator, downloads with the app closed, cancels from the notification, and merges a local DASH video with yt-dlp). The emulator image is `default`, not `google_apis`: Play services restart after boot and take the app down with them. Running the workflow by hand also tries a real link (`site` job), which sites may refuse from GitHub. Android code does not compile without the Android SDK, so Kotlin changes are proven there. Keep its `FLUTTER_VERSION` in step with the version above. On `main` it then publishes the APKs as GitHub release `v<version>`; raise `version` in `pubspec.yaml` (with approval) to publish a new one, since an already released version is skipped. Also run analyze + tests locally before pushing. Stage only intended files (`git status`/`git diff` first); never commit `build/`, `.dart_tool/`, or IDE output.
+- Release signing: only builds of `main` use the owner's fixed key, from GitHub Secrets, and the workflow publishes nothing when the secrets are missing or an APK's certificate differs from the `ANDROID_CERT_SHA256` variable. Other branches build with a debug key, so their APKs do not install over a release; `Test release signing` proves the signing path there with a throwaway key. The owner makes the key with `setup_release_signing.ps1` on their own computer: never ask for the key or its passwords, and never put them in a log or an artifact.
+- Required checks: `.github/workflows/android.yml` runs on every push (analyze + test, a release APK uploaded as the `downloader-apk` artifact, and `.github/scripts/share_smoke_test.py`, which shares links into that APK on an emulator, downloads with the app closed, cancels from the notification, and merges a local DASH video with yt-dlp). The emulator image is `default`, not `google_apis`: Play services restart after boot and take the app down with them. Running the workflow by hand also tries a real link (`site` job), which sites may refuse from GitHub. It also runs the tests in `.github/scripts/`, the one for `setup_release_signing.ps1` on Windows PowerShell 5.1. Android code does not compile without the Android SDK, so Kotlin changes are proven there. Keep its `FLUTTER_VERSION` in step with the version above. On `main` it then publishes the APKs as GitHub release `v<version>`; raise `version` in `pubspec.yaml` (with approval) to publish a new one, since an already released version is skipped. Also run analyze + tests locally before pushing. Stage only intended files (`git status`/`git diff` first); never commit `build/`, `.dart_tool/`, or IDE output.
 
 ## Safety and boundaries
 
@@ -164,4 +165,3 @@ Single-context. See `docs/agents/domain.md` before naming a concept or exploring
 
 - TODO: No coverage threshold or coverage tooling configured; confirm whether one is wanted.
 - TODO: `README.md` is the default Flutter stub; confirm whether a real setup/usage section should be written.
-- TODO: Release signing uses debug keys (`android/app/build.gradle.kts` TODO); confirm proper signing story before store release.
