@@ -16,5 +16,15 @@ void main() {
 
       expect(main, contains("title: 'Nazzel',"));
     });
+
+    test('the application ID is the published one', () {
+      final String gradle =
+          File('android/app/build.gradle.kts').readAsStringSync();
+
+      expect(
+        gradle,
+        contains('applicationId = "io.github.mahmoudfarahat2647.nazzel"'),
+      );
+    });
   });
 }
