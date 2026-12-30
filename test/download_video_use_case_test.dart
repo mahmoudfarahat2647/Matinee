@@ -60,13 +60,22 @@ class _RecordingStorage implements IStorageGateway {
   String? savedTempPath;
   String? savedFileName;
   String? failMessage;
+  SavedFile? result;
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async {
     if (failMessage != null) throw StateError(failMessage!);
     savedTempPath = tempFilePath;
     savedFileName = fileName;
-    return '/Download/$fileName';
+    return result ??
+        SavedFile(
+          uri: '/Download/$fileName',
+          fileName: fileName,
+          sizeBytes: 512,
+        );
   }
 }
 
@@ -84,12 +93,14 @@ Future<void> _run(
   DownloadVideoUseCase useCase,
   DownloadRequest request, {
   void Function(String)? onComplete,
+  void Function(SavedFile)? onSaved,
   void Function(String)? onError,
 }) async {
   await useCase.execute(
     request,
     onProgress: (_) {},
     onComplete: onComplete ?? (_) {},
+    onSaved: onSaved,
     onError: onError ?? (_) {},
   );
   await Future<void>.delayed(Duration.zero);
@@ -320,6 +331,47 @@ void main() {
 
       expect(saved, isNull);
       expect(failed, startsWith('Save failed:'));
+    });
+
+    test('passes the saved file details to onSaved before onComplete',
+        () async {
+      const SavedFile details = SavedFile(
+        uri: 'content://media/external/downloads/5',
+        fileName: 'clip (1).mp4',
+        sizeBytes: 4096,
+        mimeType: 'video/mp4',
+      );
+      final _RecordingStorage storage = _RecordingStorage()..result = details;
+      final DownloadVideoUseCase useCase = DownloadVideoUseCase(
+        _FakeDownloader(tempPath: '/tmp/vd_4.tmp'),
+        storage,
+      );
+      final DownloadRequest request = DownloadRequest(
+        url: 'https://cdn.example.com/clip.mp4',
+        suggestedFileName: 'clip.mp4',
+        detectedAt: DateTime(2026, 1, 1),
+        kind: VideoKind.direct,
+      );
+
+      final List<String> order = <String>[];
+      SavedFile? received;
+      String? uri;
+      await _run(
+        useCase,
+        request,
+        onSaved: (SavedFile file) {
+          order.add('saved');
+          received = file;
+        },
+        onComplete: (String path) {
+          order.add('complete');
+          uri = path;
+        },
+      );
+
+      expect(order, <String>['saved', 'complete']);
+      expect(received, details);
+      expect(uri, details.uri);
     });
   });
 }

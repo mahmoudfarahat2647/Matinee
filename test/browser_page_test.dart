@@ -32,8 +32,10 @@ class _SlowDownloader implements IFileDownloader {
 
 class _FakeStorage implements IStorageGateway {
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async =>
-      '/Download/$fileName';
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async => SavedFile(uri: '/Download/$fileName', fileName: fileName);
 }
 
 void main() {

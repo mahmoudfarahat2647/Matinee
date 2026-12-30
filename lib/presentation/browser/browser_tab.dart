@@ -82,6 +82,7 @@ class BrowserTab extends StatefulWidget {
     required this.onAddressSubmitted,
     required this.onPageStarted,
     required this.onFragmentNavigation,
+    this.onPageUrlChanged,
     this.onSettings,
     this.noticeBanner,
   });
@@ -106,6 +107,9 @@ class BrowserTab extends StatefulWidget {
 
   /// Called when visited history updates with a fragment (`#part`) URL.
   final VoidCallback onFragmentNavigation;
+
+  /// Called when the WebView moves to a new page URL.
+  final ValueChanged<String>? onPageUrlChanged;
 
   /// Opens downloader settings when non-null.
   final VoidCallback? onSettings;
@@ -428,10 +432,17 @@ class _BrowserTabState extends State<BrowserTab> {
                 _loadUrl(pending);
               }
             },
-            onLoadStart: (controller, url) => _onPageStarted(),
+            onLoadStart: (controller, url) {
+              _onPageStarted();
+              if (url != null) {
+                widget.onPageUrlChanged?.call(url.toString());
+              }
+            },
             onUpdateVisitedHistory: (controller, url, isReload) {
               if (url != null) {
-                _urlCtrl.text = url.toString();
+                final String pageUrl = url.toString();
+                _urlCtrl.text = pageUrl;
+                widget.onPageUrlChanged?.call(pageUrl);
               }
               // A link into the page already shown (`#part`) loads nothing.
               if (url != null && url.hasFragment) {

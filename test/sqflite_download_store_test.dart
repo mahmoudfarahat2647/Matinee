@@ -234,6 +234,7 @@ void main() {
         from: DownloadState.running,
         to: DownloadState.saved,
         progress: 1,
+        thumbnailPath: '/files/thumbnails/a.jpg',
         fileUri: 'content://downloads/1',
         fileName: 'clip.mp4',
         sizeBytes: 2048,
@@ -244,6 +245,7 @@ void main() {
     final DownloadRecord saved = (await store.get('a'))!;
     expect(saved.state, DownloadState.saved);
     expect(saved.progress, 1);
+    expect(saved.thumbnailPath, '/files/thumbnails/a.jpg');
     expect(saved.fileUri, 'content://downloads/1');
     expect(saved.fileName, 'clip.mp4');
     expect(saved.sizeBytes, 2048);

@@ -22,12 +22,19 @@ void main() {
       kind: VideoKind.hls,
       contentType: 'video/mp4',
     );
-    final DownloadJob job =
-        _roundTrip(DirectDownloadJob(id: '1', request: request));
+    final DownloadJob job = _roundTrip(
+      DirectDownloadJob(
+        id: '1',
+        request: request,
+        pageUrl: 'https://example.com/watch/1',
+      ),
+    );
     expect(job, isA<DirectDownloadJob>());
     expect(job.id, '1');
     expect(job.displayName, 'a.mp4');
-    expect((job as DirectDownloadJob).request, request);
+    final DirectDownloadJob direct = job as DirectDownloadJob;
+    expect(direct.request, request);
+    expect(direct.pageUrl, 'https://example.com/watch/1');
   });
 
   test('a yt-dlp job survives storage', () {
@@ -39,6 +46,10 @@ void main() {
         infoFilePath: '/c/info.json',
         formatSelector: '137+140/b',
         kind: MediaOptionKind.audio,
+        videoKey: 'youtube abc',
+        thumbnailUrl: 'https://i.example.com/abc.jpg',
+        durationMs: 212000,
+        qualityLabel: 'Audio only',
       ),
     );
     final MediaDownloadJob media = job as MediaDownloadJob;
@@ -48,5 +59,36 @@ void main() {
     expect(media.infoFilePath, '/c/info.json');
     expect(media.formatSelector, '137+140/b');
     expect(media.kind, MediaOptionKind.audio);
+    expect(media.videoKey, 'youtube abc');
+    expect(media.thumbnailUrl, 'https://i.example.com/abc.jpg');
+    expect(media.durationMs, 212000);
+    expect(media.qualityLabel, 'Audio only');
+  });
+
+  test('old jobs without history fields still load', () {
+    final DirectDownloadJob direct = DownloadJob.fromJson(<String, dynamic>{
+      'type': 'direct',
+      'id': 'old-d',
+      'request': DownloadRequest(
+        url: 'https://cdn.example.com/a.mp4',
+        suggestedFileName: 'a.mp4',
+        detectedAt: DateTime(2026),
+      ).toJson(),
+    }) as DirectDownloadJob;
+    expect(direct.pageUrl, isNull);
+
+    final MediaDownloadJob media = DownloadJob.fromJson(<String, dynamic>{
+      'type': 'media',
+      'id': 'old-m',
+      'title': 't',
+      'pageUrl': 'https://p.example.com',
+      'infoFilePath': '/c/info.json',
+      'formatSelector': 'b',
+      'kind': 'video',
+    }) as MediaDownloadJob;
+    expect(media.videoKey, isNull);
+    expect(media.thumbnailUrl, isNull);
+    expect(media.durationMs, isNull);
+    expect(media.qualityLabel, isNull);
   });
 }

@@ -62,8 +62,25 @@ class PageVideos {
   /// Keys of links named like a video that turned out to be web pages.
   final Set<String> _webPageKeys = <String>{};
 
+  /// Address of the page currently open in the browser, when known.
+  String? _currentPageUrl;
+
+  /// Source page address remembered for each video key.
+  final Map<String, String> _pageUrls = <String, String>{};
+
   /// Normalizes [url] to the de-duplication key used across all tracking sets.
   static String keyFor(String url) => VideoUrlMatcher.normalizeForDedup(url);
+
+  /// Records [url] as the active browser page when it is an http(s) address.
+  void setPageUrl(String url) {
+    final String trimmed = url.trim();
+    if (VideoUrlMatcher.isPageUrl(trimmed)) {
+      _currentPageUrl = trimmed;
+    }
+  }
+
+  /// Returns the page address where [url] was found, when known.
+  String? pageUrlFor(String url) => _pageUrls[keyFor(url)];
 
   /// Snapshot of the videos currently offered, in detection order.
   List<DownloadRequest> get offered => _candidateOrder
@@ -85,6 +102,7 @@ class PageVideos {
     _candidateOrder.clear();
     _staleKeys.addAll(_pageKeys);
     _awaitingPage = false;
+    _currentPageUrl = null;
   }
 
   /// Marks [url] as a direct video link if it looks downloadable and has not
@@ -97,6 +115,7 @@ class PageVideos {
       return false;
     }
     _openedVideoLink = key;
+    _pageUrls[key] = url.trim();
     _staleKeys.remove(key);
     _unprovenKeys.remove(key);
     return true;
@@ -144,12 +163,19 @@ class PageVideos {
     }
     if (isMainFrame) {
       _openedKeys.add(key);
+      final String trimmed = url.trim();
+      setPageUrl(trimmed);
+      _pageUrls[key] = trimmed;
       final String? type = _candidateMap[key]?.contentType;
       if (type == null || VideoUrlMatcher.isWebPageContentType(type)) {
         _unprovenKeys.add(key);
       }
     } else {
       _unprovenKeys.remove(key);
+      final String? pageUrl = _currentPageUrl;
+      if (!_awaitingPage && pageUrl != null) {
+        _pageUrls[key] = pageUrl;
+      }
     }
   }
 

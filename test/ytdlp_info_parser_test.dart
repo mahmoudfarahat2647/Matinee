@@ -68,6 +68,42 @@ void main() {
       expect(info.infoFilePath, '/tmp/info.json');
     });
 
+    test('builds videoKey from extractor_key and id in archive format', () {
+      final MediaInfo info = _parse(<String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Youtube',
+        'id': 'abc123',
+      })!;
+      expect(info.videoKey, 'youtube abc123');
+    });
+
+    test('falls back to ie_key for videoKey and accepts numeric id', () {
+      final MediaInfo info = _parse(<String, dynamic>{
+        ..._fixture('youtube'),
+        'ie_key': 'Generic',
+        'id': 42,
+      })!;
+      expect(info.videoKey, 'generic 42');
+    });
+
+    test('leaves videoKey null when extractor or id is missing', () {
+      expect(_parse(_fixture('youtube'))!.videoKey, isNull);
+      expect(
+        _parse(<String, dynamic>{
+          ..._fixture('youtube'),
+          'extractor_key': 'Youtube',
+        })!.videoKey,
+        isNull,
+      );
+      expect(
+        _parse(<String, dynamic>{
+          ..._fixture('youtube'),
+          'id': 'abc123',
+        })!.videoKey,
+        isNull,
+      );
+    });
+
     test('lists each quality once, best first, then audio', () {
       expect(
         _labels(_parse(_fixture('youtube'))),

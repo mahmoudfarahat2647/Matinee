@@ -1,0 +1,167 @@
+import 'package:downloader/domain/saved_file.dart';
+import 'package:downloader/infrastructure/media_store_gateway.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  const MethodChannel channel =
+      MethodChannel('com.example.downloader/mediastore');
+
+  late List<MethodCall> calls;
+  late Object? Function(MethodCall call) handler;
+
+  setUp(() {
+    calls = <MethodCall>[];
+    handler = (MethodCall call) => null;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      calls.add(call);
+      return handler(call);
+    });
+  });
+
+  tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+  });
+
+  group('MediaStoreGateway.saveToDownloads', () {
+    test('returns the saved uri, renamed file name, size and mime type',
+        () async {
+      handler = (MethodCall call) {
+        if (call.method == 'saveToDownloads') {
+          return <String, Object?>{
+            'uri': 'content://media/external/downloads/42',
+            'fileName': 'clip (1).mp4',
+            'sizeBytes': 12345,
+            'mimeType': 'video/mp4',
+          };
+        }
+        return 34;
+      };
+
+      final SavedFile saved = await MediaStoreGateway().saveToDownloads(
+        '/tmp/clip.mp4',
+        'clip.mp4',
+      );
+
+      expect(saved.uri, 'content://media/external/downloads/42');
+      expect(saved.fileName, 'clip (1).mp4');
+      expect(saved.sizeBytes, 12345);
+      expect(saved.mimeType, 'video/mp4');
+      final MethodCall saveCall =
+          calls.singleWhere((MethodCall c) => c.method == 'saveToDownloads');
+      expect(saveCall.arguments, <String, Object>{
+        'tempPath': '/tmp/clip.mp4',
+        'fileName': 'clip.mp4',
+        'mimeType': 'video/mp4',
+      });
+    });
+
+    test('keeps the saved uri when Android cannot return name or size',
+        () async {
+      handler = (MethodCall call) {
+        if (call.method == 'saveToDownloads') {
+          return <String, Object?>{
+            'uri': 'content://media/external/downloads/99',
+            'fileName': null,
+            'sizeBytes': null,
+            'mimeType': 'audio/mp4',
+          };
+        }
+        return 34;
+      };
+
+      final SavedFile saved = await MediaStoreGateway().saveToDownloads(
+        '/tmp/song.m4a',
+        'song.m4a',
+      );
+
+      expect(saved.uri, 'content://media/external/downloads/99');
+      expect(saved.fileName, isNull);
+      expect(saved.sizeBytes, isNull);
+      expect(saved.mimeType, 'audio/mp4');
+    });
+
+    test('uses the platform channel on Android 7 to 9 so the file is scanned',
+        () async {
+      handler = (MethodCall call) {
+        if (call.method == 'getSdkVersion') return 26;
+        if (call.method == 'saveToDownloads') {
+          return <String, Object?>{
+            'uri': '/storage/emulated/0/Download/Matinee/clip.mp4',
+            'fileName': 'clip.mp4',
+            'sizeBytes': 4096,
+            'mimeType': 'video/mp4',
+          };
+        }
+        return null;
+      };
+
+      final SavedFile saved = await MediaStoreGateway().saveToDownloads(
+        '/tmp/clip.mp4',
+        'clip.mp4',
+      );
+
+      expect(saved.uri, '/storage/emulated/0/Download/Matinee/clip.mp4');
+      expect(saved.fileName, 'clip.mp4');
+      expect(saved.sizeBytes, 4096);
+      expect(calls.map((MethodCall c) => c.method), contains('saveToDownloads'));
+    });
+
+    test('throws when the channel returns no uri', () async {
+      handler = (MethodCall call) => <String, Object?>{'uri': ''};
+
+      expect(
+        () => MediaStoreGateway().saveToDownloads('/tmp/clip.mp4', 'clip.mp4'),
+        throwsA(isA<PlatformException>()),
+      );
+    });
+  });
+
+  group('MediaStoreGateway.saveThumbnail', () {
+    test('returns the local thumbnail path from the channel', () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'saveThumbnail');
+        expect(call.arguments, <String, Object?>{
+          'jobId': 'job-1',
+          'savedUri': 'content://media/external/downloads/42',
+          'mimeType': 'video/mp4',
+          'thumbnailUrl': 'https://i.example.com/thumb.jpg',
+        });
+        return '/data/user/0/com.example.downloader/files/thumbnails/job-1.jpg';
+      };
+
+      final String? path = await MediaStoreGateway().saveThumbnail(
+        jobId: 'job-1',
+        savedUri: 'content://media/external/downloads/42',
+        mimeType: 'video/mp4',
+        thumbnailUrl: 'https://i.example.com/thumb.jpg',
+      );
+
+      expect(
+        path,
+        '/data/user/0/com.example.downloader/files/thumbnails/job-1.jpg',
+      );
+    });
+
+    test('returns null instead of throwing when thumbnail creation fails',
+        () async {
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'THUMB_FAILED', message: 'boom');
+
+      final String? path = await MediaStoreGateway().saveThumbnail(
+        jobId: 'job-2',
+        savedUri: 'content://media/external/downloads/43',
+        mimeType: 'audio/mp4',
+      );
+
+      expect(path, isNull);
+    });
+  });
+}

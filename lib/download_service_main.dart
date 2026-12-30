@@ -10,6 +10,7 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/download_worker.dart';
+import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/infrastructure/dio_download_service.dart';
 import 'package:downloader/infrastructure/hls_download_service.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
@@ -58,6 +59,12 @@ Future<void> downloadServiceMain() async {
     },
     // The count tells the service whether a newer job is still on its way.
     onIdle: () => unawaited(channel.invokeMethod<void>('idle', added)),
+    makeThumbnail: (DownloadJob job, SavedFile saved) => storage.saveThumbnail(
+      jobId: job.id,
+      savedUri: saved.uri,
+      mimeType: saved.mimeType,
+      thumbnailUrl: job is MediaDownloadJob ? job.thumbnailUrl : null,
+    ),
   );
 
   channel.setMethodCallHandler((MethodCall call) async {

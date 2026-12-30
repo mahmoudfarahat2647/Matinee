@@ -48,9 +48,12 @@ class _FakeStorage implements IStorageGateway {
   Completer<void>? gate;
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async {
     await gate?.future;
-    return '/Download/$fileName';
+    return SavedFile(uri: '/Download/$fileName', fileName: fileName);
   }
 }
 
@@ -251,6 +254,29 @@ void main() {
         downloader.requests.single.url,
         'https://cdn.example.com/movie.mp4',
       );
+      final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
+      expect(job.pageUrl, 'https://cdn.example.com/movie.mp4');
+      await tearDownPage(tester);
+    });
+
+    testWidgets('browser page video stores its page URL and cleaned identity', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(tester);
+      platform.completeCreation();
+      await shareLink(tester, 'https://site.example.com/watch/42');
+      platform.showPage('https://site.example.com/watch/42');
+      await platform.request(
+        'HTTPS://CDN.Example.COM/Videos/clip.mp4?token=abc',
+      );
+      await tester.pumpAndSettle();
+      await downloadFirst(tester);
+
+      final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
+      expect(job.pageUrl, 'https://site.example.com/watch/42');
+      final DownloadRecord row = (await queue.store.get(job.id))!;
+      expect(row.pageUrl, 'https://site.example.com/watch/42');
+      expect(row.videoKey, 'https://cdn.example.com/Videos/clip.mp4?token=abc');
       await tearDownPage(tester);
     });
 

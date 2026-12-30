@@ -42,6 +42,7 @@ class MediaInfo {
     required this.pageUrl,
     required this.infoFilePath,
     required this.options,
+    this.videoKey,
     this.thumbnailUrl,
     this.duration,
   });
@@ -58,6 +59,9 @@ class MediaInfo {
 
   /// Available qualities, best first; never empty.
   final List<MediaOption> options;
+
+  /// Video identity from the engine (lowercased extractor key + video id).
+  final String? videoKey;
 
   /// Address of a preview picture.
   final String? thumbnailUrl;

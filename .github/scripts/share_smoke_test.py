@@ -10,6 +10,8 @@ import http.server
 import json
 import os
 import re
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,10 +21,13 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "com.example.downloader"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
-DOWNLOADS = "/sdcard/Download"
+ROOT_DOWNLOADS = "/sdcard/Download"
+DOWNLOADS = f"{ROOT_DOWNLOADS}/Matinee"
 SAVED = f"{DOWNLOADS}/smoke_clip.mp4"
+DB_PATH = f"/data/data/{PACKAGE}/databases/downloads.db"
 TITLE = "Smoke clip فيديو"
 YTDLP_VERSION = "2026.12.12"
+_rooted = False
 
 
 def adb(*args, check=True):
@@ -189,6 +194,14 @@ def make_dash_page(folder, port):
         ],
         check=True,
     )
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=1",
+            "-frames:v", "1", os.path.join(folder, "thumb.jpg"),
+        ],
+        check=True,
+    )
     for name, prefix in (("watch", ""), ("watchslow", "/slow")):
         video = {
             "@context": "https://schema.org",
@@ -207,6 +220,113 @@ def make_dash_page(folder, port):
                 '<script type="application/ld+json">'
                 f"{json.dumps(video, ensure_ascii=False)}</script>"
             )
+
+
+def ensure_root():
+    global _rooted
+    if _rooted:
+        return
+    output = adb("root", check=False)
+    print(f"adb root: {output.strip()}", flush=True)
+    adb("wait-for-device")
+    _rooted = True
+
+
+def saved_rows(folder):
+    """Returns all saved rows from downloads.db on the emulator."""
+    ensure_root()
+    with tempfile.TemporaryDirectory(dir=folder) as db_dir:
+        local_db = os.path.join(db_dir, "downloads.db")
+        adb("pull", DB_PATH, local_db)
+        for suffix in ("-wal", "-shm"):
+            remote = f"{DB_PATH}{suffix}"
+            if adb("shell", f"test -f {remote} && echo yes", check=False).strip() == "yes":
+                adb("pull", remote, f"{local_db}{suffix}")
+        conn = sqlite3.connect(local_db)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM downloads WHERE state = 'saved' ORDER BY position ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+def wait_for_saved_row(folder, description, predicate, timeout=45):
+    def probe():
+        for row in saved_rows(folder):
+            if predicate(row):
+                return row
+        return None
+
+    return wait_for(description, probe, timeout=timeout)
+
+
+def assert_row_matches_file(row, folder):
+    """Verifies a saved row's uri, name, size and folder match Android."""
+    file_uri = row["file_uri"] or ""
+    file_name = row["file_name"] or ""
+    size_bytes = row["size_bytes"]
+    assert file_uri.startswith("content://media/external/downloads/"), (
+        f"unexpected file_uri: {file_uri}"
+    )
+    assert file_name, f"missing file_name in row: {row}"
+    assert size_bytes is not None and size_bytes > 0, f"bad size_bytes: {row}"
+    assert row["finished_at_ms"] and row["finished_at_ms"] > 0, (
+        f"missing finished_at_ms: {row}"
+    )
+
+    disk_path = f"{DOWNLOADS}/{file_name}"
+    remote_size = adb(
+        "shell", f"stat -c %s {shlex.quote(disk_path)}", check=False
+    ).strip()
+    assert remote_size.isdigit() and int(remote_size) == size_bytes, (
+        f"size mismatch for {disk_path}: row={size_bytes}, disk={remote_size!r}"
+    )
+
+    row_id = file_uri.rstrip("/").split("/")[-1]
+    query = adb(
+        "shell",
+        "content query --uri content://media/external/downloads "
+        "--projection _id:_display_name:_size:relative_path "
+        f"--where '_id={row_id}'",
+    )
+    assert f"_display_name={file_name}" in query, (
+        f"MediaStore name mismatch for {file_name}: {query}"
+    )
+    assert f"_size={size_bytes}" in query, (
+        f"MediaStore size mismatch for {size_bytes}: {query}"
+    )
+    assert "relative_path=Download/Matinee" in query, (
+        f"expected Download/Matinee relative_path: {query}"
+    )
+
+
+def assert_small_jpeg(path, folder):
+    """Verifies [path] is a small JPEG stored inside the app's own files."""
+    ensure_root()
+    assert path and f"/data/" in path and "/files/thumbnails/" in path, (
+        f"thumbnail not in app files: {path!r}"
+    )
+    local_thumb = os.path.join(folder, "thumb_check.jpg")
+    adb("pull", path, local_thumb)
+    size = os.path.getsize(local_thumb)
+    with open(local_thumb, "rb") as handle:
+        magic = handle.read(3)
+    os.remove(local_thumb)
+    assert magic == b"\xff\xd8\xff", f"thumbnail is not a JPEG: {magic!r}"
+    assert 0 < size < 512 * 1024, f"thumbnail is not small: {size} bytes"
+
+
+def remove_saved_row(row):
+    """Removes a saved file through MediaStore so no stale row lingers."""
+    uri = row.get("file_uri") or ""
+    if uri.startswith("content://"):
+        adb("shell", f"content delete --uri {shlex.quote(uri)}", check=False)
+    name = row.get("file_name")
+    if name:
+        adb("shell", f"rm -f {shlex.quote(f'{DOWNLOADS}/{name}')}", check=False)
 
 
 def notifications():
@@ -298,8 +418,8 @@ def streams(path):
     )
 
 
-def saved_streams(pattern, folder):
-    """Waits for a saved file and returns its streams, then removes it."""
+def saved_streams(pattern, folder, remove=True):
+    """Waits for a saved file and returns its streams."""
     wait_for(
         f"{pattern} is saved",
         lambda: "Saved to Downloads" in notifications()
@@ -307,12 +427,14 @@ def saved_streams(pattern, folder):
         timeout=180,
     )
     found = streams(os.path.join(folder, "pulled"))
-    adb("shell", f"rm {DOWNLOADS}/{pattern}")
+    if remove:
+        adb("shell", f"rm -f {DOWNLOADS}/{pattern}")
     return found
 
 
 def check_background_downloads(server, folder, expected):
     base = f"http://10.0.2.2:{server.server_port}"
+    seen_ids = {row["id"] for row in saved_rows(folder)}
 
     share(f"{base}/slow/smoke_clip.mp4?background")
     tap(wait_for("a slow video is offered", open_picker))
@@ -328,7 +450,14 @@ def check_background_downloads(server, folder, expected):
         lambda: "Saved to Downloads" in notifications(),
         timeout=20,
     )
-    adb("shell", f"rm {SAVED}")
+    bg_row = wait_for_saved_row(
+        folder,
+        "the background direct download has a saved row",
+        lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(bg_row, folder)
+    seen_ids.add(bg_row["id"])
+    remove_saved_row(bg_row)
 
     share(f"{base}/slow/smoke_clip.mp4?pause")
     tap(wait_for("a slow video is offered again", open_picker))
@@ -372,34 +501,81 @@ def check_background_downloads(server, folder, expected):
         lambda: "Saved to Downloads" in notifications(),
         timeout=20,
     )
-    adb("shell", f"rm {SAVED}")
+    resumed_row = wait_for_saved_row(
+        folder,
+        "the resumed download has a saved row",
+        lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(resumed_row, folder)
+    remove_saved_row(resumed_row)
     print("ok: interrupted download continues by itself", flush=True)
 
 
 def check_ytdlp(server, folder):
     base = f"http://10.0.2.2:{server.server_port}"
     video = [("audio", "aac", None), ("video", "h264", 720)]
+    seen_ids = {row["id"] for row in saved_rows(folder)}
 
     share(f"{base}/watch.html")
     wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
     tap_text("720p ·")
-    found = saved_streams("Smoke*.mp4", folder)
+    found = saved_streams("Smoke*.mp4", folder, remove=False)
     assert found == video, f"wrong streams: {found}"
-    print("ok: picture and sound are merged", flush=True)
+    row = wait_for_saved_row(
+        folder,
+        "yt-dlp video has a saved history row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".mp4"),
+    )
+    assert_row_matches_file(row, folder)
+    assert row["quality_label"] == "720p", f"wrong quality: {row}"
+    assert row["duration_ms"] and 18000 <= row["duration_ms"] <= 22000, (
+        f"unexpected duration_ms: {row}"
+    )
+    assert row["page_url"] == f"{base}/watch.html", f"wrong page_url: {row}"
+    assert row["video_key"], f"missing video_key: {row}"
+    assert_small_jpeg(row["thumbnail_path"], folder)
+    seen_ids.add(row["id"])
+    remove_saved_row(row)
+    print("ok: picture and sound are merged and recorded", flush=True)
 
     share(f"{base}/watch.html")
     tap_text("Audio only")
-    found = saved_streams("Smoke*.m4a", folder)
+    found = saved_streams("Smoke*.m4a", folder, remove=False)
     assert found == [("audio", "aac", None)], f"wrong streams: {found}"
-    print("ok: only the sound is saved", flush=True)
+    audio_row = wait_for_saved_row(
+        folder,
+        "audio download has a saved history row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".m4a"),
+    )
+    assert_row_matches_file(audio_row, folder)
+    assert audio_row["thumbnail_path"] is None, (
+        f"expected no thumbnail for audio without cover: {audio_row}"
+    )
+    seen_ids.add(audio_row["id"])
+    remove_saved_row(audio_row)
+    print("ok: only the sound is saved and recorded without a picture", flush=True)
 
     share(f"{base}/watchslow.html")
     tap_text("720p ·")
     wait_for("yt-dlp shows progress", is_downloading)
     close_app()
-    found = saved_streams("Smoke*.mp4", folder)
+    found = saved_streams("Smoke*.mp4", folder, remove=False)
     assert found == video, f"wrong streams: {found}"
-    print("ok: yt-dlp finishes with the app closed", flush=True)
+    closed_row = wait_for_saved_row(
+        folder,
+        "yt-dlp download finished with app closed has a full history row",
+        lambda r: r["id"] not in seen_ids and r["page_url"] == f"{base}/watchslow.html",
+    )
+    assert_row_matches_file(closed_row, folder)
+    assert closed_row["title"] == TITLE, f"wrong title: {closed_row}"
+    assert closed_row["quality_label"] == "720p", f"wrong quality: {closed_row}"
+    assert closed_row["duration_ms"] and 18000 <= closed_row["duration_ms"] <= 22000, (
+        f"unexpected duration_ms: {closed_row}"
+    )
+    assert closed_row["video_key"], f"missing video_key: {closed_row}"
+    assert_small_jpeg(closed_row["thumbnail_path"], folder)
+    remove_saved_row(closed_row)
+    print("ok: yt-dlp finishes with the app closed with full history row", flush=True)
 
 
 def check_link(apk, link):
@@ -438,6 +614,9 @@ def main(apk):
         adb("install", "-r", apk)
         adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
 
+        existing_file = f"{ROOT_DOWNLOADS}/already_here.txt"
+        adb("shell", f"printf 'keep-me' > {existing_file}")
+
         share("Look https://example.com/cold-start")
         wait_for(
             "a share that launches the app opens the link",
@@ -475,20 +654,56 @@ def main(apk):
         adb("shell", "input keyevent KEYCODE_BACK")
 
         # 10.0.2.2 is the host machine as seen from the emulator.
-        share(f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4")
+        direct_url = f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4"
+        share(direct_url)
         tap(wait_for("the shared video is offered", open_picker))
 
         expected = hashlib.sha256(clip).hexdigest()
         wait_for(
-            "the video is saved intact to Downloads",
+            "the video is saved intact to Download/Matinee",
             lambda: expected
             in adb("shell", f"sha256sum {SAVED}", check=False),
         )
         assert_single_instance()
-        adb("shell", f"rm {SAVED}")
+        first_row = wait_for_saved_row(
+            folder,
+            "the first direct video has a saved history row",
+            lambda r: r["file_name"] == "smoke_clip.mp4",
+        )
+        assert_row_matches_file(first_row, folder)
+        assert first_row["page_url"] == direct_url, f"wrong page_url: {first_row}"
+        assert first_row["video_key"] == direct_url, f"wrong video_key: {first_row}"
+        assert first_row["duration_ms"] is None, f"expected null duration: {first_row}"
+        assert first_row["quality_label"] is None, f"expected null quality: {first_row}"
+        print("ok: direct video saved in Download/Matinee with identity and page URL", flush=True)
+
+        # Download the same filename again without deleting the first one to
+        # prove Android's renamed file name is written into the history row.
+        share(f"{direct_url}?copy=2")
+        tap(wait_for("the duplicate video is offered", open_picker))
+        renamed_row = wait_for_saved_row(
+            folder,
+            "the duplicate download stores Android's changed name",
+            lambda r: r["id"] != first_row["id"]
+            and (r["file_name"] or "").startswith("smoke_clip")
+            and r["file_name"] != "smoke_clip.mp4",
+        )
+        assert_row_matches_file(renamed_row, folder)
+        assert renamed_row["size_bytes"] == len(clip), f"wrong duplicate size: {renamed_row}"
+        assert renamed_row["file_uri"] != first_row["file_uri"], (
+            f"duplicate reused first URI: {renamed_row}"
+        )
+        print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
+        remove_saved_row(renamed_row)
+        remove_saved_row(first_row)
 
         check_ytdlp(server, folder)
         check_background_downloads(server, folder, expected)
+
+        kept = adb("shell", f"cat {existing_file}", check=False)
+        assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"
+        adb("shell", f"rm -f {existing_file}", check=False)
+        print("ok: existing files in Download stay where they are", flush=True)
 
 
 def report_failure():

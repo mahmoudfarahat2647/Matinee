@@ -20,6 +20,60 @@ DownloadRequest _req(
 );
 
 void main() {
+  group('PageVideos — page URL tracking', () {
+    test('records the page URL for videos discovered on a page', () {
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://site.example.com/watch/1');
+      videos.recordUrl('https://cdn.example.com/video.mp4');
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/video.mp4'),
+        'https://site.example.com/watch/1',
+      );
+    });
+
+    test('uses the direct link itself as page URL when opened directly', () {
+      const String url = 'https://cdn.example.com/direct.mp4?token=1';
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://www.google.com');
+      videos.beginLink();
+      expect(videos.openDirectLink(url), isTrue);
+      expect(videos.pageUrlFor(url), url);
+    });
+
+    test('updates page URL on main-frame redirect and direct video main frame', () {
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      videos.awaitPage();
+      videos.recordUrl('https://site.example.com/redirected', isMainFrame: true);
+      videos.onPageStarted();
+      videos.recordUrl('https://cdn.example.com/clip.mp4');
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/clip.mp4'),
+        'https://site.example.com/redirected',
+      );
+
+      videos.recordUrl('https://cdn.example.com/standalone.mp4', isMainFrame: true);
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/standalone.mp4'),
+        'https://cdn.example.com/standalone.mp4',
+      );
+    });
+
+    test('does not overwrite page URL from a trailing report of the old page', () {
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://old.example.com/watch');
+      videos.recordUrl('https://cdn.example.com/clip.mp4');
+      videos.beginLink();
+      videos.setPageUrl('https://new.example.com/watch');
+      videos.awaitPage();
+      videos.recordUrl('https://cdn.example.com/clip.mp4');
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/clip.mp4'),
+        'https://old.example.com/watch',
+      );
+    });
+  });
+
   group('PageVideos — page being left', () {
     test('ignores non-main-frame reports while awaiting a new page', () {
       final PageVideos videos = PageVideos();
