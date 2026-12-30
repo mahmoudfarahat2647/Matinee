@@ -346,21 +346,18 @@ def media_rows(name):
 def remove_saved_row(row):
     """Removes a saved file and Android's row for it.
 
-    `rm` alone leaves the row, and Android then refuses to save another file
-    under the same name.
+    Done as the shell user: Android refuses root, and a file that root deletes
+    keeps its row. No other file can then be saved under that name.
     """
-    uri = row["file_uri"]
     name = row["file_name"]
-    before = media_rows(name)
-    answer = adb("shell", f"content delete --uri {shlex.quote(uri)} 2>&1", check=False)
-    adb("shell", f"rm -f {shlex.quote(f'{DOWNLOADS}/{name}')}")
+    answer = adb(
+        "shell",
+        f"su shell content delete --uri {shlex.quote(row['file_uri'])} 2>&1; "
+        f"su shell rm -f {shlex.quote(f'{DOWNLOADS}/{name}')} 2>&1",
+        check=False,
+    )
     left = media_rows(name)
-    print(f"removed {uri}: {before} -> {left} {answer.strip()}", flush=True)
-    for line in left:
-        media_id = re.search(r"_id=(\d+)", line)[1]
-        adb("shell", f"content delete --uri content://media/external/file/{media_id}")
-    left = media_rows(name)
-    assert not left, f"Android still lists the removed {name}: {left}"
+    assert not left, f"Android still lists the removed {name}: {left}\n{answer}"
 
 
 def notifications():
@@ -452,7 +449,7 @@ def streams(path):
     )
 
 
-def saved_streams(pattern, folder, remove=True):
+def saved_streams(pattern, folder):
     """Waits for a saved file and returns its streams."""
     wait_for(
         f"{pattern} is saved",
@@ -460,10 +457,7 @@ def saved_streams(pattern, folder, remove=True):
         and pull(pattern, folder),
         timeout=180,
     )
-    found = streams(os.path.join(folder, "pulled"))
-    if remove:
-        adb("shell", f"rm -f {DOWNLOADS}/{pattern}")
-    return found
+    return streams(os.path.join(folder, "pulled"))
 
 
 def check_background_downloads(server, folder, expected):
@@ -553,7 +547,7 @@ def check_ytdlp(server, folder):
     share(f"{base}/watch.html")
     wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
     tap_text("720p ·")
-    found = saved_streams("Smoke*.mp4", folder, remove=False)
+    found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
     row = wait_for_saved_row(
         folder,
@@ -576,7 +570,7 @@ def check_ytdlp(server, folder):
 
     share(f"{base}/watch.html")
     tap_text("Audio only")
-    found = saved_streams("Smoke*.m4a", folder, remove=False)
+    found = saved_streams("Smoke*.m4a", folder)
     assert found == [("audio", "aac", None)], f"wrong streams: {found}"
     audio_row = wait_for_saved_row(
         folder,
@@ -602,7 +596,7 @@ def check_ytdlp(server, folder):
     tap_text("720p ·")
     wait_for("yt-dlp shows progress", is_downloading)
     close_app()
-    found = saved_streams("Smoke*.mp4", folder, remove=False)
+    found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
     closed_row = wait_for_saved_row(
         folder,
