@@ -1,0 +1,396 @@
+"""Unit tests for update-install and release-update helpers in share_smoke_test.py."""
+
+import os
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import share_smoke_test as smoke
+
+_CERT_A = "a" * 64
+_CERT_B = "b" * 64
+
+
+def _info(
+    package=smoke.PACKAGE,
+    version_code=4002,
+    version_name="1.0.1",
+    cert_sha256=_CERT_A,
+):
+    return smoke.ApkInfo(
+        package=package,
+        version_code=version_code,
+        version_name=version_name,
+        cert_sha256=cert_sha256,
+    )
+
+
+class DecideReleaseUpdateTest(unittest.TestCase):
+    def test_skips_when_no_release_exists(self):
+        should_run, reason = smoke.decide_release_update(
+            _info(), None, no_release=True
+        )
+        self.assertFalse(should_run)
+        self.assertIn("skip", reason.lower())
+        self.assertIn("no published release", reason.lower())
+
+    def test_skips_when_package_id_differs(self):
+        release = _info(package="com.example.downloader", version_code=4002)
+        should_run, reason = smoke.decide_release_update(
+            _info(), release, release_tag="v1.0.1"
+        )
+        self.assertFalse(should_run)
+        self.assertIn("skip", reason.lower())
+        self.assertIn("v1.0.1", reason)
+        self.assertIn("package id", reason.lower())
+        self.assertIn("com.example.downloader", reason)
+        self.assertIn(smoke.PACKAGE, reason)
+
+    def test_skips_when_signing_key_differs(self):
+        release = _info(cert_sha256=_CERT_B, version_code=4002)
+        should_run, reason = smoke.decide_release_update(
+            _info(cert_sha256=_CERT_A), release, release_tag="v1.1.0"
+        )
+        self.assertFalse(should_run)
+        self.assertIn("skip", reason.lower())
+        self.assertIn("v1.1.0", reason)
+        self.assertIn("signing key", reason.lower())
+        self.assertIn(_CERT_B, reason)
+        self.assertIn(_CERT_A, reason)
+
+    def test_runs_when_package_id_and_signing_key_match(self):
+        release = _info(version_code=4002, version_name="1.1.0", cert_sha256=_CERT_A)
+        current = _info(version_code=4003, version_name="1.2.0", cert_sha256=_CERT_A)
+        should_run, reason = smoke.decide_release_update(
+            current, release, release_tag="v1.1.0"
+        )
+        self.assertTrue(should_run)
+        self.assertIn("v1.1.0", reason)
+
+    def test_runs_when_matching_release_has_same_version_code(self):
+        release = _info(version_code=4002, version_name="1.1.0", cert_sha256=_CERT_A)
+        current = _info(version_code=4002, version_name="1.1.0", cert_sha256=_CERT_A)
+        should_run, _ = smoke.decide_release_update(
+            current, release, release_tag="v1.1.0"
+        )
+        self.assertTrue(should_run)
+
+
+class ValidateUpdatePairTest(unittest.TestCase):
+    def test_accepts_same_package_same_key_and_higher_version_code(self):
+        smoke.validate_update_pair(
+            _info(version_code=4002), _info(version_code=4003)
+        )
+
+    def test_rejects_equal_version_code(self):
+        with self.assertRaisesRegex(AssertionError, "versionCode"):
+            smoke.validate_update_pair(
+                _info(version_code=4002), _info(version_code=4002)
+            )
+
+    def test_rejects_lower_version_code(self):
+        with self.assertRaisesRegex(AssertionError, "versionCode"):
+            smoke.validate_update_pair(
+                _info(version_code=4002), _info(version_code=4001)
+            )
+
+    def test_rejects_different_package_id(self):
+        with self.assertRaisesRegex(AssertionError, "package"):
+            smoke.validate_update_pair(
+                _info(package=smoke.PACKAGE),
+                _info(package="com.example.other", version_code=4003),
+            )
+
+    def test_rejects_different_signing_key(self):
+        with self.assertRaisesRegex(AssertionError, "signing key"):
+            smoke.validate_update_pair(
+                _info(cert_sha256=_CERT_A),
+                _info(version_code=4003, cert_sha256=_CERT_B),
+            )
+
+
+class ParseMetadataTest(unittest.TestCase):
+    def test_parse_package_info_reads_version_code_and_first_install_time(self):
+        dumpsys = (
+            "Packages:\n"
+            f"  Package [{smoke.PACKAGE}] (abc123):\n"
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    versionName=1.0.1\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+            "    lastUpdateTime=2026-12-30 14:05:00\n"
+        )
+        vc, first_install = smoke.parse_package_info(dumpsys)
+        self.assertEqual(vc, 4002)
+        self.assertEqual(first_install, "2026-12-30 14:00:00")
+
+    def test_parse_package_info_returns_none_when_missing(self):
+        self.assertEqual(smoke.parse_package_info("Unable to find package"), (None, None))
+
+    def test_inspect_apk_info_reads_badging_and_cert_sha256(self):
+        badging = (
+            f"package: name='{smoke.PACKAGE}' versionCode='4002' versionName='1.0.1' "
+            "compileSdkVersion='36'\n"
+            "application-label:'Matinee'\n"
+        )
+        certs = (
+            "Signer #1 certificate DN: CN=Matinee\n"
+            f"Signer #1 certificate SHA-256 digest: {_CERT_A}\n"
+        )
+        procs = [
+            subprocess.CompletedProcess([], 0, badging, ""),
+            subprocess.CompletedProcess([], 0, certs, ""),
+        ]
+        with (
+            mock.patch.object(smoke, "find_aapt2", return_value="/bin/aapt2"),
+            mock.patch.object(smoke, "find_apksigner", return_value="/bin/apksigner"),
+            mock.patch.object(smoke.subprocess, "run", side_effect=procs),
+        ):
+            info = smoke.inspect_apk_info("app.apk")
+
+        self.assertEqual(info, _info())
+
+
+class InstallWithoutUninstallTest(unittest.TestCase):
+    def test_succeeds_when_in_place_update_keeps_first_install_time(self):
+        calls = []
+        before = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        after = (
+            "    versionCode=4003 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        responses = [
+            subprocess.CompletedProcess([], 0, before, ""),
+            subprocess.CompletedProcess([], 0, "Performing Streamed Install\nSuccess\n", ""),
+            subprocess.CompletedProcess([], 0, after, ""),
+        ]
+
+        def fake_adb(*args, check=True):
+            calls.append(args)
+            return responses.pop(0)
+
+        before_vc, after_vc = smoke.install_without_uninstall(
+            "newer.apk",
+            smoke.PACKAGE,
+            expected_version_code=4003,
+            require_higher_version=True,
+            run_adb=fake_adb,
+        )
+        self.assertEqual((before_vc, after_vc), (4002, 4003))
+        self.assertEqual(calls[1], ("install", "-r", "newer.apk"))
+        self.assertFalse(any("uninstall" in c for c in calls))
+
+    def test_fails_without_uninstalling_when_install_reports_incompatible(self):
+        calls = []
+        before = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        responses = [
+            subprocess.CompletedProcess([], 0, before, ""),
+            subprocess.CompletedProcess(
+                [],
+                1,
+                "",
+                "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]",
+            ),
+        ]
+
+        def fake_adb(*args, check=True):
+            calls.append(args)
+            return responses.pop(0)
+
+        with self.assertRaisesRegex(RuntimeError, "INSTALL_FAILED_UPDATE_INCOMPATIBLE"):
+            smoke.install_without_uninstall(
+                "newer.apk",
+                smoke.PACKAGE,
+                expected_version_code=4003,
+                require_higher_version=True,
+                run_adb=fake_adb,
+            )
+        self.assertFalse(any("uninstall" in c for c in calls))
+
+    def test_fails_when_first_install_time_changes(self):
+        before = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        after = (
+            "    versionCode=4003 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:10:00\n"
+        )
+        responses = [
+            subprocess.CompletedProcess([], 0, before, ""),
+            subprocess.CompletedProcess([], 0, "Success\n", ""),
+            subprocess.CompletedProcess([], 0, after, ""),
+        ]
+
+        with self.assertRaisesRegex(AssertionError, "firstInstallTime"):
+            smoke.install_without_uninstall(
+                "newer.apk",
+                smoke.PACKAGE,
+                expected_version_code=4003,
+                require_higher_version=True,
+                run_adb=lambda *args, check=True: responses.pop(0),
+            )
+
+    def test_fails_when_higher_version_required_but_unchanged(self):
+        before = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        after = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        responses = [
+            subprocess.CompletedProcess([], 0, before, ""),
+            subprocess.CompletedProcess([], 0, "Success\n", ""),
+            subprocess.CompletedProcess([], 0, after, ""),
+        ]
+
+        with self.assertRaisesRegex(AssertionError, "versionCode"):
+            smoke.install_without_uninstall(
+                "newer.apk",
+                smoke.PACKAGE,
+                expected_version_code=4002,
+                require_higher_version=True,
+                run_adb=lambda *args, check=True: responses.pop(0),
+            )
+
+    def test_fails_when_package_not_installed_before_update(self):
+        responses = [
+            subprocess.CompletedProcess([], 0, "Unable to find package", ""),
+        ]
+        with self.assertRaisesRegex(AssertionError, "not installed"):
+            smoke.install_without_uninstall(
+                "newer.apk",
+                smoke.PACKAGE,
+                expected_version_code=4003,
+                require_higher_version=True,
+                run_adb=lambda *args, check=True: responses.pop(0),
+            )
+
+    def test_fails_when_adb_returns_zero_but_prints_failure(self):
+        before = (
+            "    versionCode=4002 minSdk=21 targetSdk=34\n"
+            "    firstInstallTime=2026-12-30 14:00:00\n"
+        )
+        responses = [
+            subprocess.CompletedProcess([], 0, before, ""),
+            subprocess.CompletedProcess(
+                [], 0, "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\n", ""
+            ),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "INSTALL_FAILED_VERSION_DOWNGRADE"):
+            smoke.install_without_uninstall(
+                "older.apk",
+                smoke.PACKAGE,
+                expected_version_code=4001,
+                require_higher_version=False,
+                run_adb=lambda *args, check=True: responses.pop(0),
+            )
+
+
+class CheckReleaseUpdateTest(unittest.TestCase):
+    def test_skips_and_logs_reason_when_latest_release_has_different_id(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_apk = os.path.join(tmp, "rel.apk")
+            open(rel_apk, "wb").close()
+            meta_path = os.path.join(tmp, "release.json")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "no_release": False,
+                        "tag_name": "v1.0.1",
+                        "x86_64_apk": rel_apk,
+                    },
+                    f,
+                )
+
+            current_info = _info(package=smoke.PACKAGE, cert_sha256=_CERT_A)
+            release_info = _info(
+                package="com.example.downloader", cert_sha256=_CERT_A
+            )
+            printed = []
+            with (
+                mock.patch.object(
+                    smoke,
+                    "inspect_apk_info",
+                    side_effect=[current_info, release_info],
+                ),
+                mock.patch.object(smoke, "adb_result") as mock_adb,
+                mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))),
+            ):
+                ran = smoke.check_release_update("curr.apk", meta_path)
+
+            self.assertFalse(ran)
+            mock_adb.assert_not_called()
+            joined = "\n".join(printed)
+            self.assertIn("skipped", joined.lower())
+            self.assertIn("v1.0.1", joined)
+            self.assertIn("com.example.downloader", joined)
+
+    def test_updates_in_place_when_latest_release_matches_id_and_key(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_apk = os.path.join(tmp, "rel.apk")
+            open(rel_apk, "wb").close()
+            meta_path = os.path.join(tmp, "release.json")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "no_release": False,
+                        "tag_name": "v1.1.0",
+                        "x86_64_apk": rel_apk,
+                    },
+                    f,
+                )
+
+            release_info = _info(version_code=4002, version_name="1.1.0", cert_sha256=_CERT_A)
+            current_info = _info(version_code=4003, version_name="1.2.0", cert_sha256=_CERT_A)
+            with (
+                mock.patch.object(
+                    smoke,
+                    "inspect_apk_info",
+                    side_effect=[current_info, release_info],
+                ),
+                mock.patch.object(smoke, "adb") as mock_adb,
+                mock.patch.object(smoke, "reopen") as mock_reopen,
+                mock.patch.object(
+                    smoke, "wait_for", return_value=True
+                ) as mock_wait_for,
+                mock.patch.object(
+                    smoke,
+                    "install_without_uninstall",
+                    return_value=(4002, 4003),
+                ) as mock_update,
+            ):
+                ran = smoke.check_release_update("curr.apk", meta_path)
+
+            self.assertTrue(ran)
+            mock_adb.assert_any_call("install", "-r", rel_apk)
+            mock_update.assert_called_once_with(
+                "curr.apk",
+                smoke.PACKAGE,
+                expected_version_code=4003,
+                require_higher_version=False,
+            )
+            self.assertEqual(mock_reopen.call_count, 2)
+            self.assertEqual(mock_wait_for.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
