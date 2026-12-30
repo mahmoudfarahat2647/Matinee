@@ -7,108 +7,25 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/i_download_store.dart';
 
+import 'downloads_database.dart';
+
 /// SQLite-backed [IDownloadStore] shared across the screen and service engines.
 ///
 /// The shared connection is never closed: both Flutter engines on Android share
 /// it through sqflite's static table.
 class SqfliteDownloadStore implements IDownloadStore {
-  /// Creates a store opening [path] through [factory].
+  /// Creates a store using [database], or opening [path] through [factory].
   ///
   /// Defaults to `downloads.db` in sqflite's database directory.
   SqfliteDownloadStore({
     DatabaseFactory? factory,
     Future<String> Function()? path,
-  }) : _factory = factory ?? databaseFactory,
-       _path = path ?? _defaultPath;
+    DownloadsDatabase? database,
+  }) : _database = database ?? DownloadsDatabase(factory: factory, path: path);
 
-  static const int _schemaVersion = 1;
-  static const String _table = 'downloads';
-  static const int _busyTimeoutMs = 5000;
-  static const int _sqliteBusy = 5;
+  static const String _table = DownloadsDatabase.downloadsTable;
 
-  final DatabaseFactory _factory;
-  final Future<String> Function() _path;
-  Future<Database>? _db;
-
-  static Future<String> _defaultPath() async =>
-      '${await getDatabasesPath()}/downloads.db';
-
-  Future<Database> _database() {
-    final Future<Database>? existing = _db;
-    if (existing != null) return existing;
-    final Future<Database> opening = _open().catchError((Object e) {
-      _db = null;
-      throw e;
-    });
-    return _db = opening;
-  }
-
-  Future<Database> _open() async => _factory.openDatabase(
-    await _path(),
-    options: OpenDatabaseOptions(
-      version: _schemaVersion,
-      singleInstance: true,
-      // Debug builds default to true, which could undo the other engine's work.
-      rollbackActiveTransactionOnOpen: false,
-      onConfigure: (Database db) async {
-        // rawQuery avoids execSQL errors on Android SQLite when PRAGMA returns a row.
-        await _withBusyRetry(
-          () => db.rawQuery('PRAGMA busy_timeout = $_busyTimeoutMs'),
-        );
-      },
-      onCreate: (Database db, int _) async {
-        await db.execute('''
-          CREATE TABLE $_table (
-            id TEXT PRIMARY KEY,
-            state TEXT NOT NULL,
-            position INTEGER NOT NULL,
-            page_url TEXT,
-            video_key TEXT,
-            title TEXT NOT NULL,
-            thumbnail_path TEXT,
-            duration_ms INTEGER,
-            quality_label TEXT,
-            job_json TEXT NOT NULL,
-            progress REAL,
-            failure_reason TEXT,
-            failure_unseen INTEGER NOT NULL DEFAULT 0,
-            use_mobile_data_once INTEGER NOT NULL DEFAULT 0,
-            remove_at_ms INTEGER,
-            file_uri TEXT,
-            file_name TEXT,
-            size_bytes INTEGER,
-            finished_at_ms INTEGER
-          )
-        ''');
-        await db.execute(
-          'CREATE INDEX idx_downloads_state_position '
-          'ON $_table (state, position)',
-        );
-      },
-    ),
-  );
-
-  /// Retries `SQLITE_BUSY` for up to [_busyTimeoutMs] ms.
-  ///
-  /// Android's SQLite honors `PRAGMA busy_timeout = 5000`, whereas the Linux
-  /// binary shipped with `package:sqlite3` 3.5.2 is built without `HAVE_USLEEP`
-  /// and gives up after ~70 ms.
-  static Future<T> _withBusyRetry<T>(Future<T> Function() action) async {
-    final Stopwatch timer = Stopwatch()..start();
-    int delayMs = 2;
-    while (true) {
-      try {
-        return await action();
-      } on DatabaseException catch (e) {
-        final int? code = e.getResultCode();
-        final bool isBusy = (code != null && (code & 0xFF) == _sqliteBusy) ||
-            e.toString().contains('database is locked');
-        if (!isBusy || timer.elapsedMilliseconds >= _busyTimeoutMs) rethrow;
-        await Future<void>.delayed(Duration(milliseconds: delayMs));
-        if (delayMs < 50) delayMs *= 2;
-      }
-    }
-  }
+  final DownloadsDatabase _database;
 
   @override
   Future<bool> addWaiting(
@@ -119,9 +36,9 @@ class SqfliteDownloadStore implements IDownloadStore {
     int? durationMs,
     String? qualityLabel,
   }) async {
-    final Database db = await _database();
+    final Database db = await _database.open();
     final String jobJson = jsonEncode(job.toJson());
-    return _withBusyRetry(
+    return DownloadsDatabase.withBusyRetry(
       () => db.transaction((Transaction txn) async {
         final List<Map<String, Object?>> existing = await txn.query(
           _table,
@@ -182,8 +99,8 @@ class SqfliteDownloadStore implements IDownloadStore {
 
   @override
   Future<DownloadRecord?> get(String jobId) async {
-    final Database db = await _database();
-    final List<Map<String, Object?>> rows = await _withBusyRetry(
+    final Database db = await _database.open();
+    final List<Map<String, Object?>> rows = await DownloadsDatabase.withBusyRetry(
       () => db.query(
         _table,
         where: 'id = ?',
@@ -196,9 +113,9 @@ class SqfliteDownloadStore implements IDownloadStore {
   @override
   Future<List<DownloadRecord>> listByState(Set<DownloadState> states) async {
     if (states.isEmpty) return <DownloadRecord>[];
-    final Database db = await _database();
+    final Database db = await _database.open();
     final String placeholders = List<String>.filled(states.length, '?').join(',');
-    final List<Map<String, Object?>> rows = await _withBusyRetry(
+    final List<Map<String, Object?>> rows = await DownloadsDatabase.withBusyRetry(
       () => db.query(
         _table,
         where: 'state IN ($placeholders)',
@@ -211,8 +128,8 @@ class SqfliteDownloadStore implements IDownloadStore {
 
   @override
   Future<bool> hasUnfinished() async {
-    final Database db = await _database();
-    final List<Map<String, Object?>> rows = await _withBusyRetry(
+    final Database db = await _database.open();
+    final List<Map<String, Object?>> rows = await DownloadsDatabase.withBusyRetry(
       () => db.query(
         _table,
         columns: <String>['id'],
@@ -241,7 +158,7 @@ class SqfliteDownloadStore implements IDownloadStore {
     int? sizeBytes,
     int? finishedAtMs,
   }) async {
-    final Database db = await _database();
+    final Database db = await _database.open();
     final Map<String, Object?> values = <String, Object?>{
       'state': to.name,
       'progress': ?progress,
@@ -253,7 +170,7 @@ class SqfliteDownloadStore implements IDownloadStore {
       'size_bytes': ?sizeBytes,
       'finished_at_ms': ?finishedAtMs,
     };
-    final int updated = await _withBusyRetry(
+    final int updated = await DownloadsDatabase.withBusyRetry(
       () => db.update(
         _table,
         values,
@@ -269,8 +186,8 @@ class SqfliteDownloadStore implements IDownloadStore {
     required String jobId,
     required double progress,
   }) async {
-    final Database db = await _database();
-    final int updated = await _withBusyRetry(
+    final Database db = await _database.open();
+    final int updated = await DownloadsDatabase.withBusyRetry(
       () => db.update(
         _table,
         <String, Object?>{'progress': progress},
@@ -286,8 +203,8 @@ class SqfliteDownloadStore implements IDownloadStore {
     required String jobId,
     required DownloadState expectedState,
   }) async {
-    final Database db = await _database();
-    final int deleted = await _withBusyRetry(
+    final Database db = await _database.open();
+    final int deleted = await DownloadsDatabase.withBusyRetry(
       () => db.delete(
         _table,
         where: 'id = ? AND state = ?',
@@ -299,10 +216,10 @@ class SqfliteDownloadStore implements IDownloadStore {
 
   @override
   Future<List<DownloadRecord>> takeUnseenFailures() async {
-    final Database db = await _database();
+    final Database db = await _database.open();
     // No transaction: the screen can close at any moment, and one it leaves
     // open would block every later call, also those of the service.
-    final List<Map<String, Object?>> rows = await _withBusyRetry(
+    final List<Map<String, Object?>> rows = await DownloadsDatabase.withBusyRetry(
       () => db.query(
         _table,
         where: 'state = ? AND failure_unseen = 1',
@@ -312,7 +229,7 @@ class SqfliteDownloadStore implements IDownloadStore {
     );
     final List<DownloadRecord> taken = <DownloadRecord>[];
     for (final Map<String, Object?> row in rows) {
-      final int updated = await _withBusyRetry(
+      final int updated = await DownloadsDatabase.withBusyRetry(
         () => db.update(
           _table,
           <String, Object?>{'failure_unseen': 0},
