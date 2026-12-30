@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:downloader/domain/download_job.dart';
@@ -18,6 +19,57 @@ Matcher _fails(MediaFailure failure) => throwsA(
     failure,
   ),
 );
+
+/// Notes the names of files deleted through [File], and can refuse one.
+base class _RecordedDeletes extends IOOverrides {
+  _RecordedDeletes(this.deleted, {this.refuse});
+
+  final List<String> deleted;
+  final String? refuse;
+
+  @override
+  File createFile(String path) => _RecordedFile(super.createFile(path), this);
+}
+
+class _RecordedFile extends Fake implements File {
+  _RecordedFile(this._file, this._log);
+
+  final File _file;
+  final _RecordedDeletes _log;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) =>
+      _file.readAsString(encoding: encoding);
+
+  @override
+  void writeAsStringSync(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) => _file.writeAsStringSync(
+    contents,
+    mode: mode,
+    encoding: encoding,
+    flush: flush,
+  );
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) {
+    final String name = path.split('/').last;
+    if (name == _log.refuse) {
+      throw FileSystemException('Deletion failed', path);
+    }
+    _log.deleted.add(name);
+    return _file.delete(recursive: recursive);
+  }
+}
 
 void main() {
   late Directory cache;
@@ -238,7 +290,74 @@ void main() {
     expect(folder().existsSync(), isFalse);
   });
 
+  group('sound left by a cut conversion', () {
+    late bool m4aAtStart;
+    late bool sourceAtStart;
+
+    Future<void> resume(MediaOptionKind kind, List<String> files) async {
+      folder().createSync(recursive: true);
+      files.forEach(produce);
+      process.onRun = (_, _) {
+        m4aAtStart = File('${folder().path}/media.m4a').existsSync();
+        sourceAtStart = files
+            .where((String name) => name != 'media.m4a')
+            .every((String name) => File('${folder().path}/$name').existsSync());
+        produce('media.m4a');
+        return FakeYtDlpProcess.ok('');
+      };
+      await download(job(kind: kind));
+    }
+
+    test('is deleted while the downloaded sound is still there', () async {
+      for (final String source in <String>['media.webm', 'media.mp4']) {
+        await resume(MediaOptionKind.audio, <String>[source, 'media.m4a']);
+        expect(m4aAtStart, isFalse, reason: source);
+        expect(sourceAtStart, isTrue, reason: source);
+        folder().deleteSync(recursive: true);
+      }
+    });
+
+    test('is kept when it is the only file, so it is complete', () async {
+      await resume(MediaOptionKind.audio, <String>['media.m4a']);
+      expect(m4aAtStart, isTrue);
+    });
+
+    test('is not looked for in a video download', () async {
+      await resume(MediaOptionKind.video, <String>['media.webm', 'media.m4a']);
+      expect(m4aAtStart, isTrue);
+    });
+  });
+
   group('damaged .ytdl cleanup', () {
+    test('deletes the .ytdl last, so a cut cleanup starts over', () async {
+      folder().createSync(recursive: true);
+      produce('media.f137.mp4.part');
+      produce('media.f137.mp4.part-Frag3');
+      produce('media.f137.mp4.ytdl');
+      final List<String> deleted = <String>[];
+      await IOOverrides.runWithIOOverrides(
+        () => download(job()),
+        _RecordedDeletes(deleted),
+      );
+      expect(deleted, hasLength(3));
+      expect(deleted.last, 'media.f137.mp4.ytdl');
+    });
+
+    test('does not run yt-dlp when a part file cannot be deleted', () async {
+      folder().createSync(recursive: true);
+      produce('media.f137.mp4.part');
+      produce('media.f137.mp4.ytdl');
+      await IOOverrides.runWithIOOverrides(
+        () => expectLater(download(job()), _fails(MediaFailure.unknown)),
+        _RecordedDeletes(<String>[], refuse: 'media.f137.mp4.part'),
+      );
+      expect(process.commands, isEmpty);
+      expect(
+        File('${folder().path}/media.f137.mp4.ytdl').existsSync(),
+        isTrue,
+      );
+    });
+
     for (final (String label, String content) in <(String, String)>[
       ('truncated json', '{"downloader":{"current_fragment":'),
       ('empty file', ''),

@@ -53,6 +53,53 @@ Future<void> _writeBatch(String dbPath, String prefix, int count) async {
   }
 }
 
+/// Opens the real database, on which a transaction is an error.
+class _NoTransactionFactory extends Fake implements DatabaseFactory {
+  @override
+  Future<Database> openDatabase(
+    String path, {
+    OpenDatabaseOptions? options,
+  }) async => _NoTransactionDatabase(
+    await databaseFactoryFfi.openDatabase(path, options: options),
+  );
+}
+
+class _NoTransactionDatabase extends Fake implements Database {
+  _NoTransactionDatabase(this._db);
+
+  final Database _db;
+
+  @override
+  Future<List<Map<String, Object?>>> query(
+    String table, {
+    bool? distinct,
+    List<String>? columns,
+    String? where,
+    List<Object?>? whereArgs,
+    String? groupBy,
+    String? having,
+    String? orderBy,
+    int? limit,
+    int? offset,
+  }) => _db.query(
+    table,
+    columns: columns,
+    where: where,
+    whereArgs: whereArgs,
+    orderBy: orderBy,
+    limit: limit,
+  );
+
+  @override
+  Future<int> update(
+    String table,
+    Map<String, Object?> values, {
+    String? where,
+    List<Object?>? whereArgs,
+    ConflictAlgorithm? conflictAlgorithm,
+  }) => _db.update(table, values, where: where, whereArgs: whereArgs);
+}
+
 void main() {
   sqfliteFfiInit();
 
@@ -271,6 +318,30 @@ void main() {
       <String>['err1', 'err2'],
     );
     expect(await store.takeUnseenFailures(), isEmpty);
+  });
+
+  test('taking failures never holds a transaction open', () async {
+    // The screen can close at any moment. On Android a transaction it leaves
+    // open blocks every later call, also those of the download service.
+    await store.addWaiting(directJob('a'));
+    await store.transition(
+      jobId: 'a',
+      from: DownloadState.waiting,
+      to: DownloadState.failed,
+      failureReason: 'x',
+      failureUnseen: true,
+    );
+    final SqfliteDownloadStore screen = SqfliteDownloadStore(
+      factory: _NoTransactionFactory(),
+      path: () async => dbPath,
+    );
+    final List<List<DownloadRecord>> taken =
+        await Future.wait(<Future<List<DownloadRecord>>>[
+      screen.takeUnseenFailures(),
+      screen.takeUnseenFailures(),
+    ]);
+    expect(taken.expand((List<DownloadRecord> r) => r), hasLength(1));
+    expect((await store.get('a'))!.failureUnseen, isFalse);
   });
 
   test('two isolate writers on one real file lose no change', () async {

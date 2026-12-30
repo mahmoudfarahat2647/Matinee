@@ -21,6 +21,9 @@ class YtDlpDownloadService implements IMediaDownloader {
   /// The finished file. Streams still to be merged are `media.f137.mp4`.
   static final RegExp _finishedName = RegExp(r'^media\.([A-Za-z0-9]+)$');
 
+  /// The finished file of a sound-only download.
+  static const String _soundName = 'media.m4a';
+
   final YtDlpProcess _process;
   final Future<Directory> Function() _cacheDir;
 
@@ -36,7 +39,7 @@ class YtDlpDownloadService implements IMediaDownloader {
     try {
       final Directory folder = await _folderOf(job);
       await folder.create(recursive: true);
-      await _removeDamagedYtdl(folder);
+      await _removeDamagedFiles(job, folder);
       final List<String> args = YtDlpArgs.download(
         job,
         cacheDir: (await _cacheDir()).path,
@@ -100,33 +103,38 @@ class YtDlpDownloadService implements IMediaDownloader {
   Future<Directory> _folderOf(MediaDownloadJob job) async =>
       Directory('${(await _cacheDir()).path}/media/${job.id}');
 
-  /// Deletes any damaged `.ytdl` file and its `.part` / `.part-Frag*` files.
+  /// Deletes what an interrupted run left behind and yt-dlp cannot continue.
   ///
-  /// Matches `yt_dlp/downloader/fragment.py`'s `_read_ytdl_file`: otherwise
-  /// yt-dlp can start over while appending to the old partial file.
-  static Future<void> _removeDamagedYtdl(Directory folder) async {
-    final List<FileSystemEntity> entries;
-    try {
-      entries = await folder.list().toList();
-    } catch (_) {
-      return;
+  /// Throws a [FileSystemException] when a file cannot be deleted, because
+  /// yt-dlp would then produce a broken video.
+  static Future<void> _removeDamagedFiles(
+    MediaDownloadJob job,
+    Directory folder,
+  ) async {
+    final List<String> names = <String>[
+      await for (final FileSystemEntity entry in folder.list())
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+    // FFmpeg converts straight into `media.m4a`, and yt-dlp takes a cut one for
+    // finished. The source is deleted only after a complete conversion.
+    if (job.kind == MediaOptionKind.audio &&
+        names.contains(_soundName) &&
+        names.any((String n) => n != _soundName && _isFinishedName(n))) {
+      await _delete(folder, _soundName);
     }
-    for (final FileSystemEntity entry in entries) {
-      if (entry is! File) continue;
-      final String name = entry.uri.pathSegments.last;
+    for (final String name in names) {
       if (!name.endsWith('.ytdl')) continue;
-      if (await _isValidYtdl(entry)) continue;
-      final String base = name.substring(0, name.length - '.ytdl'.length);
-      final String partName = '$base.part';
-      final String fragPrefix = '$partName-';
-      await _deleteQuietly(entry);
-      for (final FileSystemEntity candidate in entries) {
-        if (candidate is! File) continue;
-        final String candidateName = candidate.uri.pathSegments.last;
-        if (candidateName == partName || candidateName.startsWith(fragPrefix)) {
-          await _deleteQuietly(candidate);
+      if (await _isValidYtdl(File('${folder.path}/$name'))) continue;
+      // With a damaged or missing `.ytdl`, yt-dlp (`downloader/fragment.py`)
+      // starts over but appends to the `.part`. The `.ytdl` goes last: while it
+      // is there, a cleanup that was cut short starts again.
+      final String part = '${name.substring(0, name.length - 5)}.part';
+      for (final String other in names) {
+        if (other == part || other.startsWith('$part-')) {
+          await _delete(folder, other);
         }
       }
+      await _delete(folder, name);
     }
   }
 
@@ -144,17 +152,22 @@ class YtDlpDownloadService implements IMediaDownloader {
     }
   }
 
-  static Future<void> _deleteQuietly(File file) async {
+  static Future<void> _delete(Directory folder, String name) async {
     try {
-      await file.delete();
-    } catch (_) {}
+      await File('${folder.path}/$name').delete();
+    } on PathNotFoundException {
+      // Already gone.
+    }
+  }
+
+  static bool _isFinishedName(String name) {
+    final String? type = _finishedName.firstMatch(name)?.group(1);
+    return type != null && type != 'part' && type != 'ytdl';
   }
 
   static Future<String> _finishedFile(Directory folder) async {
     await for (final FileSystemEntity entry in folder.list()) {
-      final String? type =
-          _finishedName.firstMatch(entry.uri.pathSegments.last)?.group(1);
-      if (entry is File && type != null && type != 'part' && type != 'ytdl') {
+      if (entry is File && _isFinishedName(entry.uri.pathSegments.last)) {
         return entry.path;
       }
     }

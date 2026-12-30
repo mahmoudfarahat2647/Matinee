@@ -62,6 +62,8 @@ abstract class IDownloadStore {
     required DownloadState expectedState,
   });
 
-  /// Returns failed rows nobody saw yet and marks them seen atomically.
+  /// Returns failed rows nobody saw yet and marks them seen.
+  ///
+  /// Each failure is returned to one caller only.
   Future<List<DownloadRecord>> takeUnseenFailures();
 }

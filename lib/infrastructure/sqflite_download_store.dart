@@ -298,28 +298,29 @@ class SqfliteDownloadStore implements IDownloadStore {
   @override
   Future<List<DownloadRecord>> takeUnseenFailures() async {
     final Database db = await _database();
-    return _withBusyRetry(
-      () => db.transaction((Transaction txn) async {
-        final List<Map<String, Object?>> rows = await txn.query(
-          _table,
-          where: 'state = ? AND failure_unseen = 1',
-          whereArgs: <Object?>[DownloadState.failed.name],
-          orderBy: 'position ASC',
-        );
-        final List<DownloadRecord> taken = <DownloadRecord>[];
-        for (final Map<String, Object?> row in rows) {
-          final String id = row['id']! as String;
-          final int updated = await txn.update(
-            _table,
-            <String, Object?>{'failure_unseen': 0},
-            where: 'id = ? AND state = ? AND failure_unseen = 1',
-            whereArgs: <Object?>[id, DownloadState.failed.name],
-          );
-          if (updated == 1) taken.add(_fromRow(row));
-        }
-        return taken;
-      }),
+    // No transaction: the screen can close at any moment, and one it leaves
+    // open would block every later call, also those of the service.
+    final List<Map<String, Object?>> rows = await _withBusyRetry(
+      () => db.query(
+        _table,
+        where: 'state = ? AND failure_unseen = 1',
+        whereArgs: <Object?>[DownloadState.failed.name],
+        orderBy: 'position ASC',
+      ),
     );
+    final List<DownloadRecord> taken = <DownloadRecord>[];
+    for (final Map<String, Object?> row in rows) {
+      final int updated = await _withBusyRetry(
+        () => db.update(
+          _table,
+          <String, Object?>{'failure_unseen': 0},
+          where: 'id = ? AND state = ? AND failure_unseen = 1',
+          whereArgs: <Object?>[row['id'], DownloadState.failed.name],
+        ),
+      );
+      if (updated == 1) taken.add(_fromRow(row));
+    }
+    return taken;
   }
 
   static DownloadRecord _fromRow(Map<String, Object?> row) => DownloadRecord(

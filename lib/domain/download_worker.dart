@@ -12,6 +12,8 @@ import 'media_file_name.dart';
 
 const String _noSpaceText = 'Not enough free space on this phone.';
 
+const Duration _retryDelay = Duration(milliseconds: 500);
+
 /// Runs download jobs one after another, keeping their state in [IDownloadStore].
 class DownloadWorker {
   /// Creates a worker reporting to [onSnapshot], and to [onIdle] each time
@@ -41,11 +43,13 @@ class DownloadWorker {
   /// Unfinished jobs in queue order; the first is running while [_running] is set.
   final List<DownloadJob> _jobs = <DownloadJob>[];
 
-  /// Ids cancelled while [add] is still storing them as waiting.
-  final Set<String> _cancelledPending = <String>{};
+  /// Ids that [add] is still storing, and whether they were cancelled since.
+  final Map<String, bool> _adding = <String, bool>{};
 
   _Run? _running;
   bool _looping = false;
+
+  /// The last store call; the next one waits for it.
   Future<void> _lastOp = Future<void>.value();
 
   /// Moves leftover `running` rows back to `waiting` and queues all waiting
@@ -91,40 +95,52 @@ class DownloadWorker {
   }
 
   /// Stores [job] as waiting and queues it; completes once it is stored.
+  ///
+  /// A job that cannot be stored is reported as failed. One that is already
+  /// here is not added again.
   Future<void> add(DownloadJob job) {
-    final Completer<void> done = Completer<void>();
-    _lastOp = _lastOp.then((_) async {
-      try {
-        final bool stored = await _store.addWaiting(
-          job,
-          pageUrl: job is MediaDownloadJob ? job.pageUrl : null,
-        );
-        if (!stored) return;
-        if (_cancelledPending.remove(job.id)) {
-          await _store.deleteIfState(
-            jobId: job.id,
-            expectedState: DownloadState.waiting,
-          );
-          _onSnapshot(
-            DownloadSnapshot(
-              jobId: job.id,
-              name: job.displayName,
-              phase: DownloadPhase.cancelled,
-            ),
-          );
-          return;
-        }
-        _jobs.add(job);
-        _report();
-        _startLoop();
-      } catch (_) {
-        // Leave the queue consistent if the store unexpectedly throws.
-      } finally {
-        done.complete();
-      }
-    });
-    return done.future;
+    if (_adding.containsKey(job.id) ||
+        _jobs.any((DownloadJob j) => j.id == job.id)) {
+      return _lastOp;
+    }
+    _adding[job.id] = false;
+    return _inOrder(() => _add(job));
   }
+
+  Future<void> _add(DownloadJob job) async {
+    String? failure;
+    try {
+      if (!await _storeWaiting(job)) failure = 'Download failed';
+    } catch (e) {
+      failure = _explainStore(e);
+    }
+    final bool isCancelled = _adding[job.id]!;
+    if (isCancelled) await _deleteUnfinished(job.id);
+    _adding.remove(job.id);
+    if (isCancelled) {
+      _reportEnd(job, DownloadPhase.cancelled);
+    } else if (failure != null) {
+      _reportEnd(job, DownloadPhase.failed, failure);
+    } else {
+      _jobs.add(job);
+      _report();
+      _startLoop();
+    }
+    _reportIdle();
+  }
+
+  Future<bool> _storeWaiting(DownloadJob job) async =>
+      await _store.addWaiting(
+        job,
+        pageUrl: job is MediaDownloadJob ? job.pageUrl : null,
+      ) ||
+      // A retry whose failure could not be stored.
+      await _store.transition(
+        jobId: job.id,
+        from: DownloadState.running,
+        to: DownloadState.waiting,
+      ) ||
+      (await _store.get(job.id))?.state == DownloadState.waiting;
 
   /// Stops or removes the job with [jobId]. Ignored while it is being saved.
   void cancel(String jobId) {
@@ -132,6 +148,8 @@ class DownloadWorker {
     if (run != null && run.job.id == jobId) {
       if (run.phase == DownloadPhase.saving || run.isCancelled) return;
       run.isCancelled = true;
+      // First, because the app may end before the work has stopped.
+      unawaited(_inOrder(() => _deleteUnfinished(jobId)));
       if (run.started) {
         switch (run.job) {
           case DirectDownloadJob():
@@ -144,18 +162,13 @@ class DownloadWorker {
     }
     final int index = _jobs.indexWhere((DownloadJob j) => j.id == jobId);
     if (index < 0) {
-      _cancelledPending.add(jobId);
+      // Any other id has ended already, and may be retried later.
+      if (_adding.containsKey(jobId)) _adding[jobId] = true;
       return;
     }
     final DownloadJob job = _jobs.removeAt(index);
-    _queueDelete(job.id, DownloadState.waiting);
-    _onSnapshot(
-      DownloadSnapshot(
-        jobId: job.id,
-        name: job.displayName,
-        phase: DownloadPhase.cancelled,
-      ),
-    );
+    unawaited(_inOrder(() => _deleteUnfinished(jobId)));
+    _reportEnd(job, DownloadPhase.cancelled);
     _report();
   }
 
@@ -167,80 +180,77 @@ class DownloadWorker {
 
   Future<void> _loop() async {
     while (true) {
-      // Wait for pending queue/delete writes before inspecting the next job.
-      await _lastOp;
+      await _storeSettled();
       if (_jobs.isEmpty) break;
       final DownloadJob job = _jobs.first;
       final _Run run = _Run(job);
       _running = run;
-
-      final bool movedToRunning = await _transition(
-        jobId: job.id,
-        from: DownloadState.waiting,
-        to: DownloadState.running,
-      );
-      if (!movedToRunning || run.isCancelled) {
-        if (movedToRunning) {
-          await _deleteNow(job.id, DownloadState.running);
-          _onSnapshot(
-            DownloadSnapshot(
-              jobId: job.id,
-              name: job.displayName,
-              phase: DownloadPhase.cancelled,
-            ),
-          );
-        }
-        _running = null;
-        _jobs.remove(job);
-        continue;
-      }
-
-      run.started = true;
-      _report();
-      final (DownloadPhase phase, String? message) = await _run(run);
-      final int nowMs = DateTime.now().millisecondsSinceEpoch;
-      final bool isFailed = phase == DownloadPhase.failed;
-      switch (phase) {
-        case DownloadPhase.done:
-          await _transition(
-            jobId: job.id,
-            from: DownloadState.running,
-            to: DownloadState.saved,
-            progress: 1,
-            fileUri: message,
-            finishedAtMs: nowMs,
-          );
-        case DownloadPhase.cancelled:
-          await _deleteNow(job.id, DownloadState.running);
-        case DownloadPhase.failed:
-          final bool watched = await _isWatched?.call() ?? true;
-          await _transition(
-            jobId: job.id,
-            from: DownloadState.running,
-            to: DownloadState.failed,
-            failureReason: message,
-            failureUnseen: !watched,
-            finishedAtMs: nowMs,
-          );
-        default:
-          break;
-      }
-
+      final (DownloadPhase phase, String? message) =
+          await _start(run) ?? await _work(run);
       _running = null;
       _jobs.remove(job);
-      _onSnapshot(
-        DownloadSnapshot(
-          jobId: job.id,
-          name: job.displayName,
-          phase: phase,
-          message: message,
-          job: isFailed ? job : null,
+      _reportEnd(job, phase, message);
+    }
+    _looping = false;
+    _reportIdle();
+  }
+
+  /// Stores [run] as running; returns how it ended when it may not start.
+  Future<(DownloadPhase, String?)?> _start(_Run run) async {
+    final String id = run.job.id;
+    bool isStored = false;
+    String? failure;
+    try {
+      isStored = await _inOrder(
+        () => _store.transition(
+          jobId: id,
+          from: DownloadState.waiting,
+          to: DownloadState.running,
         ),
       );
+    } catch (e) {
+      failure = _explainStore(e);
     }
-    await _lastOp;
-    _looping = false;
-    _onIdle();
+    if (run.isCancelled) {
+      await _storeSettled();
+      return (DownloadPhase.cancelled, null);
+    }
+    if (failure != null) {
+      await _storeFailure(id, DownloadState.waiting, failure);
+      return (DownloadPhase.failed, failure);
+    }
+    // Its row was deleted, so it was cancelled before this worker had it.
+    if (!isStored) return (DownloadPhase.cancelled, null);
+    run.started = true;
+    return null;
+  }
+
+  /// Downloads and saves [run], and stores how that ended.
+  Future<(DownloadPhase, String?)> _work(_Run run) async {
+    _report();
+    final (DownloadPhase phase, String? message) = await _run(run);
+    final String id = run.job.id;
+    switch (phase) {
+      case DownloadPhase.done:
+        await _inOrder(
+          () => _persist(
+            () => _store.transition(
+              jobId: id,
+              from: DownloadState.running,
+              to: DownloadState.saved,
+              progress: 1,
+              fileUri: message,
+              finishedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+      case DownloadPhase.failed:
+        await _storeFailure(id, DownloadState.running, message);
+      default:
+        // [cancel] has deleted the row.
+        await _storeSettled();
+    }
+    return (phase, message);
   }
 
   Future<(DownloadPhase, String?)> _run(_Run run) async {
@@ -296,6 +306,10 @@ class DownloadWorker {
         }
       },
     );
+    if (run.isCancelled) {
+      await _media.discard(job);
+      throw const MediaExtractionException(MediaFailure.cancelled);
+    }
     _enter(run, DownloadPhase.saving);
     final String saved;
     try {
@@ -350,59 +364,92 @@ class DownloadWorker {
     );
   }
 
-  Future<bool> _transition({
-    required String jobId,
-    required DownloadState from,
-    required DownloadState to,
-    double? progress,
-    String? fileUri,
-    String? failureReason,
-    bool? failureUnseen,
-    int? finishedAtMs,
-  }) {
-    final Completer<bool> result = Completer<bool>();
-    _lastOp = _lastOp.then((_) async {
-      try {
-        result.complete(
-          await _store.transition(
-            jobId: jobId,
-            from: from,
-            to: to,
-            progress: progress,
-            fileUri: fileUri,
-            failureReason: failureReason,
-            failureUnseen: failureUnseen,
-            finishedAtMs: finishedAtMs,
-          ),
-        );
-      } catch (_) {
-        result.complete(false);
+  void _reportEnd(DownloadJob job, DownloadPhase phase, [String? message]) =>
+      _onSnapshot(
+        DownloadSnapshot(
+          jobId: job.id,
+          name: job.displayName,
+          phase: phase,
+          message: message,
+          job: phase == DownloadPhase.failed ? job : null,
+        ),
+      );
+
+  /// Calls [_onIdle] unless a job is queued or on its way into the queue.
+  void _reportIdle() {
+    if (!_looping && _jobs.isEmpty && _adding.isEmpty) _onIdle();
+  }
+
+  /// Runs [action] after every earlier store call.
+  Future<T> _inOrder<T>(Future<T> Function() action) {
+    final Future<T> result = _lastOp.then((_) => action());
+    _lastOp = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Waits until every store call has ended, also those made meanwhile.
+  Future<void> _storeSettled() async {
+    Future<void>? seen;
+    while (!identical(seen, _lastOp)) {
+      seen = _lastOp;
+      await seen;
+    }
+  }
+
+  Future<void> _storeFailure(
+    String jobId,
+    DownloadState from,
+    String? reason,
+  ) async {
+    final bool isWatched = await _isWatched?.call() ?? true;
+    await _inOrder(
+      () => _persist(
+        () => _store.transition(
+          jobId: jobId,
+          from: from,
+          to: DownloadState.failed,
+          failureReason: reason,
+          failureUnseen: !isWatched,
+          finishedAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _deleteUnfinished(String jobId) => _persist(() async {
+    for (final DownloadState state in <DownloadState>[
+      DownloadState.waiting,
+      DownloadState.running,
+    ]) {
+      if (await _store.deleteIfState(jobId: jobId, expectedState: state)) {
+        return;
       }
-    });
-    return result.future;
-  }
+    }
+  });
 
-  Future<void> _deleteNow(String jobId, DownloadState expectedState) {
-    final Completer<void> done = Completer<void>();
-    _lastOp = _lastOp.then((_) async {
+  /// Tries [write] again when it throws: a row that stays unfinished starts
+  /// its download again at the next open.
+  static Future<void> _persist(Future<void> Function() write) async {
+    for (int triesLeft = 2; ; triesLeft--) {
       try {
-        await _store.deleteIfState(jobId: jobId, expectedState: expectedState);
-      } catch (_) {}
-      done.complete();
-    });
-    return done.future;
+        return await write();
+      } catch (_) {
+        if (triesLeft == 0) return;
+        await Future<void>.delayed(_retryDelay);
+      }
+    }
   }
 
-  void _queueDelete(String jobId, DownloadState expectedState) {
-    _lastOp = _lastOp.then((_) async {
-      try {
-        await _store.deleteIfState(jobId: jobId, expectedState: expectedState);
-      } catch (_) {}
-    });
-  }
+  /// Without the error's own words, which hold the SQL and the job.
+  static String _explainStore(Object error) => _isDiskFull(error)
+      ? _noSpaceText
+      : 'The download could not be stored on this phone.';
 
-  static bool _isDiskFull(Object error) =>
-      error.toString().contains('No space left');
+  static bool _isDiskFull(Object error) {
+    final String text = error.toString();
+    // The words of Linux and those of SQLite.
+    return text.contains('No space left') || text.contains('disk is full');
+  }
 
   static String _explain(Object error) => switch (error) {
     _DirectFailure(:final String message) => message,
