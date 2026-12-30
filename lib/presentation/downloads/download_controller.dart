@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/i_download_queue.dart';
@@ -22,7 +23,7 @@ class DownloadController extends ChangeNotifier {
   /// Shows a plain status message (e.g. saved path or stream starting).
   final ValueChanged<String> onMessage;
 
-  /// Offers a retry action for a failed or interrupted [DownloadJob].
+  /// Offers a retry action for a failed [DownloadJob].
   final void Function(String message, DownloadJob? job) onRetryOffer;
 
   /// Handles a direct download URL that turned out to be a web page.
@@ -37,10 +38,11 @@ class DownloadController extends ChangeNotifier {
   /// The download shown in the progress bar, if one is running.
   DownloadSnapshot? get current => _current;
 
-  /// Subscribes to queue updates and offers downloads interrupted previously.
+  /// Subscribes to queue updates, resumes unfinished downloads, and offers
+  /// failures that nobody saw earlier.
   void start() {
     _subscription = _queue.snapshots.listen(_onDownloadChanged);
-    unawaited(_offerInterrupted());
+    unawaited(_restore());
   }
 
   @override
@@ -90,13 +92,24 @@ class DownloadController extends ChangeNotifier {
     unawaited(_queue.cancel(download.jobId));
   }
 
-  /// Offers downloads that ended with the app or the phone itself.
-  Future<void> _offerInterrupted() async {
+  Future<void> _restore() async {
     try {
-      final List<DownloadJob> jobs = await _queue.takeInterrupted();
+      await _queue.resumeUnfinished();
+    } catch (_) {}
+    await _offerUnseenFailures();
+  }
+
+  /// Offers failures that happened while no screen was watching.
+  Future<void> _offerUnseenFailures() async {
+    try {
+      final List<DownloadRecord> records = await _queue.takeUnseenFailures();
       if (_disposed) return;
-      for (final DownloadJob job in jobs) {
-        onRetryOffer('${job.displayName} did not finish', job);
+      for (final DownloadRecord record in records) {
+        final String reason = record.failureReason ?? '';
+        final String message = reason.isEmpty
+            ? '${record.job.displayName} did not finish'
+            : 'Download failed: $reason';
+        onRetryOffer(message, record.job);
       }
     } catch (_) {}
   }

@@ -237,4 +237,46 @@ void main() {
     expect(process.cancels, 1);
     expect(folder().existsSync(), isFalse);
   });
+
+  group('damaged .ytdl cleanup', () {
+    for (final (String label, String content) in <(String, String)>[
+      ('truncated json', '{"downloader":{"current_fragment":'),
+      ('empty file', ''),
+      ('non-object json', '[]'),
+      ('missing downloader key', '{}'),
+      ('missing fragment index', '{"downloader":{"current_fragment":{}}}'),
+      ('non-numeric index', '{"downloader":{"current_fragment":{"index":"x"}}}'),
+    ]) {
+      test('deletes $label and matching part files before running', () async {
+        folder().createSync(recursive: true);
+        final File badYtdl = File('${folder().path}/media.f137.mp4.ytdl')
+          ..writeAsStringSync(content);
+        final File badPart = File('${folder().path}/media.f137.mp4.part')
+          ..writeAsStringSync('half');
+        final File badFrag = File('${folder().path}/media.f137.mp4.part-Frag3')
+          ..writeAsStringSync('frag');
+        final File goodYtdl = File('${folder().path}/media.f140.m4a.ytdl')
+          ..writeAsStringSync(
+            '{"downloader":{"current_fragment":{"index":2},"fragment_count":5}}',
+          );
+        final File goodPart = File('${folder().path}/media.f140.m4a.part')
+          ..writeAsStringSync('ok');
+
+        bool badDeletedBeforeRun = false;
+        bool goodKeptBeforeRun = false;
+        process.onRun = (_, _) {
+          badDeletedBeforeRun = !badYtdl.existsSync() &&
+              !badPart.existsSync() &&
+              !badFrag.existsSync();
+          goodKeptBeforeRun = goodYtdl.existsSync() && goodPart.existsSync();
+          produce('media.mp4');
+          return FakeYtDlpProcess.ok('');
+        };
+
+        expect(await download(job()), '${folder().path}/media.mp4');
+        expect(badDeletedBeforeRun, isTrue);
+        expect(goodKeptBeforeRun, isTrue);
+      });
+    }
+  });
 }

@@ -1,9 +1,10 @@
 import 'dart:async';
 
 import 'download_job.dart';
+import 'download_record.dart';
 import 'download_snapshot.dart';
 import 'download_video_use_case.dart';
-import 'i_download_queue.dart';
+import 'i_download_store.dart';
 import 'i_media_downloader.dart';
 import 'i_media_extractor.dart';
 import 'i_storage_gateway.dart';
@@ -11,18 +12,19 @@ import 'media_file_name.dart';
 
 const String _noSpaceText = 'Not enough free space on this phone.';
 
-/// Runs download jobs one after another.
+/// Runs download jobs one after another, keeping their state in [IDownloadStore].
 class DownloadWorker {
   /// Creates a worker reporting to [onSnapshot], and to [onIdle] each time
   /// the last job has ended.
   ///
   /// [isWatched] tells whether anyone sees a failure right now. Failures that
-  /// nobody saw stay stored, so the app can offer them when it is opened.
+  /// nobody saw stay marked unseen in the store so the app can offer them when
+  /// it is opened.
   DownloadWorker({
     required this._direct,
     required this._media,
     required this._storage,
-    required this._pending,
+    required this._store,
     required this._onSnapshot,
     required this._onIdle,
     this._isWatched,
@@ -31,28 +33,97 @@ class DownloadWorker {
   final DownloadVideoUseCase _direct;
   final IMediaDownloader _media;
   final IStorageGateway _storage;
-  final IPendingJobStore _pending;
+  final IDownloadStore _store;
   final void Function(DownloadSnapshot snapshot) _onSnapshot;
   final void Function() _onIdle;
   final Future<bool> Function()? _isWatched;
 
-  /// Unfinished jobs; the first is running while [_running] is set.
+  /// Unfinished jobs in queue order; the first is running while [_running] is set.
   final List<DownloadJob> _jobs = <DownloadJob>[];
-  final List<DownloadJob> _unseenFailures = <DownloadJob>[];
+
+  /// Ids cancelled while [add] is still storing them as waiting.
+  final Set<String> _cancelledPending = <String>{};
+
   _Run? _running;
   bool _looping = false;
-  Future<void> _lastSave = Future<void>.value();
+  Future<void> _lastOp = Future<void>.value();
 
-  /// Queues [job]; completes once it is stored.
-  Future<void> add(DownloadJob job) async {
-    _jobs.add(job);
-    final Future<void> stored = _store();
-    _report();
-    if (!_looping) {
-      _looping = true;
-      unawaited(_loop());
-    }
-    await stored;
+  /// Moves leftover `running` rows back to `waiting` and queues all waiting
+  /// rows in their stored order.
+  ///
+  /// Returns the number of jobs added to the queue.
+  Future<int> recover() {
+    final Completer<int> result = Completer<int>();
+    _lastOp = _lastOp.then((_) async {
+      try {
+        final List<DownloadRecord> interrupted = await _store.listByState(
+          <DownloadState>{DownloadState.running},
+        );
+        for (final DownloadRecord row in interrupted) {
+          await _store.transition(
+            jobId: row.id,
+            from: DownloadState.running,
+            to: DownloadState.waiting,
+          );
+        }
+        final List<DownloadRecord> waiting = await _store.listByState(
+          <DownloadState>{DownloadState.waiting},
+        );
+        int added = 0;
+        for (final DownloadRecord row in waiting) {
+          if (_running?.job.id == row.id ||
+              _jobs.any((DownloadJob j) => j.id == row.id)) {
+            continue;
+          }
+          _jobs.add(row.job);
+          added++;
+        }
+        if (added > 0) {
+          _report();
+          _startLoop();
+        }
+        result.complete(added);
+      } catch (e) {
+        result.complete(0);
+      }
+    });
+    return result.future;
+  }
+
+  /// Stores [job] as waiting and queues it; completes once it is stored.
+  Future<void> add(DownloadJob job) {
+    final Completer<void> done = Completer<void>();
+    _lastOp = _lastOp.then((_) async {
+      try {
+        final bool stored = await _store.addWaiting(
+          job,
+          pageUrl: job is MediaDownloadJob ? job.pageUrl : null,
+        );
+        if (!stored) return;
+        if (_cancelledPending.remove(job.id)) {
+          await _store.deleteIfState(
+            jobId: job.id,
+            expectedState: DownloadState.waiting,
+          );
+          _onSnapshot(
+            DownloadSnapshot(
+              jobId: job.id,
+              name: job.displayName,
+              phase: DownloadPhase.cancelled,
+            ),
+          );
+          return;
+        }
+        _jobs.add(job);
+        _report();
+        _startLoop();
+      } catch (_) {
+        // Leave the queue consistent if the store unexpectedly throws.
+      } finally {
+        done.complete();
+      }
+    });
+    return done.future;
   }
 
   /// Stops or removes the job with [jobId]. Ignored while it is being saved.
@@ -61,18 +132,23 @@ class DownloadWorker {
     if (run != null && run.job.id == jobId) {
       if (run.phase == DownloadPhase.saving || run.isCancelled) return;
       run.isCancelled = true;
-      switch (run.job) {
-        case DirectDownloadJob():
-          _direct.cancel();
-        case MediaDownloadJob():
-          _media.cancel();
+      if (run.started) {
+        switch (run.job) {
+          case DirectDownloadJob():
+            _direct.cancel();
+          case MediaDownloadJob():
+            _media.cancel();
+        }
       }
       return;
     }
     final int index = _jobs.indexWhere((DownloadJob j) => j.id == jobId);
-    if (index < 0) return;
+    if (index < 0) {
+      _cancelledPending.add(jobId);
+      return;
+    }
     final DownloadJob job = _jobs.removeAt(index);
-    unawaited(_store());
+    _queueDelete(job.id, DownloadState.waiting);
     _onSnapshot(
       DownloadSnapshot(
         jobId: job.id,
@@ -83,32 +159,86 @@ class DownloadWorker {
     _report();
   }
 
+  void _startLoop() {
+    if (_looping) return;
+    _looping = true;
+    unawaited(_loop());
+  }
+
   Future<void> _loop() async {
     while (true) {
-      // A job is on disk before it starts, and off it before going idle.
-      await _lastSave;
+      // Wait for pending queue/delete writes before inspecting the next job.
+      await _lastOp;
       if (_jobs.isEmpty) break;
-      final _Run run = _Run(_jobs.first);
+      final DownloadJob job = _jobs.first;
+      final _Run run = _Run(job);
       _running = run;
+
+      final bool movedToRunning = await _transition(
+        jobId: job.id,
+        from: DownloadState.waiting,
+        to: DownloadState.running,
+      );
+      if (!movedToRunning || run.isCancelled) {
+        if (movedToRunning) {
+          await _deleteNow(job.id, DownloadState.running);
+          _onSnapshot(
+            DownloadSnapshot(
+              jobId: job.id,
+              name: job.displayName,
+              phase: DownloadPhase.cancelled,
+            ),
+          );
+        }
+        _running = null;
+        _jobs.remove(job);
+        continue;
+      }
+
+      run.started = true;
       _report();
       final (DownloadPhase phase, String? message) = await _run(run);
+      final int nowMs = DateTime.now().millisecondsSinceEpoch;
       final bool isFailed = phase == DownloadPhase.failed;
-      if (isFailed && !(await _isWatched?.call() ?? true)) {
-        _unseenFailures.add(run.job);
+      switch (phase) {
+        case DownloadPhase.done:
+          await _transition(
+            jobId: job.id,
+            from: DownloadState.running,
+            to: DownloadState.saved,
+            progress: 1,
+            fileUri: message,
+            finishedAtMs: nowMs,
+          );
+        case DownloadPhase.cancelled:
+          await _deleteNow(job.id, DownloadState.running);
+        case DownloadPhase.failed:
+          final bool watched = await _isWatched?.call() ?? true;
+          await _transition(
+            jobId: job.id,
+            from: DownloadState.running,
+            to: DownloadState.failed,
+            failureReason: message,
+            failureUnseen: !watched,
+            finishedAtMs: nowMs,
+          );
+        default:
+          break;
       }
+
       _running = null;
-      _jobs.remove(run.job);
-      unawaited(_store());
+      _jobs.remove(job);
       _onSnapshot(
         DownloadSnapshot(
-          jobId: run.job.id,
-          name: run.job.displayName,
+          jobId: job.id,
+          name: job.displayName,
           phase: phase,
           message: message,
-          job: isFailed ? run.job : null,
+          job: isFailed ? job : null,
         ),
       );
     }
+    await _lastOp;
     _looping = false;
     _onIdle();
   }
@@ -190,6 +320,11 @@ class DownloadWorker {
       return;
     }
     run.percent = percent;
+    unawaited(
+      _store
+          .updateProgress(jobId: run.job.id, progress: percent / 100)
+          .catchError((_) => false),
+    );
     _report();
   }
 
@@ -202,7 +337,7 @@ class DownloadWorker {
   /// Reports the running job.
   void _report() {
     final _Run? run = _running;
-    if (run == null) return;
+    if (run == null || !run.started) return;
     _onSnapshot(
       DownloadSnapshot(
         jobId: run.job.id,
@@ -215,12 +350,55 @@ class DownloadWorker {
     );
   }
 
-  Future<void> _store() {
-    final List<DownloadJob> jobs = <DownloadJob>[..._unseenFailures, ..._jobs];
-    return _lastSave = _lastSave
-        .then((_) => _pending.save(jobs))
-        // Not being able to offer a retry later must not stop a download.
-        .catchError((_) {});
+  Future<bool> _transition({
+    required String jobId,
+    required DownloadState from,
+    required DownloadState to,
+    double? progress,
+    String? fileUri,
+    String? failureReason,
+    bool? failureUnseen,
+    int? finishedAtMs,
+  }) {
+    final Completer<bool> result = Completer<bool>();
+    _lastOp = _lastOp.then((_) async {
+      try {
+        result.complete(
+          await _store.transition(
+            jobId: jobId,
+            from: from,
+            to: to,
+            progress: progress,
+            fileUri: fileUri,
+            failureReason: failureReason,
+            failureUnseen: failureUnseen,
+            finishedAtMs: finishedAtMs,
+          ),
+        );
+      } catch (_) {
+        result.complete(false);
+      }
+    });
+    return result.future;
+  }
+
+  Future<void> _deleteNow(String jobId, DownloadState expectedState) {
+    final Completer<void> done = Completer<void>();
+    _lastOp = _lastOp.then((_) async {
+      try {
+        await _store.deleteIfState(jobId: jobId, expectedState: expectedState);
+      } catch (_) {}
+      done.complete();
+    });
+    return done.future;
+  }
+
+  void _queueDelete(String jobId, DownloadState expectedState) {
+    _lastOp = _lastOp.then((_) async {
+      try {
+        await _store.deleteIfState(jobId: jobId, expectedState: expectedState);
+      } catch (_) {}
+    });
   }
 
   static bool _isDiskFull(Object error) =>
@@ -248,6 +426,7 @@ class _Run {
   final DownloadJob job;
   DownloadPhase phase = DownloadPhase.downloading;
   int percent = 0;
+  bool started = false;
   bool isCancelled = false;
 }
 

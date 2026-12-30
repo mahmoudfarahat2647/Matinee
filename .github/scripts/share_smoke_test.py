@@ -349,6 +349,32 @@ def check_background_downloads(server, folder, expected):
     )
     print("ok: cancelling saves nothing", flush=True)
 
+    # Ends the entire process, foreground service included, mid-download.
+    share(f"{base}/slow/smoke_clip.mp4?resume")
+    tap(wait_for("a slow video is offered to interrupt", open_picker))
+    wait_for("the notification shows progress before kill", is_downloading)
+    adb("shell", f"am force-stop {PACKAGE}")
+    wait_for(
+        "the app and service are stopped",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
+    )
+    assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
+        "the download finished before the app was stopped"
+    )
+    reopen()
+    wait_for(
+        "the interrupted download finishes after reopen without a tap",
+        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    wait_for(
+        "the resumed download is announced",
+        lambda: "Saved to Downloads" in notifications(),
+        timeout=20,
+    )
+    adb("shell", f"rm {SAVED}")
+    print("ok: interrupted download continues by itself", flush=True)
+
 
 def check_ytdlp(server, folder):
     base = f"http://10.0.2.2:{server.server_port}"

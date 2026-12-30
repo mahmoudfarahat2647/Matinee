@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
@@ -35,6 +36,7 @@ class YtDlpDownloadService implements IMediaDownloader {
     try {
       final Directory folder = await _folderOf(job);
       await folder.create(recursive: true);
+      await _removeDamagedYtdl(folder);
       final List<String> args = YtDlpArgs.download(
         job,
         cacheDir: (await _cacheDir()).path,
@@ -97,6 +99,56 @@ class YtDlpDownloadService implements IMediaDownloader {
 
   Future<Directory> _folderOf(MediaDownloadJob job) async =>
       Directory('${(await _cacheDir()).path}/media/${job.id}');
+
+  /// Deletes any damaged `.ytdl` file and its `.part` / `.part-Frag*` files.
+  ///
+  /// Matches `yt_dlp/downloader/fragment.py`'s `_read_ytdl_file`: otherwise
+  /// yt-dlp can start over while appending to the old partial file.
+  static Future<void> _removeDamagedYtdl(Directory folder) async {
+    final List<FileSystemEntity> entries;
+    try {
+      entries = await folder.list().toList();
+    } catch (_) {
+      return;
+    }
+    for (final FileSystemEntity entry in entries) {
+      if (entry is! File) continue;
+      final String name = entry.uri.pathSegments.last;
+      if (!name.endsWith('.ytdl')) continue;
+      if (await _isValidYtdl(entry)) continue;
+      final String base = name.substring(0, name.length - '.ytdl'.length);
+      final String partName = '$base.part';
+      final String fragPrefix = '$partName-';
+      await _deleteQuietly(entry);
+      for (final FileSystemEntity candidate in entries) {
+        if (candidate is! File) continue;
+        final String candidateName = candidate.uri.pathSegments.last;
+        if (candidateName == partName || candidateName.startsWith(fragPrefix)) {
+          await _deleteQuietly(candidate);
+        }
+      }
+    }
+  }
+
+  static Future<bool> _isValidYtdl(File file) async {
+    try {
+      final Object? data = jsonDecode(await file.readAsString());
+      if (data is! Map<String, dynamic>) return false;
+      final Object? downloader = data['downloader'];
+      if (downloader is! Map<String, dynamic>) return false;
+      final Object? current = downloader['current_fragment'];
+      if (current is! Map<String, dynamic>) return false;
+      return current['index'] is int;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> _deleteQuietly(File file) async {
+    try {
+      await file.delete();
+    } catch (_) {}
+  }
 
   static Future<String> _finishedFile(Directory folder) async {
     await for (final FileSystemEntity entry in folder.list()) {
