@@ -207,6 +207,9 @@ class MemoryDownloadStore implements IDownloadStore {
 class FakeMediaDownloader implements IMediaDownloader {
   final List<MediaDownloadJob> started = <MediaDownloadJob>[];
   final List<String> discarded = <String>[];
+
+  /// `infoFilePath` of each [discarded] job.
+  final List<String> discardedInfoFiles = <String>[];
   late Completer<String> answer;
   late void Function(MediaProgress progress) report;
 
@@ -226,7 +229,10 @@ class FakeMediaDownloader implements IMediaDownloader {
   );
 
   @override
-  Future<void> discard(MediaDownloadJob job) async => discarded.add(job.id);
+  Future<void> discard(MediaDownloadJob job) async {
+    discarded.add(job.id);
+    discardedInfoFiles.add(job.infoFilePath);
+  }
 }
 
 /// [IDownloadQueue] whose worker runs in the test itself.

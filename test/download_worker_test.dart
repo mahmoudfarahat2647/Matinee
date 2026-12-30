@@ -720,6 +720,8 @@ void main() {
     await pumpEventQueue();
     expect(seen.last.message, 'Not enough free space on this phone.');
     expect(media.discarded, <String>['a']);
+    // Retry reads it again.
+    expect(media.discardedInfoFiles, <String>['']);
   });
 
   test('a full disk is explained for direct files too', () async {

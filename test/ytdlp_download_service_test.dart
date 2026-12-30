@@ -289,6 +289,43 @@ void main() {
     expect(folder().existsSync(), isFalse);
   });
 
+  test('a full disk keeps the info file for a retry', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    process.onRun = (_, _) => FakeYtDlpProcess.failed(
+      'ERROR: unable to write data: [Errno 28] No space left on device',
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+
+    process.onRun = (_, _) => throw const FileSystemException(
+      'write',
+      '',
+      OSError('No space left on device', 28),
+    );
+    await expectLater(
+      download(job(infoPath: mediaInfo.path)),
+      _fails(MediaFailure.noSpace),
+    );
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+  });
+
+  test('discard without an info file deletes only the folder', () async {
+    final File mediaInfo = File('${files.path}/media/info_1.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    folder().createSync(recursive: true);
+    await service.discard(job(infoPath: ''));
+    expect(folder().existsSync(), isFalse);
+    expect(mediaInfo.existsSync(), isTrue);
+  });
+
   test('a disk that fills up while merging is recognised', () async {
     process.onRun = (_, _) {
       produce('media.f137.mp4');

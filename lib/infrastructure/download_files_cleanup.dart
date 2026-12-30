@@ -6,10 +6,12 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/i_download_store.dart';
 
-/// Removes leftover unfinished download files from the app's own files.
+/// Removes leftover unfinished download files from the app's own files, and
+/// those that versions up to 1.0.1 kept in the cache.
 ///
 /// Only touches `media/` and `downloads/` under `filesDir`, never
-/// `thumbnails/` or any directory owned by Android or Flutter.
+/// `thumbnails/` or any directory owned by Android or Flutter. In the cache it
+/// touches only `media/` and the entries named `vd_*` and `hls_*`.
 class DownloadFilesCleanup {
   DownloadFilesCleanup._();
 
@@ -22,12 +24,16 @@ class DownloadFilesCleanup {
   /// Subdirectory under `filesDir` holding direct and HLS temp files.
   static const String directDirName = 'downloads';
 
+  /// Direct and HLS temp files of older versions, directly in the cache.
+  static final RegExp _oldTempName = RegExp(r'^(vd|hls)_');
+
   /// Cleans leftover files when the download service starts, before recovery.
   ///
   /// Deletes nothing when [store] cannot be read.
   static Future<void> cleanUpAtStart({
     required IDownloadStore store,
     Future<Directory> Function()? filesDir,
+    Future<Directory> Function()? cacheDir,
     DateTime Function()? now,
   }) async {
     final DateTime current = (now ?? DateTime.now)();
@@ -42,6 +48,36 @@ class DownloadFilesCleanup {
       current.subtract(keepAge),
       deleteFolders: true,
     );
+    await _cleanOldCache(
+      cacheDir ?? getTemporaryDirectory,
+      retention,
+      current.subtract(keepAge),
+    );
+  }
+
+  /// Removes what an older version left in the cache. No download continues
+  /// from there, but unfinished and failed rows may still name an info file.
+  static Future<void> _cleanOldCache(
+    Future<Directory> Function() cacheDir,
+    _Retention retention,
+    DateTime limit,
+  ) async {
+    try {
+      final Directory cache = await cacheDir();
+      await _clearDirectory(
+        cache,
+        where: (FileSystemEntity entry) =>
+            _oldTempName.hasMatch(_baseName(entry.path)),
+      );
+      final Directory media = Directory('${cache.path}/$mediaDirName');
+      await _clearDirectory(
+        media,
+        where: (FileSystemEntity entry) => entry is Directory,
+      );
+      await _cleanMediaDirectory(media, retention, limit, deleteFolders: false);
+    } catch (_) {
+      // Best-effort; next service start retries.
+    }
   }
 
   /// Removes expired unchosen info files from [mediaDir] without touching
@@ -96,10 +132,15 @@ class DownloadFilesCleanup {
     return _Retention.fromRows(rows, now.subtract(keepAge));
   }
 
-  static Future<void> _clearDirectory(Directory dir) async {
+  /// Empties [dir], or deletes only the entries that match [where].
+  static Future<void> _clearDirectory(
+    Directory dir, {
+    bool Function(FileSystemEntity entry)? where,
+  }) async {
     try {
       if (!await dir.exists()) return;
       await for (final FileSystemEntity entry in dir.list()) {
+        if (where != null && !where(entry)) continue;
         try {
           await entry.delete(recursive: true);
         } catch (_) {

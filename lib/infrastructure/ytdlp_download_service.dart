@@ -68,14 +68,12 @@ class YtDlpDownloadService implements IMediaDownloader {
       return await _finishedFile(folder);
     } on MediaExtractionException catch (e) {
       // Nothing to continue from, or no room to keep it.
-      if (e.failure == MediaFailure.cancelled ||
-          e.failure == MediaFailure.noSpace) {
-        await discard(job);
-      }
+      if (e.failure == MediaFailure.cancelled) await discard(job);
+      if (e.failure == MediaFailure.noSpace) await _deleteFolder(job);
       rethrow;
     } on FileSystemException catch (e) {
       final MediaFailure failure = classifyYtDlpError(e.toString());
-      if (failure == MediaFailure.noSpace) await discard(job);
+      if (failure == MediaFailure.noSpace) await _deleteFolder(job);
       throw MediaExtractionException(failure, e.message);
     }
   }
@@ -88,19 +86,26 @@ class YtDlpDownloadService implements IMediaDownloader {
 
   @override
   Future<void> discard(MediaDownloadJob job) async {
-    final Directory mediaDir = await _mediaDir();
-    try {
-      await Directory('${mediaDir.path}/${job.id}').delete(recursive: true);
-    } catch (_) {
-      // Already gone, or removed with the next cleanup of old files.
-    }
+    await _deleteFolder(job);
     try {
       if (job.infoFilePath.isNotEmpty) {
         final File info = File(job.infoFilePath);
-        if (DownloadFilesCleanup.isSameDirectory(info.parent, mediaDir)) {
+        if (DownloadFilesCleanup.isSameDirectory(
+          info.parent,
+          await _mediaDir(),
+        )) {
           await info.delete();
         }
       }
+    } catch (_) {
+      // Already gone, or removed with the next cleanup of old files.
+    }
+  }
+
+  /// Deletes what was downloaded, but not the info file: a retry reads it.
+  Future<void> _deleteFolder(MediaDownloadJob job) async {
+    try {
+      await (await _folderOf(job)).delete(recursive: true);
     } catch (_) {
       // Already gone, or removed with the next cleanup of old files.
     }

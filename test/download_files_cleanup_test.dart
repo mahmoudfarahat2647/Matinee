@@ -18,6 +18,7 @@ class _FailingStore extends MemoryDownloadStore {
 
 void main() {
   late Directory files;
+  late Directory cache;
   late Directory mediaDir;
   late Directory downloadsDir;
   late Directory thumbnailsDir;
@@ -71,6 +72,7 @@ void main() {
 
   setUp(() {
     files = Directory.systemTemp.createTempSync('cleanup_files');
+    cache = Directory.systemTemp.createTempSync('cleanup_cache');
     mediaDir = Directory('${files.path}/media')..createSync(recursive: true);
     downloadsDir = Directory('${files.path}/downloads')
       ..createSync(recursive: true);
@@ -79,12 +81,16 @@ void main() {
     store = MemoryDownloadStore();
   });
 
-  tearDown(() => files.deleteSync(recursive: true));
+  tearDown(() {
+    files.deleteSync(recursive: true);
+    cache.deleteSync(recursive: true);
+  });
 
   Future<void> clean([MemoryDownloadStore? target]) =>
       DownloadFilesCleanup.cleanUpAtStart(
         store: target ?? store,
         filesDir: () async => files,
+        cacheDir: () async => cache,
         now: () => now,
       );
 
@@ -285,5 +291,94 @@ void main() {
     await clean();
 
     expect(thumb.existsSync(), isTrue);
+  });
+
+  group('files an older version left in the cache', () {
+    File cached(String path, {DateTime? modified}) {
+      final File file = File('${cache.path}/$path')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('x');
+      if (modified != null) file.setLastModifiedSync(modified);
+      return file;
+    }
+
+    Future<void> addFailed(String id, String infoPath, DateTime at) async {
+      await store.addWaiting(mediaJob(id, infoPath: infoPath));
+      await store.transition(
+        jobId: id,
+        from: DownloadState.waiting,
+        to: DownloadState.failed,
+        finishedAtMs: at.millisecondsSinceEpoch,
+      );
+    }
+
+    test('partial downloads are deleted, also of unfinished rows', () async {
+      await store.addWaiting(mediaJob('waiting_job'));
+      final List<File> leftovers = <File>[
+        cached('media/waiting_job/media.mp4.part'),
+        cached('media/orphan/media.mp4.part'),
+        cached('vd_123.tmp'),
+        cached('vd_hls_123.ts'),
+        cached('hls_123/seg_0.part'),
+      ];
+
+      await clean();
+
+      for (final File file in leftovers) {
+        expect(file.existsSync(), isFalse, reason: file.path);
+      }
+      expect(Directory('${cache.path}/media/orphan').existsSync(), isFalse);
+      expect(Directory('${cache.path}/hls_123').existsSync(), isFalse);
+    });
+
+    test('info files that a row can still use stay', () async {
+      final File waiting = cached('media/info_1.json', modified: threeDaysAgo);
+      final File failed = cached('media/info_2.json', modified: threeDaysAgo);
+      final File expired = cached('media/info_3.json');
+      final File unchosen = cached('media/info_4.json', modified: threeDaysAgo);
+      await store.addWaiting(mediaJob('w', infoPath: waiting.path));
+      await addFailed('f', failed.path, oneDayAgo);
+      await addFailed('e', expired.path, threeDaysAgo);
+
+      await clean();
+
+      expect(waiting.existsSync(), isTrue);
+      expect(failed.existsSync(), isTrue);
+      expect(expired.existsSync(), isFalse);
+      expect(unchosen.existsSync(), isFalse);
+    });
+
+    test('everything else in the cache stays', () async {
+      final File ytDlp = cached('yt-dlp/youtube/player.json');
+      final File web = cached('WebView/Default/data_0');
+
+      await clean();
+
+      expect(ytDlp.existsSync(), isTrue);
+      expect(web.existsSync(), isTrue);
+    });
+
+    test('nothing is deleted when the database cannot be read', () async {
+      final File part = cached('media/orphan/media.mp4.part');
+      final File direct = cached('vd_123.tmp');
+
+      await clean(_FailingStore());
+
+      expect(part.existsSync(), isTrue);
+      expect(direct.existsSync(), isTrue);
+    });
+
+    test('an unknown cache folder does not stop the start', () async {
+      final Directory orphan = createJobFolder('orphan');
+
+      await DownloadFilesCleanup.cleanUpAtStart(
+        store: store,
+        filesDir: () async => files,
+        cacheDir: () async => throw StateError('no cache'),
+        now: () => now,
+      );
+
+      expect(orphan.existsSync(), isFalse);
+    });
   });
 }
