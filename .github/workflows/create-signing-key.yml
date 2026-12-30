@@ -1,0 +1,74 @@
+name: Create signing key
+
+# Run once, by hand, from main. It needs two repository secrets first:
+#   SIGNING_KEY_PASSWORD  at least 20 characters; keep your own copy
+#   SIGNING_SETUP_TOKEN   fine-grained token for this repository only, with
+#                         read and write access to Secrets and Variables
+# Delete both, and revoke the token, when it is done.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-signing-key
+
+jobs:
+  create:
+    name: Create the key
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check that no key is stored yet
+        env:
+          GH_TOKEN: ${{ secrets.SIGNING_SETUP_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Add the SIGNING_SETUP_TOKEN secret first."
+            exit 1
+          fi
+          python3 .github/scripts/create_signing_key.py check
+      - name: Make the key
+        env:
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: python3 .github/scripts/create_signing_key.py generate "$RUNNER_TEMP/matinee-release.jks"
+      # The backup comes before the upload: a stored secret cannot be read back.
+      # The file is encrypted with the password, but anyone signed in to GitHub
+      # can download it from a public repository, so it is kept for one day.
+      - name: Offer the backup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matinee-key-backup
+          path: ${{ runner.temp }}/matinee-release.jks
+          if-no-files-found: error
+          retention-days: 1
+      - name: Store the key in GitHub
+        env:
+          GH_TOKEN: ${{ secrets.SIGNING_SETUP_TOKEN }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          python3 .github/scripts/create_signing_key.py store "$RUNNER_TEMP/matinee-release.jks"
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### The signing key is stored
+
+          1. Download `matinee-key-backup` below, keep it and the password somewhere private, then delete the artifact.
+          2. Delete the `SIGNING_SETUP_TOKEN` and `SIGNING_KEY_PASSWORD` secrets and revoke the token.
+          3. Run the `Android` workflow on `main`.
+          EOF
+      - name: Remove the key from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/matinee-release.jks"

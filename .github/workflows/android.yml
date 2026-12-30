@@ -189,17 +189,11 @@ jobs:
           password_path="$RUNNER_TEMP/throwaway-password"
           keystore_path="$RUNNER_TEMP/throwaway-release.jks"
           (umask 077 && printf '%s' "$password" > "$password_path")
-          export THROWAWAY_PASSWORD="$password"
-          keytool -genkeypair -J-Duser.language=en -storetype PKCS12 \
-            -keystore "$keystore_path" \
-            -storepass:env THROWAWAY_PASSWORD \
-            -keypass:env THROWAWAY_PASSWORD \
-            -alias matinee -keyalg RSA -keysize 2048 -validity 1 \
-            -dname "CN=Matinee CI Throwaway, O=Matinee, C=EG"
-          fingerprint="$(keytool -list -v -J-Duser.language=en \
-            -keystore "$keystore_path" \
-            -storepass:env THROWAWAY_PASSWORD \
-            -alias matinee | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | tr -d ':' | tr 'A-F' 'a-f')"
+          # The same code that makes the owner's key, so the build proves it can
+          # read what that makes.
+          fingerprint="$(SIGNING_KEY_PASSWORD="$password" \
+            python3 .github/scripts/create_signing_key.py generate "$keystore_path" \
+            | sed -n 's/^fingerprint=//p')"
           test "${#fingerprint}" -eq 64
           echo "keystore_path=$keystore_path" >> "$GITHUB_OUTPUT"
           echo "password_path=$password_path" >> "$GITHUB_OUTPUT"
