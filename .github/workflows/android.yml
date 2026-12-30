@@ -181,18 +181,25 @@ jobs:
           ns = "{http://schemas.android.com/apk/res/android}"
 
           def resolve_xml_path(apk, rules_ref):
-              if not rules_ref.startswith("@0x"):
-                  return "res/xml/data_extraction_rules.xml"
-              res_id = rules_ref[1:].lower()
               dump = subprocess.check_output([aapt2, "dump", "resources", apk], text=True)
-              match = re.search(
-                  rf"resource\s+{re.escape(res_id)}\b.*?\n\s*\([^)]*\)\s+\(file\)\s+(\S+)",
-                  dump,
-                  re.DOTALL | re.IGNORECASE,
-              )
+              target = rules_ref.lstrip("@")
+              if target.startswith("0x"):
+                  pattern = rf"resource\s+{re.escape(target)}\b[^\n]*\n\s*\([^)]*\)\s*\(file\)\s*(\S+)"
+              else:
+                  pattern = rf"resource\s+0x[0-9a-f]+\s+{re.escape(target)}\b[^\n]*\n\s*\([^)]*\)\s*\(file\)\s*(\S+)"
+              match = re.search(pattern, dump, re.IGNORECASE)
               if match:
                   return match.group(1)
-              return "res/xml/data_extraction_rules.xml"
+              # Also check literal path in case resource shrinking did not run.
+              if not target.startswith("0x"):
+                  return f"res/{target}.xml"
+              matching_lines = [
+                  line for line in dump.splitlines()
+                  if "data_extraction_rules" in line or target.lower() in line.lower()
+              ]
+              raise SystemExit(
+                  f"{apk}: could not resolve {rules_ref!r} in aapt2 dump resources: {matching_lines}"
+              )
 
           for apk in apks:
               manifest_xml = subprocess.check_output(
