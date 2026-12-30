@@ -141,7 +141,7 @@ class SqfliteDownloadStore implements IDownloadStore {
             'position': nextPos,
             'page_url': pageUrl,
             'video_key': videoKey,
-            'title': job.displayName,
+            'title': job.title,
             'thumbnail_path': thumbnailPath,
             'duration_ms': durationMs,
             'quality_label': qualityLabel,

@@ -36,6 +36,9 @@ sealed class DownloadJob {
   /// Name shown while downloading.
   String get displayName;
 
+  /// Title under which the download is remembered.
+  String get title;
+
   /// Returns a JSON form for [DownloadJob.fromJson].
   Map<String, Object?> toJson();
 }
@@ -57,6 +60,12 @@ class DirectDownloadJob extends DownloadJob {
 
   @override
   String get displayName => request.suggestedFileName;
+
+  @override
+  String get title {
+    final String title = request.title?.trim() ?? '';
+    return title.isEmpty ? request.suggestedFileName : title;
+  }
 
   @override
   Map<String, Object?> toJson() => <String, Object?>{
@@ -84,6 +93,7 @@ class MediaDownloadJob extends DownloadJob {
   });
 
   /// Title of the video, which becomes the file name.
+  @override
   final String title;
 
   /// See [MediaInfo.pageUrl].
@@ -107,7 +117,7 @@ class MediaDownloadJob extends DownloadJob {
   /// Playing time in milliseconds, when known.
   final int? durationMs;
 
-  /// Chosen quality label, when known.
+  /// See [MediaOption.quality].
   final String? qualityLabel;
 
   @override

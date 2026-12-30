@@ -13,6 +13,8 @@ class MediaStoreGateway implements IStorageGateway {
   static const MethodChannel _channel =
       MethodChannel('com.example.downloader/mediastore');
 
+  static final RegExp _httpScheme = RegExp('^http://', caseSensitive: false);
+
   @override
   Future<SavedFile> saveToDownloads(String tempFilePath, String fileName) async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
@@ -66,7 +68,11 @@ class MediaStoreGateway implements IStorageGateway {
           'jobId': jobId,
           'savedUri': savedUri,
           'mimeType': mimeType,
-          'thumbnailUrl': thumbnailUrl,
+          // Android blocks http:// for this app, and some sites still give it.
+          'thumbnailUrl': thumbnailUrl?.trim().replaceFirst(
+            _httpScheme,
+            'https://',
+          ),
         },
       );
       return path != null && path.isNotEmpty ? path : null;

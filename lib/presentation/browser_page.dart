@@ -333,7 +333,7 @@ class _BrowserPageState extends State<BrowserPage> {
                 videoKey: video.videoKey,
                 thumbnailUrl: video.thumbnailUrl,
                 durationMs: video.duration?.inMilliseconds,
-                qualityLabel: option.label,
+                qualityLabel: option.quality,
               ),
             ),
           );

@@ -50,7 +50,7 @@ class MemoryDownloadStore implements IDownloadStore {
       id: job.id,
       state: DownloadState.waiting,
       position: _nextPosition++,
-      title: job.displayName,
+      title: job.title,
       job: job,
       pageUrl: pageUrl ?? existing?.pageUrl,
       videoKey: videoKey ?? existing?.videoKey,

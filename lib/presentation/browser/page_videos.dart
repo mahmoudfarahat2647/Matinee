@@ -102,7 +102,6 @@ class PageVideos {
     _candidateOrder.clear();
     _staleKeys.addAll(_pageKeys);
     _awaitingPage = false;
-    _currentPageUrl = null;
   }
 
   /// Marks [url] as a direct video link if it looks downloadable and has not
@@ -173,7 +172,11 @@ class PageVideos {
     } else {
       _unprovenKeys.remove(key);
       final String? pageUrl = _currentPageUrl;
-      if (!_awaitingPage && pageUrl != null) {
+      // A page that changes its address without a load keeps reporting the
+      // videos it showed before.
+      if (!_awaitingPage &&
+          pageUrl != null &&
+          (isFirstReport || !_pageUrls.containsKey(key))) {
         _pageUrls[key] = pageUrl;
       }
     }

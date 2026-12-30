@@ -197,7 +197,7 @@ void main() {
     expect(job.videoKey, 'youtube clip');
     expect(job.thumbnailUrl, 'https://i.example.com/clip.jpg');
     expect(job.durationMs, const Duration(minutes: 3, seconds: 32).inMilliseconds);
-    expect(job.qualityLabel, 'Audio only');
+    expect(job.qualityLabel, isNull);
     expect(find.text('Audio only · M4A'), findsNothing);
     await tearDownPage(tester);
   });

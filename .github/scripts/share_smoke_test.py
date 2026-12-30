@@ -209,6 +209,7 @@ def make_dash_page(folder, port):
             "name": TITLE,
             "thumbnailUrl": f"http://10.0.2.2:{port}/thumb.jpg",
             "uploadDate": "2026-01-01",
+            "duration": "PT20S",
             # yt-dlp resolves the pieces against this address.
             "contentUrl": f"http://10.0.2.2:{port}{prefix}/clip.mpd",
         }
@@ -524,7 +525,9 @@ def check_ytdlp(server, folder):
     row = wait_for_saved_row(
         folder,
         "yt-dlp video has a saved history row",
-        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".mp4"),
+        lambda r: r["id"] not in seen_ids
+        and (r["file_name"] or "").endswith(".mp4")
+        and r["thumbnail_path"],
     )
     assert_row_matches_file(row, folder)
     assert row["quality_label"] == "720p", f"wrong quality: {row}"
@@ -548,6 +551,13 @@ def check_ytdlp(server, folder):
         lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".m4a"),
     )
     assert_row_matches_file(audio_row, folder)
+    # The picture is added after the row is saved, and the service waits for it.
+    wait_for(
+        "the service has ended",
+        lambda: "DownloadService"
+        not in adb("shell", f"dumpsys activity services {PACKAGE}"),
+    )
+    audio_row = next(r for r in saved_rows(folder) if r["id"] == audio_row["id"])
     assert audio_row["thumbnail_path"] is None, (
         f"expected no thumbnail for audio without cover: {audio_row}"
     )
@@ -564,7 +574,9 @@ def check_ytdlp(server, folder):
     closed_row = wait_for_saved_row(
         folder,
         "yt-dlp download finished with app closed has a full history row",
-        lambda r: r["id"] not in seen_ids and r["page_url"] == f"{base}/watchslow.html",
+        lambda r: r["id"] not in seen_ids
+        and r["page_url"] == f"{base}/watchslow.html"
+        and r["thumbnail_path"],
     )
     assert_row_matches_file(closed_row, folder)
     assert closed_row["title"] == TITLE, f"wrong title: {closed_row}"

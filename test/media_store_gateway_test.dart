@@ -163,5 +163,18 @@ void main() {
 
       expect(path, isNull);
     });
+
+    test('asks for an http picture over https, which Android allows', () async {
+      await MediaStoreGateway().saveThumbnail(
+        jobId: 'job-3',
+        savedUri: 'content://media/external/downloads/44',
+        thumbnailUrl: ' HTTP://cdn.example.com/cover.jpg?u=http://a ',
+      );
+
+      expect(
+        (calls.single.arguments as Map<Object?, Object?>)['thumbnailUrl'],
+        'https://cdn.example.com/cover.jpg?u=http://a',
+      );
+    });
   });
 }

@@ -104,6 +104,19 @@ void main() {
       );
     });
 
+    test('tells a real quality from a label that only names the format', () {
+      String? qualityOf(MediaOptionKind kind, String label) => MediaOption(
+        kind: kind,
+        label: label,
+        container: 'MP4',
+        formatSelector: 'b',
+      ).quality;
+      expect(qualityOf(MediaOptionKind.video, '720p'), '720p');
+      expect(qualityOf(MediaOptionKind.video, '1080p60'), '1080p60');
+      expect(qualityOf(MediaOptionKind.video, 'HLS-1'), isNull);
+      expect(qualityOf(MediaOptionKind.audio, 'Audio only'), isNull);
+    });
+
     test('lists each quality once, best first, then audio', () {
       expect(
         _labels(_parse(_fixture('youtube'))),

@@ -72,6 +72,44 @@ void main() {
         'https://old.example.com/watch',
       );
     });
+
+    test('keeps the page of a video that a later page without a load repeats', () {
+      const String video = 'https://cdn.example.com/1.mp4';
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://site.example.com/watch/1');
+      videos.onPageStarted();
+      videos.recordUrl(video);
+      videos.setPageUrl('https://site.example.com/watch/2');
+      videos.recordUrl(video);
+      videos.recordUrl('https://cdn.example.com/2.mp4');
+      expect(videos.pageUrlFor(video), 'https://site.example.com/watch/1');
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/2.mp4'),
+        'https://site.example.com/watch/2',
+      );
+    });
+
+    test('takes the new page of a video that a loaded page reports', () {
+      const String video = 'https://cdn.example.com/1.mp4';
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://site.example.com/watch/1');
+      videos.recordUrl(video);
+      videos.onPageStarted();
+      videos.setPageUrl('https://other.example.com/embed');
+      videos.recordUrl(video);
+      expect(videos.pageUrlFor(video), 'https://other.example.com/embed');
+    });
+
+    test('still knows the page on screen after a link that loads no page', () {
+      final PageVideos videos = PageVideos();
+      videos.setPageUrl('https://site.example.com/watch/1');
+      videos.beginLink();
+      videos.recordUrl('https://cdn.example.com/new.mp4');
+      expect(
+        videos.pageUrlFor('https://cdn.example.com/new.mp4'),
+        'https://site.example.com/watch/1',
+      );
+    });
   });
 
   group('PageVideos — page being left', () {

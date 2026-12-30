@@ -22,6 +22,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 object MediaStoreHelper {
 
@@ -30,6 +32,7 @@ object MediaStoreHelper {
     private const val MAX_THUMBNAIL_PX = 480
     private const val THUMBNAIL_QUALITY = 80
     private const val THUMBNAIL_TIMEOUT_MS = 8000
+    private const val THUMBNAIL_TOTAL_MS = 10_000L
     private const val MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024
 
     data class SavedFile(
@@ -74,7 +77,7 @@ object MediaStoreHelper {
         var scaled: Bitmap? = null
         return try {
             val mime = mimeType?.takeIf { it.isNotBlank() } ?: mimeFromName(savedUri)
-            source = downloadThumbnailBitmap(thumbnailUrl)
+            source = sitePictureInTime(thumbnailUrl)
                 ?: mediaThumbnailBitmap(context, savedUri, mime)
                 ?: return null
             if (!dir.exists()) {
@@ -237,13 +240,29 @@ object MediaStoreHelper {
             )
         } catch (e: Exception) {
             try {
-                if (target.exists() && target.length() == 0L) {
-                    target.delete()
-                }
+                target.delete()
             } catch (_: Exception) {
             }
             if (e is IOException) throw e
             throw IOException("Failed to save to Downloads: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Loads the site's picture, giving up after [THUMBNAIL_TOTAL_MS] in all:
+     * the timeouts of the connection only limit each wait, and the next
+     * download waits for this one.
+     */
+    private fun sitePictureInTime(thumbnailUrl: String?): Bitmap? {
+        if (thumbnailUrl.isNullOrBlank()) return null
+        val task = FutureTask { downloadThumbnailBitmap(thumbnailUrl) }
+        Thread(task, "thumbnail").start()
+        return try {
+            task.get(THUMBNAIL_TOTAL_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            // Interrupts the thread, which then stops at its next read.
+            task.cancel(true)
+            null
         }
     }
 
@@ -267,6 +286,7 @@ object MediaStoreHelper {
                 while (true) {
                     val read = input.read(buffer)
                     if (read == -1) break
+                    if (Thread.currentThread().isInterrupted) return null
                     total += read
                     if (total > MAX_THUMBNAIL_BYTES) return null
                     out.write(buffer, 0, read)

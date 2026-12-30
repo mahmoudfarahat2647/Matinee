@@ -918,5 +918,50 @@ void main() {
       expect(seen.last.phase, DownloadPhase.done);
       expect(idles, 1);
     });
+
+    test('is stored as saved before the picture is made', () async {
+      final Completer<String?> picture = Completer<String?>();
+      DownloadState? stateDuringPicture;
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (DownloadJob job, _) async {
+          stateDuringPicture = (await store.get(job.id))!.state;
+          return picture.future;
+        },
+      );
+      await worker.add(
+        DirectDownloadJob(
+          id: 'p1',
+          request: DownloadRequest(
+            url: 'https://cdn.example.com/p1.mp4',
+            suggestedFileName: 'p1.mp4',
+            detectedAt: DateTime(2026),
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      direct.complete('/tmp/p1.mp4');
+      await pumpEventQueue();
+
+      expect(stateDuringPicture, DownloadState.saved);
+      DownloadRecord row = (await store.get('p1'))!;
+      expect(row.fileName, 'p1.mp4');
+      expect(row.finishedAtMs, isNotNull);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(idles, 0, reason: 'the service would stop and lose the picture');
+
+      picture.complete('/files/thumbnails/p1.jpg');
+      await pumpEventQueue();
+      row = (await store.get('p1'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.thumbnailPath, '/files/thumbnails/p1.jpg');
+      expect(row.fileName, 'p1.mp4');
+      expect(idles, 1);
+    });
   });
 }

@@ -49,7 +49,7 @@ void main() {
         videoKey: 'youtube abc',
         thumbnailUrl: 'https://i.example.com/abc.jpg',
         durationMs: 212000,
-        qualityLabel: 'Audio only',
+        qualityLabel: '720p',
       ),
     );
     final MediaDownloadJob media = job as MediaDownloadJob;
@@ -62,7 +62,7 @@ void main() {
     expect(media.videoKey, 'youtube abc');
     expect(media.thumbnailUrl, 'https://i.example.com/abc.jpg');
     expect(media.durationMs, 212000);
-    expect(media.qualityLabel, 'Audio only');
+    expect(media.qualityLabel, '720p');
   });
 
   test('old jobs without history fields still load', () {

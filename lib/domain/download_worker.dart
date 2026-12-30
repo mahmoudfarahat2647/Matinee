@@ -25,7 +25,8 @@ class DownloadWorker {
   /// it is opened.
   ///
   /// [makeThumbnail] optionally creates a small local picture copy after a
-  /// file is saved. Failures are swallowed so a saved file stays saved.
+  /// download is stored as saved. Its failures are swallowed. The next job
+  /// waits for it, so it must end by itself.
   DownloadWorker({
     required this._direct,
     required this._media,
@@ -205,18 +206,21 @@ class DownloadWorker {
       final DownloadJob job = _jobs.first;
       final _Run run = _Run(job);
       _running = run;
-      final (DownloadPhase phase, String? message) =
+      final (DownloadPhase phase, String? message, SavedFile? saved) =
           await _start(run) ?? await _work(run);
       _running = null;
       _jobs.remove(job);
       _reportEnd(job, phase, message);
+      // Last, because it may need the network: a row that is still running
+      // when the app ends would be downloaded and saved again.
+      if (saved != null) await _addThumbnail(job, saved);
     }
     _looping = false;
     _reportIdle();
   }
 
   /// Stores [run] as running; returns how it ended when it may not start.
-  Future<(DownloadPhase, String?)?> _start(_Run run) async {
+  Future<(DownloadPhase, String?, SavedFile?)?> _start(_Run run) async {
     final String id = run.job.id;
     bool isStored = false;
     String? failure;
@@ -233,28 +237,26 @@ class DownloadWorker {
     }
     if (run.isCancelled) {
       await _storeSettled();
-      return (DownloadPhase.cancelled, null);
+      return (DownloadPhase.cancelled, null, null);
     }
     if (failure != null) {
       await _storeFailure(id, DownloadState.waiting, failure);
-      return (DownloadPhase.failed, failure);
+      return (DownloadPhase.failed, failure, null);
     }
     // Its row was deleted, so it was cancelled before this worker had it.
-    if (!isStored) return (DownloadPhase.cancelled, null);
+    if (!isStored) return (DownloadPhase.cancelled, null, null);
     run.started = true;
     return null;
   }
 
   /// Downloads and saves [run], and stores how that ended.
-  Future<(DownloadPhase, String?)> _work(_Run run) async {
+  Future<(DownloadPhase, String?, SavedFile?)> _work(_Run run) async {
     _report();
     final (DownloadPhase phase, String? message, SavedFile? saved) =
         await _run(run);
     final String id = run.job.id;
     switch (phase) {
       case DownloadPhase.done:
-        final String? thumbnailPath =
-            saved == null ? null : await _safeThumbnail(run.job, saved);
         await _inOrder(
           () => _persist(
             () => _store.transition(
@@ -262,7 +264,6 @@ class DownloadWorker {
               from: DownloadState.running,
               to: DownloadState.saved,
               progress: 1,
-              thumbnailPath: thumbnailPath,
               fileUri: saved?.uri ?? message,
               fileName: saved?.fileName,
               sizeBytes: saved?.sizeBytes,
@@ -276,7 +277,7 @@ class DownloadWorker {
         // [cancel] has deleted the row.
         await _storeSettled();
     }
-    return (phase, message);
+    return (phase, message, saved);
   }
 
   Future<(DownloadPhase, String?, SavedFile?)> _run(_Run run) async {
@@ -292,15 +293,23 @@ class DownloadWorker {
     }
   }
 
-  Future<String?> _safeThumbnail(DownloadJob job, SavedFile saved) async {
-    final Future<String?> Function(DownloadJob job, SavedFile saved)? maker =
-        _makeThumbnail;
-    if (maker == null) return null;
+  /// Makes the picture of a saved [job] and adds it to its row, if possible.
+  Future<void> _addThumbnail(DownloadJob job, SavedFile saved) async {
+    String? path;
     try {
-      return await maker(job, saved);
-    } catch (_) {
-      return null;
-    }
+      path = await _makeThumbnail?.call(job, saved);
+    } catch (_) {}
+    if (path == null) return;
+    await _inOrder(
+      () => _persist(
+        () => _store.transition(
+          jobId: job.id,
+          from: DownloadState.saved,
+          to: DownloadState.saved,
+          thumbnailPath: path,
+        ),
+      ),
+    );
   }
 
   Future<SavedFile> _runDirect(_Run run, DirectDownloadJob job) async {
