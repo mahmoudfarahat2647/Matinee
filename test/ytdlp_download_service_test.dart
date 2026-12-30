@@ -71,6 +71,7 @@ void main() {
       '--no-mtime',
       '--newline',
       '--abort-on-error',
+      '--abort-on-unavailable-fragments',
       '--verbose',
       '--socket-timeout', '20',
       '--cache-dir', '${cache.path}/yt-dlp',

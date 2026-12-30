@@ -138,6 +138,20 @@ Debugging failures:
 1. `flutter analyze` for static errors; `flutter test -v` for the failing case.
 2. Detection issues: check `shouldInterceptRequest`/`onLoadResource`/`videoHit`/`_runDomScan` wiring in `browser_page.dart`, then `handleUrl` merge rules in the sniffer. Share-intent issues: check manifest intent-filter + `extractFirstUrl` + `incomingUrls` subscription.
 
+## Agent skills
+
+### Issue tracker
+
+Tickets are GitHub issues, in English; specs are files in `docs/superpowers/specs/`. Read `docs/agents/issue-tracker.md` before reading or writing an issue: `gh issue` and `gh pr` fail in cloud sessions.
+
+### Triage labels
+
+The five default labels, unchanged. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context. See `docs/agents/domain.md` before naming a concept or exploring the code.
+
 ## Definition of done
 
 - Code builds successfully.
