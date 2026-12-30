@@ -157,6 +157,24 @@ void main() {
     expect(rows.single.values.single, 5000);
   });
 
+  test('remembers a browser video by its title, or else its file name', () async {
+    DirectDownloadJob titled(String id, String? title) => DirectDownloadJob(
+      id: id,
+      request: DownloadRequest(
+        url: 'https://cdn.example.com/index.m3u8',
+        suggestedFileName: 'index.mp4',
+        detectedAt: DateTime(2026),
+        title: title,
+      ),
+    );
+    await store.addWaiting(titled('t1', ' Cooking pasta at home '));
+    await store.addWaiting(titled('t2', null));
+    await store.addWaiting(titled('t3', '  '));
+    expect((await store.get('t1'))!.title, 'Cooking pasta at home');
+    expect((await store.get('t2'))!.title, 'index.mp4');
+    expect((await store.get('t3'))!.title, 'index.mp4');
+  });
+
   test('adds waiting jobs in order and preserves metadata', () async {
     expect(
       await store.addWaiting(
@@ -234,6 +252,7 @@ void main() {
         from: DownloadState.running,
         to: DownloadState.saved,
         progress: 1,
+        thumbnailPath: '/files/thumbnails/a.jpg',
         fileUri: 'content://downloads/1',
         fileName: 'clip.mp4',
         sizeBytes: 2048,
@@ -244,6 +263,7 @@ void main() {
     final DownloadRecord saved = (await store.get('a'))!;
     expect(saved.state, DownloadState.saved);
     expect(saved.progress, 1);
+    expect(saved.thumbnailPath, '/files/thumbnails/a.jpg');
     expect(saved.fileUri, 'content://downloads/1');
     expect(saved.fileName, 'clip.mp4');
     expect(saved.sizeBytes, 2048);

@@ -24,12 +24,23 @@ class YtDlpInfoParser {
 
     final String title = _text(entry['title']) ?? 'video';
     final Object? seconds = entry['duration'];
+    final String? extractor =
+        _text(entry['extractor_key']) ?? _text(entry['ie_key']);
+    final Object? rawId = entry['id'];
+    final String? videoId = switch (rawId) {
+      final String s => _text(s),
+      final int n => n.toString(),
+      _ => null,
+    };
     return MediaInfo(
       title: title,
       pageUrl:
           _text(entry['webpage_url']) ?? _text(entry['original_url']) ?? '',
       infoFilePath: infoFilePath,
       options: options,
+      videoKey: extractor != null && videoId != null
+          ? '${extractor.toLowerCase()} $videoId'
+          : null,
       thumbnailUrl: _text(entry['thumbnail']),
       duration: seconds is num
           ? Duration(milliseconds: (seconds * 1000).round())

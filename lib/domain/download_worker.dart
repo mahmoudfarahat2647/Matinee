@@ -9,6 +9,7 @@ import 'i_media_downloader.dart';
 import 'i_media_extractor.dart';
 import 'i_storage_gateway.dart';
 import 'media_file_name.dart';
+import 'video_url_matcher.dart';
 
 const String _noSpaceText = 'Not enough free space on this phone.';
 
@@ -22,6 +23,10 @@ class DownloadWorker {
   /// [isWatched] tells whether anyone sees a failure right now. Failures that
   /// nobody saw stay marked unseen in the store so the app can offer them when
   /// it is opened.
+  ///
+  /// [makeThumbnail] optionally creates a small local picture copy after a
+  /// download is stored as saved. Its failures are swallowed. The next job
+  /// waits for it, so it must end by itself.
   DownloadWorker({
     required this._direct,
     required this._media,
@@ -30,6 +35,7 @@ class DownloadWorker {
     required this._onSnapshot,
     required this._onIdle,
     this._isWatched,
+    this._makeThumbnail,
   });
 
   final DownloadVideoUseCase _direct;
@@ -39,6 +45,8 @@ class DownloadWorker {
   final void Function(DownloadSnapshot snapshot) _onSnapshot;
   final void Function() _onIdle;
   final Future<bool> Function()? _isWatched;
+  final Future<String?> Function(DownloadJob job, SavedFile saved)?
+  _makeThumbnail;
 
   /// Unfinished jobs in queue order; the first is running while [_running] is set.
   final List<DownloadJob> _jobs = <DownloadJob>[];
@@ -129,18 +137,31 @@ class DownloadWorker {
     _reportIdle();
   }
 
-  Future<bool> _storeWaiting(DownloadJob job) async =>
-      await _store.addWaiting(
-        job,
-        pageUrl: job is MediaDownloadJob ? job.pageUrl : null,
-      ) ||
-      // A retry whose failure could not be stored.
-      await _store.transition(
-        jobId: job.id,
-        from: DownloadState.running,
-        to: DownloadState.waiting,
-      ) ||
-      (await _store.get(job.id))?.state == DownloadState.waiting;
+  Future<bool> _storeWaiting(DownloadJob job) async {
+    final bool inserted = switch (job) {
+      final MediaDownloadJob media => await _store.addWaiting(
+        media,
+        pageUrl: media.pageUrl,
+        videoKey: media.videoKey,
+        durationMs: media.durationMs,
+        qualityLabel: media.qualityLabel,
+      ),
+      final DirectDownloadJob direct => await _store.addWaiting(
+        direct,
+        pageUrl: direct.pageUrl,
+        videoKey: VideoUrlMatcher.normalizeForDedup(direct.request.url),
+        qualityLabel: direct.request.qualityLabel,
+      ),
+    };
+    return inserted ||
+        // A retry whose failure could not be stored.
+        await _store.transition(
+          jobId: job.id,
+          from: DownloadState.running,
+          to: DownloadState.waiting,
+        ) ||
+        (await _store.get(job.id))?.state == DownloadState.waiting;
+  }
 
   /// Stops or removes the job with [jobId]. Ignored while it is being saved.
   void cancel(String jobId) {
@@ -185,18 +206,21 @@ class DownloadWorker {
       final DownloadJob job = _jobs.first;
       final _Run run = _Run(job);
       _running = run;
-      final (DownloadPhase phase, String? message) =
+      final (DownloadPhase phase, String? message, SavedFile? saved) =
           await _start(run) ?? await _work(run);
       _running = null;
       _jobs.remove(job);
       _reportEnd(job, phase, message);
+      // Last, because it may need the network: a row that is still running
+      // when the app ends would be downloaded and saved again.
+      if (saved != null) await _addThumbnail(job, saved);
     }
     _looping = false;
     _reportIdle();
   }
 
   /// Stores [run] as running; returns how it ended when it may not start.
-  Future<(DownloadPhase, String?)?> _start(_Run run) async {
+  Future<(DownloadPhase, String?, SavedFile?)?> _start(_Run run) async {
     final String id = run.job.id;
     bool isStored = false;
     String? failure;
@@ -213,22 +237,23 @@ class DownloadWorker {
     }
     if (run.isCancelled) {
       await _storeSettled();
-      return (DownloadPhase.cancelled, null);
+      return (DownloadPhase.cancelled, null, null);
     }
     if (failure != null) {
       await _storeFailure(id, DownloadState.waiting, failure);
-      return (DownloadPhase.failed, failure);
+      return (DownloadPhase.failed, failure, null);
     }
     // Its row was deleted, so it was cancelled before this worker had it.
-    if (!isStored) return (DownloadPhase.cancelled, null);
+    if (!isStored) return (DownloadPhase.cancelled, null, null);
     run.started = true;
     return null;
   }
 
   /// Downloads and saves [run], and stores how that ended.
-  Future<(DownloadPhase, String?)> _work(_Run run) async {
+  Future<(DownloadPhase, String?, SavedFile?)> _work(_Run run) async {
     _report();
-    final (DownloadPhase phase, String? message) = await _run(run);
+    final (DownloadPhase phase, String? message, SavedFile? saved) =
+        await _run(run);
     final String id = run.job.id;
     switch (phase) {
       case DownloadPhase.done:
@@ -239,7 +264,9 @@ class DownloadWorker {
               from: DownloadState.running,
               to: DownloadState.saved,
               progress: 1,
-              fileUri: message,
+              fileUri: saved?.uri ?? message,
+              fileName: saved?.fileName,
+              sizeBytes: saved?.sizeBytes,
               finishedAtMs: DateTime.now().millisecondsSinceEpoch,
             ),
           ),
@@ -250,24 +277,44 @@ class DownloadWorker {
         // [cancel] has deleted the row.
         await _storeSettled();
     }
-    return (phase, message);
+    return (phase, message, saved);
   }
 
-  Future<(DownloadPhase, String?)> _run(_Run run) async {
+  Future<(DownloadPhase, String?, SavedFile?)> _run(_Run run) async {
     try {
-      final String saved = switch (run.job) {
+      final SavedFile saved = switch (run.job) {
         final DirectDownloadJob job => await _runDirect(run, job),
         final MediaDownloadJob job => await _runMedia(run, job),
       };
-      return (DownloadPhase.done, saved);
+      return (DownloadPhase.done, saved.uri, saved);
     } catch (e) {
-      if (run.isCancelled) return (DownloadPhase.cancelled, null);
-      return (DownloadPhase.failed, _explain(e));
+      if (run.isCancelled) return (DownloadPhase.cancelled, null, null);
+      return (DownloadPhase.failed, _explain(e), null);
     }
   }
 
-  Future<String> _runDirect(_Run run, DirectDownloadJob job) async {
-    final Completer<String> saved = Completer<String>();
+  /// Makes the picture of a saved [job] and adds it to its row, if possible.
+  Future<void> _addThumbnail(DownloadJob job, SavedFile saved) async {
+    String? path;
+    try {
+      path = await _makeThumbnail?.call(job, saved);
+    } catch (_) {}
+    if (path == null) return;
+    await _inOrder(
+      () => _persist(
+        () => _store.transition(
+          jobId: job.id,
+          from: DownloadState.saved,
+          to: DownloadState.saved,
+          thumbnailPath: path,
+        ),
+      ),
+    );
+  }
+
+  Future<SavedFile> _runDirect(_Run run, DirectDownloadJob job) async {
+    final Completer<SavedFile> saved = Completer<SavedFile>();
+    SavedFile? savedFile;
     void fail(String error) {
       if (saved.isCompleted) return;
       saved.completeError(
@@ -281,8 +328,11 @@ class DownloadWorker {
             job.request,
             onProgress: (double p) => _onProgress(run, p),
             onSaving: () => _enter(run, DownloadPhase.saving),
+            onSaved: (SavedFile file) => savedFile = file,
             onComplete: (String path) {
-              if (!saved.isCompleted) saved.complete(path);
+              if (!saved.isCompleted) {
+                saved.complete(savedFile ?? SavedFile(uri: path));
+              }
             },
             onError: fail,
           )
@@ -294,7 +344,7 @@ class DownloadWorker {
     return saved.future;
   }
 
-  Future<String> _runMedia(_Run run, MediaDownloadJob job) async {
+  Future<SavedFile> _runMedia(_Run run, MediaDownloadJob job) async {
     final String path = await _media.download(
       job,
       onProgress: (MediaProgress progress) {
@@ -311,7 +361,7 @@ class DownloadWorker {
       throw const MediaExtractionException(MediaFailure.cancelled);
     }
     _enter(run, DownloadPhase.saving);
-    final String saved;
+    final SavedFile saved;
     try {
       saved = await _storage.saveToDownloads(
         path,

@@ -57,11 +57,13 @@ class DownloadController extends ChangeNotifier {
   static String newJobId() => DateTime.now().microsecondsSinceEpoch.toString();
 
   /// Queues a direct or HLS download from a detected [req].
-  Future<void> startDownload(DownloadRequest req) async {
+  Future<void> startDownload(DownloadRequest req, {String? pageUrl}) async {
     if (req.kind == VideoKind.hls && !_disposed) {
       onMessage('Downloading stream…');
     }
-    await enqueue(DirectDownloadJob(id: newJobId(), request: req));
+    await enqueue(
+      DirectDownloadJob(id: newJobId(), request: req, pageUrl: pageUrl),
+    );
   }
 
   /// Queues [job], showing an optimistic progress state until the service emits.

@@ -40,6 +40,7 @@ abstract class IDownloadStore {
     double? progress,
     String? failureReason,
     bool? failureUnseen,
+    String? thumbnailPath,
     String? fileUri,
     String? fileName,
     int? sizeBytes,

@@ -69,14 +69,23 @@ class _FakeStorage implements IStorageGateway {
   final List<String> saved = <String>[];
   Completer<void>? gate;
   Object? error;
+  SavedFile Function(String tempFilePath, String fileName)? result;
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async {
     await gate?.future;
     final Object? failure = error;
     if (failure != null) throw failure;
     saved.add('$tempFilePath -> $fileName');
-    return '/Download/$fileName';
+    return result?.call(tempFilePath, fileName) ??
+        SavedFile(
+          uri: '/Download/$fileName',
+          fileName: fileName,
+          sizeBytes: 1024,
+        );
   }
 }
 
@@ -134,6 +143,7 @@ class _GatedStore extends MemoryDownloadStore {
     double? progress,
     String? failureReason,
     bool? failureUnseen,
+    String? thumbnailPath,
     String? fileUri,
     String? fileName,
     int? sizeBytes,
@@ -148,6 +158,7 @@ class _GatedStore extends MemoryDownloadStore {
       progress: progress,
       failureReason: failureReason,
       failureUnseen: failureUnseen,
+      thumbnailPath: thumbnailPath,
       fileUri: fileUri,
       fileName: fileName,
       sizeBytes: sizeBytes,
@@ -773,5 +784,184 @@ void main() {
     final DownloadSnapshot copy =
         DownloadSnapshot.fromJson(snapshot.toJson().cast<String, dynamic>());
     expect(copy.toJson(), snapshot.toJson());
+  });
+
+  group('history row persistence', () {
+    test('stores yt-dlp metadata, thumbnail, and renamed file from Android',
+        () async {
+      storage.result = (_, _) => const SavedFile(
+        uri: 'content://media/external/downloads/77',
+        fileName: 'My Clip (1).mp4',
+        sizeBytes: 987654,
+        mimeType: 'video/mp4',
+      );
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (DownloadJob job, SavedFile saved) async {
+          expect(saved.uri, 'content://media/external/downloads/77');
+          return '/files/thumbnails/${job.id}.jpg';
+        },
+      );
+
+      const MediaDownloadJob job = MediaDownloadJob(
+        id: 'm77',
+        title: 'My Clip',
+        pageUrl: 'https://www.youtube.com/watch?v=abc',
+        infoFilePath: '/c/m77.json',
+        formatSelector: '136+140/b',
+        kind: MediaOptionKind.video,
+        videoKey: 'youtube abc',
+        thumbnailUrl: 'https://i.ytimg.com/vi/abc/hq.jpg',
+        durationMs: 20500,
+        qualityLabel: '720p',
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      media.answer.complete('/tmp/m77/media.mp4');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('m77'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.title, 'My Clip');
+      expect(row.pageUrl, 'https://www.youtube.com/watch?v=abc');
+      expect(row.videoKey, 'youtube abc');
+      expect(row.thumbnailPath, '/files/thumbnails/m77.jpg');
+      expect(row.durationMs, 20500);
+      expect(row.qualityLabel, '720p');
+      expect(row.fileUri, 'content://media/external/downloads/77');
+      expect(row.fileName, 'My Clip (1).mp4');
+      expect(row.sizeBytes, 987654);
+      expect(row.finishedAtMs, isNotNull);
+      expect(row.progress, 1);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(seen.last.message, 'content://media/external/downloads/77');
+      expect(idles, 1);
+    });
+
+    test('stores browser video with page URL and cleaned URL as videoKey',
+        () async {
+      storage.result = (_, String name) => SavedFile(
+        uri: 'content://media/external/downloads/88',
+        fileName: name,
+        sizeBytes: 4096,
+        mimeType: 'video/mp4',
+      );
+      final DirectDownloadJob job = DirectDownloadJob(
+        id: 'd88',
+        pageUrl: 'https://site.example.com/watch/88',
+        request: DownloadRequest(
+          url: 'HTTPS://CDN.Example.COM/Videos/clip.mp4?sig=xyz',
+          suggestedFileName: 'clip.mp4',
+          detectedAt: DateTime(2026),
+          qualityLabel: '480p',
+        ),
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      direct.complete('/tmp/d88.mp4');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('d88'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.pageUrl, 'https://site.example.com/watch/88');
+      expect(row.videoKey, 'https://cdn.example.com/Videos/clip.mp4?sig=xyz');
+      expect(row.durationMs, isNull);
+      expect(row.qualityLabel, '480p');
+      expect(row.fileUri, 'content://media/external/downloads/88');
+      expect(row.fileName, 'clip.mp4');
+      expect(row.sizeBytes, 4096);
+      expect(row.finishedAtMs, isNotNull);
+    });
+
+    test('still saves when picture, duration, quality, name and size fail',
+        () async {
+      storage.result = (_, _) => const SavedFile(
+        uri: 'content://media/external/downloads/99',
+      );
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (_, _) async => throw StateError('no cover'),
+      );
+
+      const MediaDownloadJob job = MediaDownloadJob(
+        id: 'a99',
+        title: 'Voice Note',
+        pageUrl: 'https://audio.example.com/99',
+        infoFilePath: '/c/a99.json',
+        formatSelector: 'ba',
+        kind: MediaOptionKind.audio,
+      );
+      await worker.add(job);
+      await pumpEventQueue();
+      media.answer.complete('/tmp/a99/media.m4a');
+      await pumpEventQueue();
+
+      final DownloadRecord row = (await store.get('a99'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.fileUri, 'content://media/external/downloads/99');
+      expect(row.thumbnailPath, isNull);
+      expect(row.durationMs, isNull);
+      expect(row.qualityLabel, isNull);
+      expect(row.fileName, isNull);
+      expect(row.sizeBytes, isNull);
+      expect(row.finishedAtMs, isNotNull);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(idles, 1);
+    });
+
+    test('is stored as saved before the picture is made', () async {
+      final Completer<String?> picture = Completer<String?>();
+      DownloadState? stateDuringPicture;
+      worker = DownloadWorker(
+        direct: DownloadVideoUseCase(direct, storage),
+        media: media,
+        storage: storage,
+        store: store,
+        onSnapshot: seen.add,
+        onIdle: () => idles++,
+        makeThumbnail: (DownloadJob job, _) async {
+          stateDuringPicture = (await store.get(job.id))!.state;
+          return picture.future;
+        },
+      );
+      await worker.add(
+        DirectDownloadJob(
+          id: 'p1',
+          request: DownloadRequest(
+            url: 'https://cdn.example.com/p1.mp4',
+            suggestedFileName: 'p1.mp4',
+            detectedAt: DateTime(2026),
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      direct.complete('/tmp/p1.mp4');
+      await pumpEventQueue();
+
+      expect(stateDuringPicture, DownloadState.saved);
+      DownloadRecord row = (await store.get('p1'))!;
+      expect(row.fileName, 'p1.mp4');
+      expect(row.finishedAtMs, isNotNull);
+      expect(seen.last.phase, DownloadPhase.done);
+      expect(idles, 0, reason: 'the service would stop and lose the picture');
+
+      picture.complete('/files/thumbnails/p1.jpg');
+      await pumpEventQueue();
+      row = (await store.get('p1'))!;
+      expect(row.state, DownloadState.saved);
+      expect(row.thumbnailPath, '/files/thumbnails/p1.jpg');
+      expect(row.fileName, 'p1.mp4');
+      expect(idles, 1);
+    });
   });
 }

@@ -1,39 +1,84 @@
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'package:downloader/domain/i_storage_gateway.dart';
 
-/// Persists temp downloads into the Android Downloads collection.
+/// Persists temp downloads into `Download/Matinee` on Android.
 ///
-/// Android 10+ (API 29+) goes through MediaStore via a platform channel;
-/// older devices fall back to a direct copy into the public Download folder.
+/// Both Android 10+ (MediaStore) and Android 7–9 (direct copy + media scan)
+/// run in Kotlin through the platform channel so every saved file reports its
+/// real name and size and is visible to other apps.
 class MediaStoreGateway implements IStorageGateway {
   static const MethodChannel _channel =
       MethodChannel('com.example.downloader/mediastore');
 
-  static const String _legacyDownloadDir = '/storage/emulated/0/Download';
+  static final RegExp _httpScheme = RegExp('^http://', caseSensitive: false);
 
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async {
-    if (kIsWeb || !Platform.isAndroid) {
+  Future<SavedFile> saveToDownloads(String tempFilePath, String fileName) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw UnsupportedError('MediaStore is only supported on Android');
     }
     final String safeName = _sanitizeFileName(fileName);
-    final int sdk = await _getSdkVersion();
-    if (sdk >= 29) {
-      try {
-        return await _saveViaMediaStore(tempFilePath, safeName);
-      } on PlatformException catch (e) {
-        if (e.code != 'UNSUPPORTED_SDK') {
-          rethrow;
-        }
-        // Channel host is too old — drop down to the legacy path.
-      }
+    final String mimeType = _mimeTypeFor(safeName);
+    final Map<Object?, Object?>? result =
+        await _channel.invokeMapMethod<Object?, Object?>(
+      'saveToDownloads',
+      <String, Object>{
+        'tempPath': tempFilePath,
+        'fileName': safeName,
+        'mimeType': mimeType,
+      },
+    );
+    final String? uri = result?['uri'] as String?;
+    if (uri == null || uri.isEmpty) {
+      throw PlatformException(
+        code: 'SAVE_FAILED',
+        message: 'MediaStore returned no URI',
+      );
     }
-    return _saveLegacy(tempFilePath, safeName);
+    final Object? rawSize = result?['sizeBytes'];
+    final String? rawName = result?['fileName'] as String?;
+    return SavedFile(
+      uri: uri,
+      fileName: rawName != null && rawName.isNotEmpty ? rawName : null,
+      sizeBytes: rawSize is num ? rawSize.toInt() : null,
+      mimeType: (result?['mimeType'] as String?) ?? mimeType,
+    );
+  }
+
+  /// Saves a small local JPEG preview copy in the app's own files directory.
+  ///
+  /// Tries [thumbnailUrl] first, then falls back to a frame from [savedUri].
+  /// Returns null when no picture can be created; never throws.
+  Future<String?> saveThumbnail({
+    required String jobId,
+    required String savedUri,
+    String? mimeType,
+    String? thumbnailUrl,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return null;
+    }
+    try {
+      final String? path = await _channel.invokeMethod<String>(
+        'saveThumbnail',
+        <String, Object?>{
+          'jobId': jobId,
+          'savedUri': savedUri,
+          'mimeType': mimeType,
+          // Android blocks http:// for this app, and some sites still give it.
+          'thumbnailUrl': thumbnailUrl?.trim().replaceFirst(
+            _httpScheme,
+            'https://',
+          ),
+        },
+      );
+      return path != null && path.isNotEmpty ? path : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Whether files may be saved, asking the user if Android needs it.
@@ -53,39 +98,6 @@ class MediaStoreGateway implements IStorageGateway {
     } catch (_) {
       return 29;
     }
-  }
-
-  Future<String> _saveViaMediaStore(String tempPath, String fileName) async {
-    final String? uri =
-        await _channel.invokeMethod<String>('saveToDownloads', <String, Object>{
-      'tempPath': tempPath,
-      'fileName': fileName,
-      'mimeType': _mimeTypeFor(fileName),
-    });
-    if (uri == null || uri.isEmpty) {
-      throw PlatformException(
-        code: 'SAVE_FAILED',
-        message: 'MediaStore returned no URI',
-      );
-    }
-    return uri;
-  }
-
-  Future<String> _saveLegacy(String tempPath, String fileName) async {
-    if (!await ensurePermission()) {
-      throw StateError('Storage permission denied');
-    }
-    final Directory dir = Directory(_legacyDownloadDir);
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
-    String target = '${dir.path}/$fileName';
-    int copyIndex = 1;
-    while (await File(target).exists()) {
-      target = '${dir.path}/${_withCopySuffix(fileName, copyIndex)}';
-      copyIndex++;
-    }
-    return (await File(tempPath).copy(target)).path;
   }
 
   static String _mimeTypeFor(String fileName) {
@@ -122,13 +134,5 @@ class MediaStoreGateway implements IStorageGateway {
     final String trimmed = fileName.trim();
     final String base = trimmed.isEmpty ? 'video.mp4' : trimmed;
     return base.replaceAll(RegExp('[\\/:*?"<>|]'), '_');
-  }
-
-  static String _withCopySuffix(String fileName, int n) {
-    final int dot = fileName.lastIndexOf('.');
-    if (dot <= 0) {
-      return '$fileName ($n)';
-    }
-    return '${fileName.substring(0, dot)} ($n)${fileName.substring(dot)}';
   }
 }

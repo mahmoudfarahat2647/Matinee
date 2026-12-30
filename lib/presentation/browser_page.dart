@@ -330,6 +330,10 @@ class _BrowserPageState extends State<BrowserPage> {
                 infoFilePath: video.infoFilePath,
                 formatSelector: option.formatSelector,
                 kind: option.kind,
+                videoKey: video.videoKey,
+                thumbnailUrl: video.thumbnailUrl,
+                durationMs: video.duration?.inMilliseconds,
+                qualityLabel: option.quality,
               ),
             ),
           );
@@ -352,6 +356,7 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   void _openPage(String url) {
+    _pageVideos.setPageUrl(url);
     _pageVideos.awaitPage();
     _browserCtrl.openPage(url);
     _showMessage('Scanning page for videos...');
@@ -516,7 +521,12 @@ class _BrowserPageState extends State<BrowserPage> {
                             request: req,
                             onDownload: () {
                               Navigator.of(sheetContext).pop();
-                              unawaited(_downloads.startDownload(req));
+                              unawaited(
+                                _downloads.startDownload(
+                                  req,
+                                  pageUrl: _pageVideos.pageUrlFor(req.url),
+                                ),
+                              );
                             },
                           );
                         },
@@ -553,6 +563,7 @@ class _BrowserPageState extends State<BrowserPage> {
                 onAddressSubmitted: (_) => _leaveLink(),
                 onPageStarted: _pageVideos.onPageStarted,
                 onFragmentNavigation: _pageVideos.onFragmentNavigation,
+                onPageUrlChanged: _pageVideos.setPageUrl,
                 onSettings: updater == null
                     ? null
                     : () => unawaited(

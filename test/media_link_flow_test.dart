@@ -24,6 +24,7 @@ MediaInfo _info(String title) => MediaInfo(
   title: title,
   pageUrl: '$_link&t=$title',
   infoFilePath: '/cache/$title.json',
+  videoKey: 'youtube $title',
   duration: const Duration(minutes: 3, seconds: 32),
   thumbnailUrl: 'https://i.example.com/$title.jpg',
   options: const <MediaOption>[
@@ -93,8 +94,10 @@ class _UnusedDownloader implements IFileDownloader {
 
 class _UnusedStorage implements IStorageGateway {
   @override
-  Future<String> saveToDownloads(String tempFilePath, String fileName) async =>
-      fileName;
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async => SavedFile(uri: fileName, fileName: fileName);
 }
 
 void main() {
@@ -191,6 +194,10 @@ void main() {
     expect(job.formatSelector, '140/ba');
     expect(job.infoFilePath, '/cache/clip.json');
     expect(job.pageUrl, '$_link&t=clip');
+    expect(job.videoKey, 'youtube clip');
+    expect(job.thumbnailUrl, 'https://i.example.com/clip.jpg');
+    expect(job.durationMs, const Duration(minutes: 3, seconds: 32).inMilliseconds);
+    expect(job.qualityLabel, isNull);
     expect(find.text('Audio only · M4A'), findsNothing);
     await tearDownPage(tester);
   });
