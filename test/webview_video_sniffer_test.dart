@@ -76,4 +76,46 @@ void main() {
       sniffer.dispose();
     });
   });
+
+  group('quality label from a link', () {
+    const Map<String, String?> links = <String, String?>{
+      'https://a.example/clip_720.mp4': '720p',
+      'https://a.example/clip-1080p.mp4': '1080p',
+      'https://a.example/720p60/clip.mp4': '720p',
+      'https://a.example/1280x720/clip.mp4': '720p',
+      'https://a.example/480/clip.mp4': '480p',
+      'https://a.example/clip.mp4?q=360P': '360p',
+      '/media/clip_240.mp4': '240p',
+      // Digits inside a longer number are not a quality.
+      'https://a.example/v/1748012.mp4': null,
+      'https://a.example/clip.mp4?t=1720360001': null,
+      // Neither are the site's name and port.
+      'http://10.0.2.2:34801/clip.mp4': null,
+      'http://10.0.2.2:1080/clip.mp4': null,
+      'https://cdn720.example/clip.mp4': null,
+      'https://a.example/clip.mp4': null,
+    };
+
+    links.forEach((String url, String? quality) {
+      test('$url is ${quality ?? 'unknown'}', () {
+        expect(WebViewVideoSniffer.qualityLabelFromUrl(url), quality);
+      });
+    });
+
+    test('the page script reads links the same way', () {
+      final RegExpMatch? script = RegExp(
+        r"function qlFromUrl\(u\)\{\s*"
+        r"var m=u\.replace\(/(.+)/i,''\)\.match\(/(.+)/i\);\s*"
+        r"return m\?m\[(\d)\]\+'p':'';",
+      ).firstMatch(WebViewVideoSniffer.videoScanJs);
+      expect(script, isNotNull);
+      final RegExp site = RegExp(script!.group(1)!, caseSensitive: false);
+      final RegExp quality = RegExp(script.group(2)!, caseSensitive: false);
+      final int group = int.parse(script.group(3)!);
+      links.forEach((String url, String? expected) {
+        final RegExpMatch? m = quality.firstMatch(url.replaceFirst(site, ''));
+        expect(m == null ? null : '${m.group(group)}p', expected, reason: url);
+      });
+    });
+  });
 }
