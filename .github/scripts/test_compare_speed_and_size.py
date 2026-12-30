@@ -272,7 +272,10 @@ class LatestReleaseTest(unittest.TestCase):
             raise _http_error(req.full_url, 503, "Unavailable")
 
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(cmp_tool.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}),
+                mock.patch.object(cmp_tool.urllib.request, "urlopen", side_effect=fake_urlopen),
+            ):
                 code = cmp_tool.main(["fetch-latest", "--repo", "owner/repo", "--out-dir", tmp])
             self.assertEqual(code, 1)
 
