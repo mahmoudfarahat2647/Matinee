@@ -321,6 +321,16 @@ void main() {
     expect(idles, 1);
   });
 
+  test('cancelling a waiting media job discards its files', () async {
+    await worker.add(file('first'));
+    await worker.add(video('second'));
+    await pumpEventQueue();
+    worker.cancel('second');
+    await pumpEventQueue();
+    expect(media.discarded, <String>['second']);
+    expect(await store.get('second'), isNull);
+  });
+
   test('idle waits for a job that is still being stored', () async {
     final _GatedStore gated = _GatedStore()..addGate = Completer<void>();
     worker = workerOn(gated);

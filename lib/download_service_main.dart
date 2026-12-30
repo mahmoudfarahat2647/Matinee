@@ -12,6 +12,7 @@ import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/download_worker.dart';
 import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/infrastructure/dio_download_service.dart';
+import 'package:downloader/infrastructure/download_files_cleanup.dart';
 import 'package:downloader/infrastructure/hls_download_service.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
@@ -31,6 +32,7 @@ Future<void> downloadServiceMain() async {
       MethodChannel('com.example.downloader/download_worker');
 
   final MediaStoreGateway storage = MediaStoreGateway();
+  final SqfliteDownloadStore store = SqfliteDownloadStore();
   int added = 0;
   final DownloadWorker worker = DownloadWorker(
     direct: DownloadVideoUseCase(
@@ -46,7 +48,7 @@ Future<void> downloadServiceMain() async {
     ),
     media: YtDlpDownloadService(ChannelYtDlpProcess()),
     storage: storage,
-    store: SqfliteDownloadStore(),
+    store: store,
     onSnapshot: (DownloadSnapshot snapshot) => unawaited(
       channel.invokeMethod<void>('snapshot', jsonEncode(snapshot.toJson())),
     ),
@@ -80,6 +82,7 @@ Future<void> downloadServiceMain() async {
         worker.cancel(call.arguments as String);
     }
   });
+  await DownloadFilesCleanup.cleanUpAtStart(store: store);
   final int recovered = await worker.recover();
   added += recovered;
   await channel.invokeMethod<void>('ready', recovered);

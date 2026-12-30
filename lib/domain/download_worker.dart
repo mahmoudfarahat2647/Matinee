@@ -123,7 +123,10 @@ class DownloadWorker {
       failure = _explainStore(e);
     }
     final bool isCancelled = _adding[job.id]!;
-    if (isCancelled) await _deleteUnfinished(job.id);
+    if (isCancelled) {
+      await _deleteUnfinished(job.id);
+      if (job is MediaDownloadJob) await _media.discard(job);
+    }
     _adding.remove(job.id);
     if (isCancelled) {
       _reportEnd(job, DownloadPhase.cancelled);
@@ -189,6 +192,7 @@ class DownloadWorker {
     }
     final DownloadJob job = _jobs.removeAt(index);
     unawaited(_inOrder(() => _deleteUnfinished(jobId)));
+    if (job is MediaDownloadJob) unawaited(_media.discard(job));
     _reportEnd(job, DownloadPhase.cancelled);
     _report();
   }
@@ -237,6 +241,9 @@ class DownloadWorker {
     }
     if (run.isCancelled) {
       await _storeSettled();
+      if (run.job case final MediaDownloadJob media) {
+        await _media.discard(media);
+      }
       return (DownloadPhase.cancelled, null, null);
     }
     if (failure != null) {

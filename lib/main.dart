@@ -25,14 +25,18 @@ void main() {
   final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
   final DetectVideoUseCase detectUseCase = DetectVideoUseCase(sniffer);
   final ReceiveShareGateway receiveShareGateway = ReceiveShareGateway();
+  final SqfliteDownloadStore downloadStore = SqfliteDownloadStore();
 
   runApp(VideoDownloaderApp(
     detector: sniffer,
     detectUseCase: detectUseCase,
-    downloadQueue: ServiceDownloadQueue(SqfliteDownloadStore()),
+    downloadQueue: ServiceDownloadQueue(downloadStore),
     receiveShareGateway: receiveShareGateway,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
-    mediaExtractor: YtDlpMediaExtractor(ChannelYtDlpProcess()),
+    mediaExtractor: YtDlpMediaExtractor(
+      ChannelYtDlpProcess(),
+      store: downloadStore,
+    ),
   ));
 }
 

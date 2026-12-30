@@ -25,6 +25,11 @@ ROOT_DOWNLOADS = "/sdcard/Download"
 DOWNLOADS = f"{ROOT_DOWNLOADS}/Matinee"
 SAVED = f"{DOWNLOADS}/smoke_clip.mp4"
 DB_PATH = f"/data/data/{PACKAGE}/databases/downloads.db"
+CACHE_DIR = f"/data/data/{PACKAGE}/cache"
+FILES_DIR = f"/data/data/{PACKAGE}/files"
+FILES_MEDIA = f"{FILES_DIR}/media"
+FILES_DOWNLOADS = f"{FILES_DIR}/downloads"
+FILES_THUMBNAILS = f"{FILES_DIR}/thumbnails"
 TITLE = "Smoke clip فيديو"
 YTDLP_VERSION = "2026.12.12"
 _rooted = False
@@ -223,6 +228,27 @@ def make_dash_page(folder, port):
             )
 
 
+def make_hls_clip(folder):
+    """Makes a 20s unencrypted HLS VOD stream whose segments take time on /slow."""
+    hls_dir = os.path.join(folder, "hls")
+    os.makedirs(hls_dir, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=20",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-g", "30", "-b:v", "3500k", "-minrate", "3500k",
+            "-maxrate", "3500k", "-bufsize", "3500k",
+            "-c:a", "aac", "-b:a", "128k",
+            "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+            "-hls_segment_filename", os.path.join(hls_dir, "seg_%03d.ts"),
+            os.path.join(hls_dir, "clip.m3u8"),
+        ],
+        check=True,
+    )
+
+
 def ensure_root():
     global _rooted
     if _rooted:
@@ -231,6 +257,39 @@ def ensure_root():
     print(f"adb root: {output.strip()}", flush=True)
     adb("wait-for-device")
     _rooted = True
+
+
+def list_dir(path):
+    """Returns entries strictly inside [path] on the emulator."""
+    ensure_root()
+    output = adb(
+        "shell",
+        f"if [ -d {shlex.quote(path)} ]; then find {shlex.quote(path)} -mindepth 1; fi",
+        check=False,
+    )
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def clear_cache():
+    """Empties the app's cache directory as Android may do at any time."""
+    ensure_root()
+    adb(
+        "shell",
+        f"if [ -d {shlex.quote(CACHE_DIR)} ]; then "
+        f"find {shlex.quote(CACHE_DIR)} -mindepth 1 -exec rm -rf {{}} +; fi",
+    )
+    left = list_dir(CACHE_DIR)
+    assert not left, f"cache not empty after clear: {left}"
+    print("ok: emptied app cache", flush=True)
+
+
+def assert_no_download_leftovers(label):
+    media_left = list_dir(FILES_MEDIA)
+    downloads_left = list_dir(FILES_DOWNLOADS)
+    assert not media_left and not downloads_left, (
+        f"{label} left files behind: media={media_left}, downloads={downloads_left}"
+    )
+    print(f"ok: {label} leaves nothing behind in app files", flush=True)
 
 
 def saved_rows(folder):
@@ -449,6 +508,18 @@ def streams(path):
     )
 
 
+def media_duration(path):
+    """Returns duration in seconds reported by ffprobe."""
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    return float(probe.stdout.strip())
+
+
 def saved_streams(pattern, folder):
     """Waits for a saved file and returns its streams."""
     wait_for(
@@ -460,7 +531,7 @@ def saved_streams(pattern, folder):
     return streams(os.path.join(folder, "pulled"))
 
 
-def check_background_downloads(server, folder, expected):
+def check_background_downloads(server, folder, expected, kept_thumb):
     base = f"http://10.0.2.2:{server.server_port}"
     seen_ids = {row["id"] for row in saved_rows(folder)}
 
@@ -484,6 +555,7 @@ def check_background_downloads(server, folder, expected):
         lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
     )
     assert_row_matches_file(bg_row, folder)
+    assert_no_download_leftovers("background direct download")
     seen_ids.add(bg_row["id"])
     remove_saved_row(bg_row)
 
@@ -504,7 +576,14 @@ def check_background_downloads(server, folder, expected):
     assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
         "a cancelled download was saved"
     )
-    print("ok: cancelling saves nothing", flush=True)
+    wait_for(
+        "the service ends after cancel",
+        lambda: "DownloadService"
+        not in adb("shell", f"dumpsys activity services {PACKAGE}"),
+        timeout=20,
+    )
+    assert_no_download_leftovers("cancelled direct download")
+    print("ok: cancelling saves nothing and leaves nothing behind", flush=True)
 
     # Ends the entire process, foreground service included, mid-download.
     share(f"{base}/slow/smoke_clip.mp4?resume")
@@ -519,6 +598,19 @@ def check_background_downloads(server, folder, expected):
     assert not adb("shell", f"ls {SAVED}", check=False).startswith("/"), (
         "the download finished before the app was stopped"
     )
+    # Plant leftover files while stopped to verify service-start cleanup runs
+    # before recovery and never touches files/thumbnails.
+    ensure_root()
+    orphan_dir = f"{FILES_MEDIA}/orphan_job"
+    leftover_direct = f"{FILES_DOWNLOADS}/vd_leftover.tmp"
+    adb(
+        "shell",
+        f"mkdir -p {shlex.quote(orphan_dir)} && "
+        f"printf 'orphan' > {shlex.quote(orphan_dir)}/media.mp4.part && "
+        f"mkdir -p {shlex.quote(FILES_DOWNLOADS)} && "
+        f"printf 'leftover' > {shlex.quote(leftover_direct)}",
+    )
+    assert adb("shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False).strip() == "yes"
     reopen()
     wait_for(
         "the interrupted download finishes after reopen without a tap",
@@ -529,14 +621,84 @@ def check_background_downloads(server, folder, expected):
         lambda: "Saved to Downloads" in notifications(),
         timeout=20,
     )
+    assert not list_dir(orphan_dir) and adb(
+        "shell", f"test -d {shlex.quote(orphan_dir)} && echo yes", check=False
+    ).strip() != "yes", f"orphan folder survived service start: {orphan_dir}"
+    assert adb(
+        "shell", f"test -e {shlex.quote(leftover_direct)} && echo yes", check=False
+    ).strip() != "yes", f"leftover direct file survived service start: {leftover_direct}"
+    assert adb(
+        "shell", f"test -f {shlex.quote(kept_thumb)} && echo yes", check=False
+    ).strip() == "yes", f"thumbnail was deleted by cleanup: {kept_thumb}"
     resumed_row = wait_for_saved_row(
         folder,
         "the resumed download has a saved row",
         lambda row: row["id"] not in seen_ids and row["file_name"] == "smoke_clip.mp4",
     )
     assert_row_matches_file(resumed_row, folder)
+    assert_no_download_leftovers("resumed direct download")
     remove_saved_row(resumed_row)
-    print("ok: interrupted download continues by itself", flush=True)
+    print("ok: interrupted download continues and startup cleanup keeps thumbnails", flush=True)
+
+
+def check_cache_clear(server, folder, expected):
+    """Empties Android's cache mid-download for direct files and HLS."""
+    base = f"http://10.0.2.2:{server.server_port}"
+    seen_ids = {row["id"] for row in saved_rows(folder)}
+
+    # Direct download: temp file lives in files/downloads, survives cache wipe.
+    share(f"{base}/slow/smoke_clip.mp4?cache-direct")
+    tap(wait_for("a slow direct video is offered for cache clear", open_picker))
+    wait_for("direct download shows progress before cache clear", is_downloading)
+    assert any("vd_" in p for p in list_dir(FILES_DOWNLOADS)), (
+        f"direct temp file not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    )
+    assert not any("vd_" in p for p in list_dir(CACHE_DIR)), (
+        f"direct temp file unexpectedly in cache: {list_dir(CACHE_DIR)}"
+    )
+    clear_cache()
+    wait_for(
+        "direct download finishes complete after cache clear",
+        lambda: expected in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    direct_row = wait_for_saved_row(
+        folder,
+        "cache-cleared direct download has a saved row",
+        lambda r: r["id"] not in seen_ids and r["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(direct_row, folder)
+    assert_no_download_leftovers("cache-cleared direct download")
+    seen_ids.add(direct_row["id"])
+    remove_saved_row(direct_row)
+    print("ok: direct download completes intact after emptying cache", flush=True)
+
+    # HLS download: work dir & output live in files/downloads, survive cache wipe.
+    share(f"{base}/slow/hls/clip.m3u8")
+    tap(wait_for("an HLS stream is offered for cache clear", open_picker))
+    wait_for("HLS download shows progress before cache clear", is_downloading)
+    assert any(
+        "hls_" in p or "vd_hls_" in p for p in list_dir(FILES_DOWNLOADS)
+    ), f"HLS temp files not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    assert not any(
+        "hls_" in p or "vd_hls_" in p for p in list_dir(CACHE_DIR)
+    ), f"HLS temp files unexpectedly in cache: {list_dir(CACHE_DIR)}"
+    clear_cache()
+    found = saved_streams("clip*.ts", folder)
+    assert found == [("audio", "aac", None), ("video", "h264", 720)], (
+        f"wrong HLS streams after cache clear: {found}"
+    )
+    duration = media_duration(os.path.join(folder, "pulled"))
+    assert 18.0 <= duration <= 22.0, f"incomplete HLS duration: {duration}s"
+    hls_row = wait_for_saved_row(
+        folder,
+        "cache-cleared HLS download has a saved row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".ts"),
+    )
+    assert_row_matches_file(hls_row, folder)
+    assert_no_download_leftovers("cache-cleared HLS download")
+    seen_ids.add(hls_row["id"])
+    remove_saved_row(hls_row)
+    print("ok: HLS download completes intact after emptying cache", flush=True)
 
 
 def check_ytdlp(server, folder):
@@ -564,6 +726,7 @@ def check_ytdlp(server, folder):
     assert row["page_url"] == f"{base}/watch.html", f"wrong page_url: {row}"
     assert row["video_key"], f"missing video_key: {row}"
     assert_small_jpeg(row["thumbnail_path"], folder)
+    assert_no_download_leftovers("yt-dlp video download")
     seen_ids.add(row["id"])
     remove_saved_row(row)
     print("ok: picture and sound are merged and recorded", flush=True)
@@ -588,6 +751,7 @@ def check_ytdlp(server, folder):
     assert audio_row["thumbnail_path"] is None, (
         f"expected no thumbnail for audio without cover: {audio_row}"
     )
+    assert_no_download_leftovers("yt-dlp audio download")
     seen_ids.add(audio_row["id"])
     remove_saved_row(audio_row)
     print("ok: only the sound is saved and recorded without a picture", flush=True)
@@ -595,9 +759,18 @@ def check_ytdlp(server, folder):
     share(f"{base}/watchslow.html")
     tap_text("720p ·")
     wait_for("yt-dlp shows progress", is_downloading)
+    assert list_dir(FILES_MEDIA), (
+        f"yt-dlp download files not in files/media: {list_dir(FILES_MEDIA)}"
+    )
+    assert not list_dir(f"{CACHE_DIR}/media"), (
+        f"yt-dlp download files unexpectedly in cache/media: {list_dir(f'{CACHE_DIR}/media')}"
+    )
+    clear_cache()
     close_app()
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
+    duration = media_duration(os.path.join(folder, "pulled"))
+    assert 18.0 <= duration <= 22.0, f"incomplete yt-dlp duration: {duration}s"
     closed_row = wait_for_saved_row(
         folder,
         "yt-dlp download finished with app closed has a full history row",
@@ -613,8 +786,10 @@ def check_ytdlp(server, folder):
     )
     assert closed_row["video_key"], f"missing video_key: {closed_row}"
     assert_small_jpeg(closed_row["thumbnail_path"], folder)
+    assert_no_download_leftovers("cache-cleared yt-dlp download")
     remove_saved_row(closed_row)
-    print("ok: yt-dlp finishes with the app closed with full history row", flush=True)
+    print("ok: yt-dlp finishes intact after emptying cache with app closed", flush=True)
+    return closed_row["thumbnail_path"]
 
 
 def check_link(apk, link):
@@ -649,6 +824,7 @@ def main(apk):
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
         make_dash_page(folder, server.server_port)
+        make_hls_clip(folder)
 
         adb("install", "-r", apk)
         adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
@@ -736,8 +912,9 @@ def main(apk):
         remove_saved_row(renamed_row)
         remove_saved_row(first_row)
 
-        check_ytdlp(server, folder)
-        check_background_downloads(server, folder, expected)
+        kept_thumb = check_ytdlp(server, folder)
+        check_cache_clear(server, folder, expected)
+        check_background_downloads(server, folder, expected, kept_thumb)
 
         kept = adb("shell", f"cat {existing_file}", check=False)
         assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"

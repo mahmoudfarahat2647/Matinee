@@ -93,6 +93,7 @@ const String _playlistType = 'application/vnd.apple.mpegurl';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory temp;
+  late Directory files;
 
   /// The app's cookie manager is a singleton, so the tests share one store.
   final Map<String, Map<String, String>> cookies =
@@ -101,15 +102,22 @@ void main() {
   setUp(cookies.clear);
 
   setUp(() async {
-    temp = await Directory.systemTemp.createTemp('downloader_test');
+    temp = await Directory.systemTemp.createTemp('downloader_cache');
+    files = await Directory.systemTemp.createTemp('downloader_files');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.flutter.io/path_provider'),
-          (MethodCall call) async => temp.path,
+          (MethodCall call) async => switch (call.method) {
+            'getApplicationSupportDirectory' => files.path,
+            _ => temp.path,
+          },
         );
   });
 
-  tearDown(() => temp.delete(recursive: true));
+  tearDown(() {
+    temp.delete(recursive: true);
+    files.delete(recursive: true);
+  });
 
   group('DioDownloadService', () {
     Future<({String? path, String? error})> run(
@@ -147,6 +155,8 @@ void main() {
       );
 
       expect(result.error, isNull);
+      expect(result.path, startsWith('${files.path}/downloads/'));
+      expect(temp.listSync(), isEmpty);
       final Map<String, dynamic> sent =
           server.seenHeaders['https://cdn.example.com/a.mp4']!;
       expect(sent['Referer'], 'https://site.example/');
@@ -167,6 +177,7 @@ void main() {
       expect(result.path, isNull);
       expect(result.error, contains('web page'));
       expect(temp.listSync(), isEmpty);
+      expect(Directory('${files.path}/downloads').listSync(), isEmpty);
     });
   });
 
@@ -196,6 +207,7 @@ void main() {
     ).timeout(const Duration(seconds: 5));
     expect(error, 'Download failed — the connection was lost');
     expect(temp.listSync(), isEmpty);
+    expect(Directory('${files.path}/downloads').listSync(), isEmpty);
   });
 
   group('HlsDownloadService', () {
@@ -237,6 +249,8 @@ void main() {
       );
 
       expect(result.error, isNull);
+      expect(result.path, startsWith('${files.path}/downloads/'));
+      expect(temp.listSync(), isEmpty);
       expect(await File(result.path!).readAsBytes(), <int>[1, 2, 3, 4]);
     });
 
@@ -298,6 +312,7 @@ void main() {
       expect(path, isNull);
       expect(error, 'Download cancelled');
       expect(temp.listSync(), isEmpty);
+      expect(Directory('${files.path}/downloads').listSync(), isEmpty);
     });
 
     test('sends other hosts only the cookies they share with the site', () async {

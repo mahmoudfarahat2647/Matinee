@@ -8,15 +8,21 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/i_media_downloader.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/media_info.dart';
+import 'download_files_cleanup.dart';
 import 'ytdlp_args.dart';
 import 'ytdlp_error_classifier.dart';
 import 'ytdlp_process.dart';
 
 /// Downloads, merges and converts with yt-dlp and FFmpeg.
 class YtDlpDownloadService implements IMediaDownloader {
-  /// Creates a service; [cacheDir] defaults to the app's cache.
-  YtDlpDownloadService(this._process, {Future<Directory> Function()? cacheDir})
-    : _cacheDir = cacheDir ?? getTemporaryDirectory;
+  /// Creates a service; [cacheDir] defaults to the app's cache and [filesDir]
+  /// defaults to the app's own files directory.
+  YtDlpDownloadService(
+    this._process, {
+    Future<Directory> Function()? cacheDir,
+    Future<Directory> Function()? filesDir,
+  }) : _cacheDir = cacheDir ?? getTemporaryDirectory,
+       _filesDir = filesDir ?? getApplicationSupportDirectory;
 
   /// The finished file. Streams still to be merged are `media.f137.mp4`.
   static final RegExp _finishedName = RegExp(r'^media\.([A-Za-z0-9]+)$');
@@ -26,6 +32,7 @@ class YtDlpDownloadService implements IMediaDownloader {
 
   final YtDlpProcess _process;
   final Future<Directory> Function() _cacheDir;
+  final Future<Directory> Function() _filesDir;
 
   /// Number of [cancel] calls, so a download notices one made meanwhile.
   int _cancelCount = 0;
@@ -81,8 +88,19 @@ class YtDlpDownloadService implements IMediaDownloader {
 
   @override
   Future<void> discard(MediaDownloadJob job) async {
+    final Directory mediaDir = await _mediaDir();
     try {
-      await (await _folderOf(job)).delete(recursive: true);
+      await Directory('${mediaDir.path}/${job.id}').delete(recursive: true);
+    } catch (_) {
+      // Already gone, or removed with the next cleanup of old files.
+    }
+    try {
+      if (job.infoFilePath.isNotEmpty) {
+        final File info = File(job.infoFilePath);
+        if (DownloadFilesCleanup.isSameDirectory(info.parent, mediaDir)) {
+          await info.delete();
+        }
+      }
     } catch (_) {
       // Already gone, or removed with the next cleanup of old files.
     }
@@ -100,8 +118,12 @@ class YtDlpDownloadService implements IMediaDownloader {
   static const MediaExtractionException _cancelled =
       MediaExtractionException(MediaFailure.cancelled);
 
+  Future<Directory> _mediaDir() async => Directory(
+    '${(await _filesDir()).path}/${DownloadFilesCleanup.mediaDirName}',
+  );
+
   Future<Directory> _folderOf(MediaDownloadJob job) async =>
-      Directory('${(await _cacheDir()).path}/media/${job.id}');
+      Directory('${(await _mediaDir()).path}/${job.id}');
 
   /// Deletes what an interrupted run left behind and yt-dlp cannot continue.
   ///
