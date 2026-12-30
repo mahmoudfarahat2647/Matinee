@@ -237,6 +237,59 @@ jobs:
                       )
               print(f"ok: {apk} disables backup and excludes all domains via {xml_path}")
           PY
+      - name: Verify app id and name in built APK
+        run: |
+          python3 - "$ANDROID_HOME" build/app/outputs/flutter-apk/app-*-release.apk <<'PY'
+          import glob
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          sdk = sys.argv[1]
+          apks = sys.argv[2:]
+          if not apks:
+              raise SystemExit("No APKs found")
+          apkanalyzer = os.path.join(sdk, "cmdline-tools", "latest", "bin", "apkanalyzer")
+          aapt2_candidates = sorted(
+              glob.glob(os.path.join(sdk, "build-tools", "*", "aapt2")),
+              key=lambda p: tuple(int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(p)))),
+          )
+          if not aapt2_candidates:
+              raise SystemExit("aapt2 not found in ANDROID_HOME/build-tools")
+          aapt2 = aapt2_candidates[-1]
+
+          expected_id = "io.github.mahmoudfarahat2647.matinee"
+          expected_label = "Matinee"
+          expected_activity = "com.example.downloader.MainActivity"
+          expected_service = "com.example.downloader.DownloadService"
+          ns = "{http://schemas.android.com/apk/res/android}"
+
+          for apk in apks:
+              badging = subprocess.check_output([aapt2, "dump", "badging", apk], text=True)
+              pkg_match = re.search(r"^package:\s+name='([^']+)'", badging, re.MULTILINE)
+              if not pkg_match or pkg_match.group(1) != expected_id:
+                  raise SystemExit(f"{apk}: expected package {expected_id!r}, got {pkg_match.group(1) if pkg_match else None!r}")
+              label_match = re.search(r"^application-label:'([^']*)'", badging, re.MULTILINE)
+              if not label_match or label_match.group(1) != expected_label:
+                  raise SystemExit(f"{apk}: expected application-label {expected_label!r}, got {label_match.group(1) if label_match else None!r}")
+              act_match = re.search(r"^launchable-activity:\s+name='([^']+)'", badging, re.MULTILINE)
+              if not act_match or act_match.group(1) != expected_activity:
+                  raise SystemExit(f"{apk}: expected launchable-activity {expected_activity!r}, got {act_match.group(1) if act_match else None!r}")
+
+              manifest_xml = subprocess.check_output([apkanalyzer, "manifest", "print", apk], text=True)
+              root = ET.fromstring(manifest_xml)
+              if root.get("package") != expected_id:
+                  raise SystemExit(f"{apk}: manifest package={root.get('package')!r}, expected {expected_id!r}")
+              app = root.find("application")
+              if app is None or app.get(f"{ns}label") != expected_label:
+                  raise SystemExit(f"{apk}: manifest application label={app.get(f'{ns}label') if app is not None else None!r}")
+              services = {el.get(f"{ns}name") for el in app.findall("service")}
+              if expected_service not in services:
+                  raise SystemExit(f"{apk}: expected service {expected_service!r} in {sorted(services)}")
+              print(f"ok: {apk} id={expected_id} label={expected_label} activity={expected_activity}")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: downloader-apk
@@ -324,6 +377,12 @@ jobs:
         with:
           name: downloader-apk
           path: apk
+      - name: Download released v1.0.1 APK for side-by-side install check
+        run: |
+          mkdir -p old-apk
+          curl -fsSL -o old-apk/app-x86_64-release.apk \
+            https://github.com/mahmoudfarahat2647/downloader/releases/download/v1.0.1/app-x86_64-release.apk
+          echo "0b2f20148a249bb9379926399887bde7549c7d6da07ec9ea566c7605423fa285  old-apk/app-x86_64-release.apk" | sha256sum --check --strict
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -339,7 +398,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk
+          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk --old-apk old-apk/app-x86_64-release.apk
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
