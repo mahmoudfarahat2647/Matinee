@@ -127,6 +127,7 @@ void main() {
       videos.beginLink();
       expect(videos.openDirectLink(url), isTrue);
       expect(videos.shouldOpenFailedDirectDownloadAsWebPage(url), isTrue);
+      expect(videos.isWebPage(url), isFalse);
       expect(
         videos.shouldOpenFailedDirectDownloadAsWebPage(
           'https://other.example.com/a.mp4',
@@ -136,6 +137,7 @@ void main() {
 
       videos.markAsWebPage(url);
       expect(videos.shouldOpenFailedDirectDownloadAsWebPage(url), isFalse);
+      expect(videos.isWebPage(url), isTrue);
     });
 
     test('page named like a video linking to itself is withdrawn on probe', () {

@@ -198,13 +198,13 @@ class PageVideos {
     _candidateOrder.remove(key);
   }
 
+  /// Whether [url] is already known to be a web page.
+  bool isWebPage(String url) => _webPageKeys.contains(keyFor(url));
+
   /// Whether a failed direct download of [url] saying the server returned a
   /// web page should open [url] in the browser instead of reporting an error.
   bool shouldOpenFailedDirectDownloadAsWebPage(String url) {
-    final String key = keyFor(url);
-    // The background probe may already have opened the page.
-    if (_webPageKeys.contains(key)) return false;
-    return key == _openedVideoLink;
+    return !isWebPage(url) && keyFor(url) == _openedVideoLink;
   }
 
   /// Offers the known video [key] if it is not stale, unproven, or a web page.

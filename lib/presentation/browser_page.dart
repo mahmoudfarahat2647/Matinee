@@ -157,10 +157,11 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _reofferIfKnown(String url) {
     if (!mounted) return;
-    if (_pageVideos.reofferIfKnown(url)) {
-      _cancelPasteScanTimeout();
-      setState(() {});
-    }
+    final int offered = _pageVideos.count;
+    if (!_pageVideos.reofferIfKnown(url)) return;
+    _cancelPasteScanTimeout();
+    // Pages report the same video again and again.
+    if (_pageVideos.count != offered) setState(() {});
   }
 
   void _onSharedUrlReceived(String url) {
@@ -339,6 +340,8 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   bool _handleWebPageDownloadFailure(String url) {
+    // The background probe may already have opened the page.
+    if (_pageVideos.isWebPage(url)) return true;
     if (!_pageVideos.shouldOpenFailedDirectDownloadAsWebPage(url)) {
       return false;
     }
