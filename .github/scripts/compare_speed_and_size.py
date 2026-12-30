@@ -1,0 +1,1082 @@
+"""Compares launch speed, qualities-load speed, and arm64 APK size against the latest release.
+
+Subcommands:
+  check-size <arm64_apk>
+  fetch-latest --repo <owner/repo> --out-dir <dir>
+  compare --apk <x86_64_apk> --arm64-apk <arm64_apk> [--baseline-meta <release.json>] [--runs 5]
+"""
+
+import argparse
+from dataclasses import dataclass
+from decimal import Decimal
+import functools
+import glob
+import http.server
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+MAX_ARM64_BYTES = 70_000_000
+SLOWDOWN_WARN_NUMERATOR = 6  # 120% = 6/5 (exact rational boundary for +20%)
+SLOWDOWN_WARN_DENOMINATOR = 5
+MIN_RUNS = 3
+DEFAULT_RUNS = 5
+
+ARM64_ASSET_NAME = "app-arm64-v8a-release.apk"
+X86_64_ASSET_NAME = "app-x86_64-release.apk"
+
+LAUNCH_INDICATOR_TEXTS = ("Paste video URL",)
+LAUNCH_ANCHOR_TEXTS = ("Paste video URL", "Downloader settings", "Go")
+QUALITIES_INDICATOR_TEXTS = ("720p ·", "Audio only")
+SAMPLE_TITLE = "Bench clip فيديو"
+
+PIXEL_DIFF_THRESHOLD = 8.0
+UI_ROW_STEP = 2
+UI_COL_STEP = 4
+
+_USER_AGENT = "matinee-ci-compare"
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    """Metadata for the latest published GitHub release."""
+
+    tag_name: str
+    x86_64_url: str
+    x86_64_size: int | None
+    arm64_size: int | None
+
+
+@dataclass(frozen=True)
+class ApkMetadata:
+    """Package and launchable activity parsed from an APK via aapt2."""
+
+    package: str
+    activity: str
+
+
+@dataclass(frozen=True)
+class TimingResult:
+    """Measured run times (ms) and per-run polling half-interval errors (ms)."""
+
+    samples_ms: list[float]
+    poll_errors_ms: list[float]
+
+    @property
+    def median_ms(self) -> float:
+        return compute_median(self.samples_ms)
+
+    @property
+    def median_poll_error_ms(self) -> float:
+        return compute_median(self.poll_errors_ms)
+
+    @property
+    def max_poll_error_ms(self) -> float:
+        return max(self.poll_errors_ms)
+
+
+@dataclass(frozen=True)
+class ComparisonReport:
+    """Full comparison result for one CI run."""
+
+    baseline_tag: str | None
+    no_release: bool
+    launch_baseline: TimingResult | None
+    launch_current: TimingResult
+    qualities_baseline: TimingResult | None
+    qualities_current: TimingResult
+    arm64_baseline_bytes: int | None
+    arm64_current_bytes: int
+
+
+def _emit_annotation(level: str, message: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level}::{message}", flush=True)
+    else:
+        print(f"{level.upper()}: {message}", flush=True)
+
+
+def compute_median(samples: list[float]) -> float:
+    """Returns the median of a non-empty list of numbers."""
+    if not samples:
+        raise ValueError("Cannot compute median of an empty list")
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return float(ordered[mid])
+    return (float(ordered[mid - 1]) + float(ordered[mid])) / 2.0
+
+
+def check_slowdown(baseline_ms: float, current_ms: float) -> tuple[float, bool]:
+    """Returns (delta_ratio, warns_over_20_percent).
+
+    Uses exact Decimal rational math so exactly +20% does not warn.
+    """
+    if baseline_ms <= 0:
+        raise ValueError(f"baseline_ms must be positive, got {baseline_ms}")
+    if current_ms < 0:
+        raise ValueError(f"current_ms must be non-negative, got {current_ms}")
+    ratio = (current_ms - baseline_ms) / baseline_ms
+    warns = (
+        Decimal(str(current_ms)) * SLOWDOWN_WARN_DENOMINATOR
+        > Decimal(str(baseline_ms)) * SLOWDOWN_WARN_NUMERATOR
+    )
+    return ratio, warns
+
+
+def check_arm64_size(size_bytes: int, limit_bytes: int = MAX_ARM64_BYTES) -> bool:
+    """Returns True when size_bytes is at or below limit_bytes."""
+    if size_bytes < 0:
+        raise ValueError(f"size_bytes must be non-negative, got {size_bytes}")
+    return size_bytes <= limit_bytes
+
+
+def _github_headers(token: str | None = None, accept: str = "application/vnd.github+json") -> dict[str, str]:
+    headers = {
+        "Accept": accept,
+        "User-Agent": _USER_AGENT,
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_latest_release(
+    repo: str,
+    token: str | None = None,
+    urlopen=None,
+) -> ReleaseInfo | None:
+    """Fetches the latest published GitHub release for repo.
+
+    Returns None only when GitHub responds with HTTP 404 (no published release).
+    Raises RuntimeError for any API error, network failure, or missing x86_64 APK.
+    """
+    if urlopen is None:
+        urlopen = urllib.request.urlopen
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers=_github_headers(token))
+    try:
+        with urlopen(req, timeout=60) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"GitHub API error {exc.code} for {url}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Failed to query latest release at {url}: {exc}") from exc
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid JSON from {url}: {exc}") from exc
+
+    tag_name = payload.get("tag_name")
+    if not isinstance(tag_name, str) or not tag_name:
+        raise RuntimeError(f"Latest release response missing tag_name: {payload!r}")
+
+    assets = payload.get("assets")
+    if not isinstance(assets, list):
+        raise RuntimeError(f"Latest release {tag_name} response missing assets list")
+
+    by_name = {
+        a["name"]: a
+        for a in assets
+        if isinstance(a, dict) and isinstance(a.get("name"), str)
+    }
+    x86_asset = by_name.get(X86_64_ASSET_NAME)
+    if not x86_asset or not isinstance(x86_asset.get("browser_download_url"), str):
+        raise RuntimeError(
+            f"Latest release {tag_name} is missing asset {X86_64_ASSET_NAME}"
+        )
+
+    arm64_asset = by_name.get(ARM64_ASSET_NAME)
+    arm64_size = (
+        int(arm64_asset["size"])
+        if arm64_asset and isinstance(arm64_asset.get("size"), int)
+        else None
+    )
+    x86_size = (
+        int(x86_asset["size"])
+        if isinstance(x86_asset.get("size"), int)
+        else None
+    )
+    return ReleaseInfo(
+        tag_name=tag_name,
+        x86_64_url=x86_asset["browser_download_url"],
+        x86_64_size=x86_size,
+        arm64_size=arm64_size,
+    )
+
+
+def download_asset(
+    url: str,
+    dest: str,
+    expected_size: int | None = None,
+    token: str | None = None,
+    urlopen=None,
+) -> int:
+    """Downloads url atomically to dest, failing on any error or size mismatch."""
+    if urlopen is None:
+        urlopen = urllib.request.urlopen
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    use_token = token if url.startswith("https://api.github.com/") else None
+    req = urllib.request.Request(
+        url,
+        headers=_github_headers(use_token, accept="application/octet-stream"),
+    )
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".download-", dir=os.path.dirname(os.path.abspath(dest))
+    )
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            with urlopen(req, timeout=180) as resp:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    total += len(chunk)
+        if total == 0:
+            raise RuntimeError(f"Downloaded file from {url} is empty")
+        if expected_size is not None and total != expected_size:
+            raise RuntimeError(
+                f"Downloaded size mismatch for {url}: expected {expected_size} bytes, got {total}"
+            )
+        os.replace(tmp_path, dest)
+        return total
+    except urllib.error.HTTPError as exc:
+        _safe_unlink(tmp_path)
+        raise RuntimeError(f"Download failed with HTTP {exc.code} for {url}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _safe_unlink(tmp_path)
+        raise RuntimeError(f"Download failed for {url}: {exc}") from exc
+    except Exception:
+        _safe_unlink(tmp_path)
+        raise
+
+
+def _safe_unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def adb_result(*args: str, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess:
+    """Runs an adb command and returns the CompletedProcess."""
+    proc = subprocess.run(
+        ["adb", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"adb {args} failed ({proc.returncode}): {proc.stdout}{proc.stderr}")
+    return proc
+
+
+def adb(*args: str, check: bool = True, timeout: int = 120) -> str:
+    return adb_result(*args, check=check, timeout=timeout).stdout
+
+
+def install_apk(apk_path: str, package: str, adb_result=adb_result) -> bool:
+    """Installs apk_path, uninstalling package first if keys differ or version downgrades.
+
+    Returns True if the existing package had to be uninstalled first.
+    """
+    proc = adb_result("install", "-r", apk_path, check=False)
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+    if proc.returncode == 0 and "Failure [" not in combined:
+        return False
+    if (
+        "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in combined
+        or "INSTALL_FAILED_VERSION_DOWNGRADE" in combined
+    ):
+        print(
+            f"note: reinstalling {package} cleanly after incompatible update/downgrade",
+            flush=True,
+        )
+        uninstall = adb_result("uninstall", package, check=True)
+        if uninstall.returncode != 0:
+            raise RuntimeError(
+                f"adb uninstall {package} failed: {uninstall.stdout}{uninstall.stderr}"
+            )
+        fresh = adb_result("install", apk_path, check=True)
+        fresh_out = f"{fresh.stdout or ''}\n{fresh.stderr or ''}".strip()
+        if fresh.returncode != 0 or "Failure [" in fresh_out:
+            raise RuntimeError(f"adb install {apk_path} failed: {fresh_out}")
+        return True
+    raise RuntimeError(f"adb install -r {apk_path} failed: {combined}")
+
+
+def find_aapt2() -> str:
+    """Locates the newest aapt2 binary from PATH or ANDROID_HOME."""
+    found = shutil.which("aapt2")
+    if found:
+        return found
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+    candidates = sorted(
+        glob.glob(os.path.join(sdk, "build-tools", "*", "aapt2")),
+        key=lambda p: tuple(
+            int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(p)))
+        ),
+    )
+    if not candidates:
+        raise RuntimeError(f"aapt2 not found in PATH or ANDROID_HOME={sdk!r}")
+    return candidates[-1]
+
+
+def inspect_apk(apk_path: str, aapt2: str | None = None, run=subprocess.run) -> ApkMetadata:
+    """Reads package name and launchable activity from apk_path via aapt2."""
+    tool = aapt2 or find_aapt2()
+    proc = run([tool, "dump", "badging", apk_path], capture_output=True, text=True, check=True)
+    badging = proc.stdout
+    pkg_match = re.search(r"^package:\s+name='([^']+)'", badging, re.MULTILINE)
+    if not pkg_match:
+        raise RuntimeError(f"Could not find package name in aapt2 output for {apk_path}")
+    act_match = re.search(r"^launchable-activity:\s+name='([^']+)'", badging, re.MULTILINE)
+    if not act_match:
+        raise RuntimeError(f"Could not find launchable-activity in aapt2 output for {apk_path}")
+    pkg = pkg_match.group(1)
+    act = act_match.group(1)
+    if act.startswith("."):
+        act = f"{pkg}{act}"
+    component = act if "/" in act else f"{pkg}/{act}"
+    return ApkMetadata(package=pkg, activity=component)
+
+
+def parse_screencap_raw(data: bytes) -> tuple[int, int, int]:
+    """Parses Android raw screencap header -> (width, height, header_size)."""
+    if len(data) < 16:
+        raise ValueError(f"Screencap buffer too small: {len(data)} bytes")
+    width, height, _pixel_format = struct.unpack_from("<III", data, 0)
+    if width == 0 or height == 0:
+        raise ValueError(f"Invalid screencap dimensions: {width}x{height}")
+    header_size = len(data) - (width * height * 4)
+    if header_size not in (12, 16):
+        raise ValueError(
+            f"Unexpected screencap size {len(data)} for {width}x{height} (header={header_size})"
+        )
+    return width, height, header_size
+
+
+def sample_boxes(
+    raw: bytes,
+    width: int,
+    height: int,
+    header_size: int,
+    boxes: list[tuple[int, int, int, int]],
+    row_step: int = UI_ROW_STEP,
+    col_step: int = UI_COL_STEP,
+) -> bytes:
+    """Samples RGB bytes inside the given bounding boxes for fast screen comparison."""
+    out = bytearray()
+    row_stride = width * 4
+    pixel_step = col_step * 4
+    for left, top, right, bottom in boxes:
+        x0 = max(0, min(width, left))
+        x1 = max(0, min(width, right))
+        y0 = max(0, min(height, top))
+        y1 = max(0, min(height, bottom))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        for y in range(y0, y1, row_step):
+            row_start = header_size + y * row_stride
+            offset = row_start + x0 * 4
+            end = row_start + x1 * 4
+            while offset < end:
+                out.extend(raw[offset : offset + 3])
+                offset += pixel_step
+    return bytes(out)
+
+
+def mean_abs_diff(sig_a: bytes, sig_b: bytes) -> float:
+    """Computes mean absolute difference (0..255) between two equal-length signatures."""
+    if not sig_a or len(sig_a) != len(sig_b):
+        raise ValueError(f"Incompatible signatures: {len(sig_a)} vs {len(sig_b)}")
+    total = sum(abs(a - b) for a, b in zip(sig_a, sig_b))
+    return total / len(sig_a)
+
+
+def capture_screencap_raw() -> bytes:
+    """Captures the raw uncompressed framebuffer via adb exec-out screencap."""
+    proc = subprocess.run(
+        ["adb", "exec-out", "screencap"],
+        capture_output=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"adb exec-out screencap failed ({proc.returncode})")
+    return proc.stdout
+
+
+def dump_nodes() -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Returns (label, bounds) pairs from uiautomator dump."""
+    adb("shell", "rm -f /sdcard/bench_ui.xml; uiautomator dump /sdcard/bench_ui.xml", check=False)
+    xml_text = adb("shell", "cat /sdcard/bench_ui.xml", check=False)
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    found = []
+    for node in root.iter("node"):
+        label = f"{node.get('text', '')} {node.get('content-desc', '')}".strip()
+        bounds = tuple(map(int, re.findall(r"\d+", node.get("bounds", ""))))
+        if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+            found.append((label, bounds))
+    return found
+
+
+def find_boxes(nodes: list[tuple[str, tuple[int, int, int, int]]], labels: tuple[str, ...]) -> list[tuple[int, int, int, int]]:
+    """Collects non-empty bounding boxes matching each label."""
+    boxes = []
+    for target in labels:
+        match = next((bounds for label, bounds in nodes if target in label), None)
+        if match is not None:
+            boxes.append(match)
+    return boxes
+
+
+def wait_for_ui_texts(
+    required_texts: tuple[str, ...],
+    description: str,
+    timeout: float = 120.0,
+) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Polls uiautomator dump until all required texts appear (used outside timed runs)."""
+    deadline = time.monotonic() + timeout
+    last_nodes: list[tuple[str, tuple[int, int, int, int]]] = []
+    while time.monotonic() < deadline:
+        last_nodes = dump_nodes()
+        if all(any(req in label for label, _ in last_nodes) for req in required_texts):
+            return last_nodes
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Timed out waiting for {description} ({required_texts}). On screen: {[n[0] for n in last_nodes if n[0]]}"
+    )
+
+
+def _capture_signature(boxes: list[tuple[int, int, int, int]]) -> tuple[bytes, int, int]:
+    raw = capture_screencap_raw()
+    width, height, hdr = parse_screencap_raw(raw)
+    sig = sample_boxes(raw, width, height, hdr, boxes)
+    if not sig:
+        raise RuntimeError(f"Empty pixel signature for boxes={boxes} on {width}x{height}")
+    return sig, width, height
+
+
+def _wait_until_matches(
+    ref_sig: bytes,
+    boxes: list[tuple[int, int, int, int]],
+    t_start: float,
+    timeout: float = 120.0,
+    threshold: float = PIXEL_DIFF_THRESHOLD,
+) -> tuple[float, float, float]:
+    """Polls raw screencap tightly until boxes match ref_sig.
+
+    Returns (elapsed_ms, poll_error_ms, score) where the true transition lies
+    inside [prev_before - t_start, t_after - t_start].
+    """
+    deadline = t_start + timeout
+    prev_before = t_start
+    last_score = float("inf")
+    while time.monotonic() < deadline:
+        t_before = time.monotonic()
+        raw = capture_screencap_raw()
+        t_after = time.monotonic()
+        try:
+            width, height, hdr = parse_screencap_raw(raw)
+            sig = sample_boxes(raw, width, height, hdr, boxes)
+            if len(sig) != len(ref_sig):
+                continue
+            score = mean_abs_diff(ref_sig, sig)
+            last_score = score
+        except ValueError:
+            continue
+        if score <= threshold:
+            lo = prev_before - t_start
+            hi = t_after - t_start
+            elapsed_ms = (lo + hi) * 500.0
+            error_ms = (hi - lo) * 500.0
+            return elapsed_ms, error_ms, score
+        prev_before = t_before
+    raise TimeoutError(
+        f"Timed out after {timeout}s waiting for screen match (last diff={last_score:.1f}, threshold={threshold})"
+    )
+
+
+def _wait_until_differs(
+    ref_sig: bytes,
+    boxes: list[tuple[int, int, int, int]],
+    description: str,
+    timeout: float = 20.0,
+    threshold: float = PIXEL_DIFF_THRESHOLD,
+) -> float:
+    deadline = time.monotonic() + timeout
+    last_score = 0.0
+    while time.monotonic() < deadline:
+        raw = capture_screencap_raw()
+        try:
+            width, height, hdr = parse_screencap_raw(raw)
+            sig = sample_boxes(raw, width, height, hdr, boxes)
+            if len(sig) == len(ref_sig):
+                last_score = mean_abs_diff(ref_sig, sig)
+                if last_score > threshold:
+                    return last_score
+        except ValueError:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"Reference for {description} still matched idle screen (diff={last_score:.1f} <= {threshold})"
+    )
+
+
+def _dispatch_launch(activity: str) -> None:
+    adb(
+        "shell",
+        "am start -a android.intent.action.MAIN "
+        f"-c android.intent.category.LAUNCHER -n {shlex.quote(activity)}",
+    )
+
+
+def _dispatch_share(activity: str, url: str) -> None:
+    adb(
+        "shell",
+        "am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
+        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {shlex.quote(activity)}",
+    )
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def make_dash_fixture(folder: str, port: int) -> None:
+    """Builds a short local DASH page matching the smoke test fixture structure."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-map", "0:v", "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-g", "60", "-b:v:0", "1500k", "-b:v:1", "300k",
+            "-s:v:1", "640x360", "-c:a", "aac", "-b:a", "96k",
+            "-seg_duration", "2",
+            "-adaptation_sets", "id=0,streams=v id=1,streams=a",
+            "-f", "dash", os.path.join(folder, "clip.mpd"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=1",
+            "-frames:v", "1", os.path.join(folder, "thumb.jpg"),
+        ],
+        check=True,
+    )
+    video = {
+        "@context": "https://schema.org",
+        "@type": "VideoObject",
+        "name": SAMPLE_TITLE,
+        "thumbnailUrl": f"http://10.0.2.2:{port}/thumb.jpg",
+        "uploadDate": "2026-01-01",
+        "duration": "PT4S",
+        "contentUrl": f"http://10.0.2.2:{port}/clip.mpd",
+    }
+    with open(os.path.join(folder, "watch.html"), "w", encoding="utf-8") as page:
+        page.write(
+            '<!doctype html><meta charset="utf-8"><title>bench</title>'
+            '<script type="application/ld+json">'
+            f"{json.dumps(video, ensure_ascii=False)}</script>"
+        )
+
+
+def measure_build(
+    label: str,
+    apk_path: str,
+    watch_url: str,
+    runs: int,
+    other_package: str | None = None,
+) -> tuple[TimingResult, TimingResult]:
+    """Installs apk_path, runs 1 uncounted warm-up, then runs timed launch and qualities checks."""
+    if runs < MIN_RUNS:
+        raise ValueError(f"runs must be at least {MIN_RUNS}, got {runs}")
+
+    meta = inspect_apk(apk_path)
+    print(f"\n=== Measuring {label} ({meta.package}) ===", flush=True)
+    if other_package and other_package != meta.package:
+        adb("shell", f"am force-stop {shlex.quote(other_package)}", check=False)
+
+    install_apk(apk_path, meta.package)
+    adb("shell", f"pm clear {shlex.quote(meta.package)}", check=False)
+    adb("shell", f"pm grant {shlex.quote(meta.package)} android.permission.POST_NOTIFICATIONS", check=False)
+
+    # Warm-up launch (not counted): capture usable-screen anchor boxes and reference pixels.
+    adb("shell", f"am force-stop {shlex.quote(meta.package)}")
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(1.0)
+    print(f"[{label}] warm-up launch (not counted)...", flush=True)
+    _dispatch_launch(meta.activity)
+    launch_nodes = wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{label} warm-up launch", timeout=120.0)
+    time.sleep(0.5)
+    launch_boxes = find_boxes(launch_nodes, LAUNCH_ANCHOR_TEXTS)
+    if not launch_boxes:
+        raise RuntimeError(f"No launch anchor boxes found for {label}: {launch_nodes}")
+    launch_ref, _, _ = _capture_signature(launch_boxes)
+
+    # Verify Home screen does not match the usable-screen reference.
+    adb("shell", "input keyevent KEYCODE_HOME")
+    home_diff = _wait_until_differs(launch_ref, launch_boxes, f"{label} launch home screen")
+    print(f"[{label}] launch reference ready ({len(launch_boxes)} box(es), home diff={home_diff:.1f})", flush=True)
+
+    # Warm-up share (not counted): unpacks yt-dlp and captures quality-row reference pixels.
+    print(f"[{label}] warm-up share -> qualities (unpacks yt-dlp, not counted)...", flush=True)
+    _dispatch_share(meta.activity, watch_url)
+    qual_nodes = wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{label} warm-up qualities", timeout=180.0)
+    time.sleep(0.5)
+    qual_boxes = find_boxes(qual_nodes, QUALITIES_INDICATOR_TEXTS)
+    if len(qual_boxes) != len(QUALITIES_INDICATOR_TEXTS):
+        raise RuntimeError(f"Missing quality anchor boxes for {label}: {qual_nodes}")
+    qual_ref, _, _ = _capture_signature(qual_boxes)
+
+    # Dismiss sheet and verify closed state does not match qualities reference.
+    adb("shell", "input keyevent KEYCODE_BACK")
+    closed_diff = _wait_until_differs(qual_ref, qual_boxes, f"{label} qualities dismissed screen")
+    print(f"[{label}] qualities reference ready ({len(qual_boxes)} box(es), dismissed diff={closed_diff:.1f})", flush=True)
+
+    # Timed launch runs (cold start after yt-dlp warm-up).
+    launch_samples: list[float] = []
+    launch_errors: list[float] = []
+    for i in range(1, runs + 1):
+        adb("shell", f"am force-stop {shlex.quote(meta.package)}")
+        adb("shell", "input keyevent KEYCODE_HOME")
+        time.sleep(0.8)
+        _wait_until_differs(launch_ref, launch_boxes, f"{label} pre-launch #{i}")
+        t_start = time.monotonic()
+        _dispatch_launch(meta.activity)
+        elapsed_ms, err_ms, score = _wait_until_matches(launch_ref, launch_boxes, t_start, timeout=90.0)
+        # Confirm outside the timer that the real accessibility node is present.
+        wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{label} launch #{i} confirm", timeout=15.0)
+        launch_samples.append(elapsed_ms)
+        launch_errors.append(err_ms)
+        print(
+            f"[{label}] launch {i}/{runs}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
+            flush=True,
+        )
+
+    # Timed share -> qualities runs (app process warm in background, sheet closed).
+    qual_samples: list[float] = []
+    qual_errors: list[float] = []
+    for i in range(1, runs + 1):
+        adb("shell", "input keyevent KEYCODE_HOME")
+        time.sleep(0.8)
+        pid = adb("shell", f"pidof {shlex.quote(meta.package)}", check=False).strip()
+        if not pid:
+            raise RuntimeError(f"[{label}] app process died before qualities run #{i}")
+        _wait_until_differs(qual_ref, qual_boxes, f"{label} pre-share #{i}")
+        t_start = time.monotonic()
+        _dispatch_share(meta.activity, watch_url)
+        elapsed_ms, err_ms, score = _wait_until_matches(qual_ref, qual_boxes, t_start, timeout=120.0)
+        wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{label} qualities #{i} confirm", timeout=15.0)
+        qual_samples.append(elapsed_ms)
+        qual_errors.append(err_ms)
+        print(
+            f"[{label}] qualities {i}/{runs}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
+            flush=True,
+        )
+        adb("shell", "input keyevent KEYCODE_BACK")
+        _wait_until_differs(qual_ref, qual_boxes, f"{label} post-share #{i}")
+
+    return (
+        TimingResult(samples_ms=launch_samples, poll_errors_ms=launch_errors),
+        TimingResult(samples_ms=qual_samples, poll_errors_ms=qual_errors),
+    )
+
+
+def evaluate_report(report: ComparisonReport) -> tuple[int, list[str], list[str]]:
+    """Evaluates warnings (>20% slower) and errors (arm64 > 70,000,000 bytes)."""
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    if not check_arm64_size(report.arm64_current_bytes):
+        errors.append(
+            f"arm64 APK size {report.arm64_current_bytes:,} bytes exceeds the "
+            f"{MAX_ARM64_BYTES:,} byte limit."
+        )
+
+    if not report.no_release:
+        pairs = [
+            ("App launch to usable screen", report.launch_baseline, report.launch_current),
+            ("Share link to qualities visible", report.qualities_baseline, report.qualities_current),
+        ]
+        for metric_name, base, curr in pairs:
+            if base is None:
+                continue
+            ratio, warns = check_slowdown(base.median_ms, curr.median_ms)
+            if warns:
+                warnings.append(
+                    f"{metric_name} is {ratio * 100:.1f}% slower than {report.baseline_tag} "
+                    f"({curr.median_ms / 1000:.2f} s vs {base.median_ms / 1000:.2f} s; warning only)."
+                )
+
+    exit_code = 1 if errors else 0
+    return exit_code, warnings, errors
+
+
+def _fmt_sec(ms: float) -> str:
+    return f"{ms / 1000:.2f} s"
+
+
+def _fmt_diff_time(base_ms: float, curr_ms: float) -> str:
+    diff_ms = curr_ms - base_ms
+    ratio = diff_ms / base_ms
+    sign = "+" if diff_ms >= 0 else ""
+    return f"{sign}{diff_ms / 1000:.2f} s ({sign}{ratio * 100:.1f}%)"
+
+
+def _fmt_diff_size(base_bytes: int, curr_bytes: int) -> str:
+    diff = curr_bytes - base_bytes
+    sign = "+" if diff >= 0 else ""
+    ratio = (diff / base_bytes) * 100 if base_bytes > 0 else 0.0
+    return f"{sign}{diff:,} B ({sign}{ratio:.1f}%)"
+
+
+def format_summary_markdown(
+    report: ComparisonReport,
+    warnings: list[str],
+    errors: list[str],
+) -> str:
+    """Formats the Markdown job summary table."""
+    lines = ["## Speed and size comparison", ""]
+    if report.no_release:
+        lines.append(
+            "No published release yet to compare with — showing this build alone."
+        )
+        baseline_header = "Latest release"
+    else:
+        baseline_header = f"Latest release ({report.baseline_tag})"
+    lines.append("")
+    lines.append(
+        f"| Metric | {baseline_header} | This build | Difference | Poll error (median) | Status |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- |")
+
+    def add_time_row(name: str, base: TimingResult | None, curr: TimingResult) -> None:
+        curr_cell = _fmt_sec(curr.median_ms)
+        err_cell = f"±{_fmt_sec(curr.median_poll_error_ms)}"
+        if base is None:
+            lines.append(f"| {name} | — | {curr_cell} | — | {err_cell} | OK |")
+            return
+        base_cell = _fmt_sec(base.median_ms)
+        diff_cell = _fmt_diff_time(base.median_ms, curr.median_ms)
+        _, warns = check_slowdown(base.median_ms, curr.median_ms)
+        status = "Warning (>20% slower)" if warns else "OK"
+        lines.append(
+            f"| {name} | {base_cell} | {curr_cell} | {diff_cell} | {err_cell} | {status} |"
+        )
+
+    add_time_row("App launch to usable screen", report.launch_baseline, report.launch_current)
+    add_time_row(
+        "Share link to qualities visible",
+        report.qualities_baseline,
+        report.qualities_current,
+    )
+
+    size_ok = check_arm64_size(report.arm64_current_bytes)
+    size_curr = f"{report.arm64_current_bytes:,} B ({report.arm64_current_bytes / 1_000_000:.2f} MB)"
+    if report.arm64_baseline_bytes is None:
+        size_base = "—"
+        size_diff = "—"
+    else:
+        size_base = f"{report.arm64_baseline_bytes:,} B ({report.arm64_baseline_bytes / 1_000_000:.2f} MB)"
+        size_diff = _fmt_diff_size(report.arm64_baseline_bytes, report.arm64_current_bytes)
+    size_status = "OK" if size_ok else f"Fail (>{MAX_ARM64_BYTES:,} B)"
+    lines.append(
+        f"| arm64 APK size (limit {MAX_ARM64_BYTES / 1_000_000:.0f} MB) | {size_base} | {size_curr} | {size_diff} | — | {size_status} |"
+    )
+
+    lines.append("")
+    lines.append(
+        f"Measured on the same emulator: 1 uncounted warm-up per build (unpacks yt-dlp), "
+        f"then median of {len(report.launch_current.samples_ms)} runs. "
+        "Slowdown over 20% warns only; arm64 APK over 70,000,000 bytes fails."
+    )
+    lines.append("")
+    lines.append("All runs (seconds):")
+    if report.launch_baseline:
+        lines.append(
+            "- Release launch: "
+            + ", ".join(_fmt_sec(s) for s in report.launch_baseline.samples_ms)
+        )
+    lines.append(
+        "- This build launch: "
+        + ", ".join(_fmt_sec(s) for s in report.launch_current.samples_ms)
+    )
+    if report.qualities_baseline:
+        lines.append(
+            "- Release qualities: "
+            + ", ".join(_fmt_sec(s) for s in report.qualities_baseline.samples_ms)
+        )
+    lines.append(
+        "- This build qualities: "
+        + ", ".join(_fmt_sec(s) for s in report.qualities_current.samples_ms)
+    )
+
+    if warnings:
+        lines.append("")
+        for msg in warnings:
+            lines.append(f"- **Warning:** {msg}")
+    if errors:
+        lines.append("")
+        for msg in errors:
+            lines.append(f"- **Error:** {msg}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _report_to_dict(report: ComparisonReport, warnings: list[str], errors: list[str]) -> dict:
+    def timing_dict(t: TimingResult | None) -> dict | None:
+        if t is None:
+            return None
+        return {
+            "median_ms": t.median_ms,
+            "samples_ms": t.samples_ms,
+            "poll_errors_ms": t.poll_errors_ms,
+            "median_poll_error_ms": t.median_poll_error_ms,
+            "max_poll_error_ms": t.max_poll_error_ms,
+        }
+
+    return {
+        "baseline_tag": report.baseline_tag,
+        "no_release": report.no_release,
+        "launch_baseline": timing_dict(report.launch_baseline),
+        "launch_current": timing_dict(report.launch_current),
+        "qualities_baseline": timing_dict(report.qualities_baseline),
+        "qualities_current": timing_dict(report.qualities_current),
+        "arm64_baseline_bytes": report.arm64_baseline_bytes,
+        "arm64_current_bytes": report.arm64_current_bytes,
+        "max_arm64_bytes": MAX_ARM64_BYTES,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
+def _cmd_check_size(arm64_apk: str) -> int:
+    if not os.path.isfile(arm64_apk):
+        _emit_annotation("error", f"arm64 APK not found: {arm64_apk}")
+        return 1
+    size = os.path.getsize(arm64_apk)
+    if check_arm64_size(size):
+        print(
+            f"ok: {arm64_apk} is {size:,} bytes ({size / 1_000_000:.2f} MB), "
+            f"within {MAX_ARM64_BYTES:,} byte limit",
+            flush=True,
+        )
+        return 0
+    _emit_annotation(
+        "error",
+        f"arm64 APK size {size:,} bytes exceeds the {MAX_ARM64_BYTES:,} byte limit.",
+    )
+    return 1
+
+
+def _cmd_fetch_latest(repo: str, out_dir: str) -> int:
+    os.makedirs(out_dir, exist_ok=True)
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
+    meta_path = os.path.join(out_dir, "release.json")
+    try:
+        info = fetch_latest_release(repo, token=token)
+    except RuntimeError as exc:
+        _emit_annotation("error", str(exc))
+        return 1
+
+    if info is None:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"no_release": True}, f, indent=2)
+        print(f"note: no published release found for {repo}", flush=True)
+        return 0
+
+    apk_path = os.path.join(out_dir, X86_64_ASSET_NAME)
+    try:
+        downloaded = download_asset(
+            info.x86_64_url,
+            apk_path,
+            expected_size=info.x86_64_size,
+            token=token,
+        )
+    except RuntimeError as exc:
+        _emit_annotation("error", str(exc))
+        return 1
+
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "no_release": False,
+                "tag_name": info.tag_name,
+                "x86_64_apk": apk_path,
+                "x86_64_size": downloaded,
+                "arm64_size": info.arm64_size,
+            },
+            f,
+            indent=2,
+        )
+    print(
+        f"ok: downloaded {info.tag_name} {X86_64_ASSET_NAME} ({downloaded:,} bytes)",
+        flush=True,
+    )
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    if args.runs < MIN_RUNS:
+        _emit_annotation("error", f"--runs must be at least {MIN_RUNS}, got {args.runs}")
+        return 1
+    if not os.path.isfile(args.apk):
+        _emit_annotation("error", f"x86_64 APK not found: {args.apk}")
+        return 1
+    if not os.path.isfile(args.arm64_apk):
+        _emit_annotation("error", f"arm64 APK not found: {args.arm64_apk}")
+        return 1
+
+    baseline_tag: str | None = None
+    baseline_apk: str | None = None
+    baseline_arm64_bytes: int | None = None
+    no_release = True
+
+    if args.baseline_meta:
+        with open(args.baseline_meta, encoding="utf-8") as f:
+            meta = json.load(f)
+        if not meta.get("no_release", False):
+            no_release = False
+            baseline_tag = meta["tag_name"]
+            baseline_apk = meta["x86_64_apk"]
+            baseline_arm64_bytes = meta.get("arm64_size")
+            if not baseline_apk or not os.path.isfile(baseline_apk):
+                _emit_annotation(
+                    "error",
+                    f"Baseline release APK missing: {baseline_apk!r}",
+                )
+                return 1
+
+    current_meta = inspect_apk(args.apk)
+    baseline_meta = inspect_apk(baseline_apk) if baseline_apk else None
+
+    with tempfile.TemporaryDirectory() as folder:
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            functools.partial(_QuietHandler, directory=folder),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        make_dash_fixture(folder, server.server_port)
+        watch_url = f"http://10.0.2.2:{server.server_port}/watch.html"
+
+        try:
+            launch_base: TimingResult | None = None
+            qual_base: TimingResult | None = None
+            if baseline_apk and baseline_meta:
+                launch_base, qual_base = measure_build(
+                    f"latest release ({baseline_tag})",
+                    baseline_apk,
+                    watch_url,
+                    runs=args.runs,
+                    other_package=current_meta.package,
+                )
+
+            launch_curr, qual_curr = measure_build(
+                "this build",
+                args.apk,
+                watch_url,
+                runs=args.runs,
+                other_package=baseline_meta.package if baseline_meta else None,
+            )
+        except BaseException:
+            with open("compare-screen.png", "wb") as shot:
+                subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
+            with open("compare-logcat.txt", "wb") as log:
+                subprocess.run(["adb", "logcat", "-d"], stdout=log)
+            raise
+        finally:
+            server.shutdown()
+
+    report = ComparisonReport(
+        baseline_tag=baseline_tag,
+        no_release=no_release,
+        launch_baseline=launch_base,
+        launch_current=launch_curr,
+        qualities_baseline=qual_base,
+        qualities_current=qual_curr,
+        arm64_baseline_bytes=baseline_arm64_bytes,
+        arm64_current_bytes=os.path.getsize(args.arm64_apk),
+    )
+    exit_code, warnings, errors = evaluate_report(report)
+    summary_md = format_summary_markdown(report, warnings, errors)
+    print("\n" + summary_md, flush=True)
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(summary_md)
+    if args.summary_out:
+        with open(args.summary_out, "w", encoding="utf-8") as f:
+            f.write(summary_md)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(_report_to_dict(report, warnings, errors), f, indent=2)
+
+    for msg in warnings:
+        _emit_annotation("warning", msg)
+    for msg in errors:
+        _emit_annotation("error", msg)
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_size = sub.add_parser("check-size", help="Check arm64 APK against the 70,000,000 byte limit")
+    p_size.add_argument("arm64_apk")
+
+    p_fetch = sub.add_parser("fetch-latest", help="Download the latest published release APK")
+    p_fetch.add_argument("--repo", required=True)
+    p_fetch.add_argument("--out-dir", required=True)
+
+    p_cmp = sub.add_parser("compare", help="Measure and compare speed and size on an emulator")
+    p_cmp.add_argument("--apk", required=True, help="Path to this build's x86_64 APK")
+    p_cmp.add_argument("--arm64-apk", required=True, help="Path to this build's arm64 APK")
+    p_cmp.add_argument("--baseline-meta", help="Path to release.json produced by fetch-latest")
+    p_cmp.add_argument("--runs", type=int, default=DEFAULT_RUNS)
+    p_cmp.add_argument("--summary-out", help="Optional path to write Markdown summary")
+    p_cmp.add_argument("--json-out", help="Optional path to write JSON report")
+
+    args = parser.parse_args(argv)
+    if args.command == "check-size":
+        return _cmd_check_size(args.arm64_apk)
+    if args.command == "fetch-latest":
+        return _cmd_fetch_latest(args.repo, args.out_dir)
+    if args.command == "compare":
+        return _cmd_compare(args)
+    raise AssertionError(f"Unhandled command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
