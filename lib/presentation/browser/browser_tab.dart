@@ -283,8 +283,13 @@ class _BrowserTabState extends State<BrowserTab> {
       if (pageTitle != null && pageTitle.isNotEmpty) {
         title = pageTitle;
       }
-      // The title may already be that of the next page.
-      if ((await controller.getUrl())?.toString() != url) return;
+      // The title may already be that of the next site. Within a site, pages
+      // often change their own address right after loading.
+      final String? shownUrl = (await controller.getUrl())?.toString();
+      if (shownUrl == null ||
+          VideoUrlMatcher.siteHostFromUrl(shownUrl) != host) {
+        return;
+      }
     } catch (_) {}
     try {
       await store.record(

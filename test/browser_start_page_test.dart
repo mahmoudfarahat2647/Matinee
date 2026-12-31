@@ -412,6 +412,22 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('a page that changes its own address is still recorded', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.titleGate = Completer<void>();
+      platform.showPage('https://site.example/');
+      platform.finishPage('https://site.example/', title: 'Site');
+      await tester.pump();
+      platform.currentUrl = 'https://site.example/home';
+      platform.titleGate!.complete();
+      await tester.pumpAndSettle();
+      expect((await recentSites.list()).single.title, 'Site');
+      await tearDownApp(tester);
+    });
+
     for (final (String name, bool errorFirst) in <(String, bool)>[
       ('before', true),
       ('after', false),

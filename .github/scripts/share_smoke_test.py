@@ -344,7 +344,7 @@ def make_loop_clip(folder):
 # Players a page may have: `own` in the page, `loose` a sound that is not in it,
 # and `embedded` in a frame of another origin, as an embedded YouTube player is.
 # `positions` asks where each one is; one that plays moves on.
-PLAYERS_JS = """
+PLAYERS_JS = r"""
 (() => {
   const clip = CLIP;
   const players = window.smokePlayers = {};
