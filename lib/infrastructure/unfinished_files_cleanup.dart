@@ -16,10 +16,9 @@ import 'download_files_cleanup.dart';
 class UnfinishedFilesCleanup implements IUnfinishedFiles {
   /// Creates a cleanup backed by [store] and the app's files directory.
   UnfinishedFilesCleanup({
-    required IDownloadStore store,
+    required this._store,
     Future<Directory> Function()? filesDir,
-  }) : _store = store,
-       _filesDir = filesDir ?? getApplicationSupportDirectory;
+  }) : _filesDir = filesDir ?? getApplicationSupportDirectory;
 
   final IDownloadStore _store;
   final Future<Directory> Function() _filesDir;

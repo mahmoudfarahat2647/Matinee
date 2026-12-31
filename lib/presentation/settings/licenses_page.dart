@@ -21,7 +21,10 @@ class LicensesPage extends StatelessWidget {
       return;
     }
     try {
-      await InAppBrowser.openUrl(WebUri(sourceUrl));
+      final InAppBrowser browser = InAppBrowser();
+      await browser.openUrlRequest(
+        urlRequest: URLRequest(url: WebUri(sourceUrl)),
+      );
     } catch (_) {}
   }
 

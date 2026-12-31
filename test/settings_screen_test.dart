@@ -13,13 +13,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _MemorySettingsStore implements ISettingsStore {
-  _MemorySettingsStore({
-    this.quality = PreferredQuality.ask,
-    this.theme = AppTheme.dark,
-  });
-
-  PreferredQuality quality;
-  AppTheme theme;
+  PreferredQuality quality = PreferredQuality.ask;
+  AppTheme theme = AppTheme.dark;
 
   @override
   Future<PreferredQuality> getPreferredQuality() async => quality;
@@ -39,12 +34,9 @@ class _MemorySettingsStore implements ISettingsStore {
 }
 
 class _FakeUpdater implements IEngineUpdater {
-  _FakeUpdater({
-    this.versionText = '2026.12.28',
-    this.onUpdate,
-  });
+  _FakeUpdater({this.onUpdate});
 
-  String versionText;
+  String versionText = '2026.12.28';
   Future<EngineUpdate> Function()? onUpdate;
   int updateCalls = 0;
 

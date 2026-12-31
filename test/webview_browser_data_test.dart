@@ -7,7 +7,9 @@ class _FakeRecentSites implements IRecentSites {
   bool fail = false;
 
   @override
-  Future<List<RecentSite>> list() async => const <RecentSite>[];
+  Future<List<RecentSite>> list({
+    int limit = IRecentSites.defaultLimit,
+  }) async => const <RecentSite>[];
 
   @override
   Future<void> record(RecentSite site) async {}

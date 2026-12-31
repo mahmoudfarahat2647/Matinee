@@ -6,11 +6,10 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 class WebViewBrowserData implements IBrowserData {
   /// Creates a clearer backed by [recentSites] and the WebView storage.
   WebViewBrowserData({
-    required IRecentSites recentSites,
+    required this._recentSites,
     Future<void> Function()? deleteCookies,
     Future<void> Function()? deleteSiteData,
-  }) : _recentSites = recentSites,
-       _deleteCookies = deleteCookies ?? _clearCookies,
+  }) : _deleteCookies = deleteCookies ?? _clearCookies,
        _deleteSiteData = deleteSiteData ?? _clearSiteData;
 
   final IRecentSites _recentSites;
