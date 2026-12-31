@@ -80,10 +80,109 @@ void main() {
     test('falls back to ie_key for videoKey and accepts numeric id', () {
       final MediaInfo info = _parse(<String, dynamic>{
         ..._fixture('youtube'),
-        'ie_key': 'Generic',
+        'ie_key': 'Vimeo',
         'id': 42,
       })!;
-      expect(info.videoKey, 'generic 42');
+      expect(info.videoKey, 'vimeo 42');
+    });
+
+    test('generic videos on different sites with the same id differ', () {
+      Map<String, dynamic> genericOn(String site) => <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'webpage_url': 'https://$site/watch/index.html',
+        'id': 'index',
+      };
+      final String? first = _parse(genericOn('one.test'))!.videoKey;
+      final String? second = _parse(genericOn('two.test'))!.videoKey;
+      expect(first, isNotNull);
+      expect(second, isNotNull);
+      expect(first, isNot(second));
+    });
+
+    test('generic videos on one page do not share a key', () {
+      Map<String, dynamic> genericOnPage(String id, String mediaUrl) =>
+          <String, dynamic>{
+            ..._fixture('youtube'),
+            'extractor_key': 'Generic',
+            'webpage_url': 'https://site.test/page.html',
+            'id': id,
+            'url': mediaUrl,
+          };
+      final String? first = _parse(
+        genericOnPage('index', 'https://cdn.test/a.mp4?id=1'),
+      )!.videoKey;
+      final String? second = _parse(
+        genericOnPage('index', 'https://cdn.test/a.mp4?id=2'),
+      )!.videoKey;
+      expect(first, isNotNull);
+      expect(second, isNotNull);
+      expect(first, isNot(second));
+    });
+
+    test('generic keys keep the query that identifies the video', () {
+      Map<String, dynamic> genericOn(String pageUrl) => <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'webpage_url': pageUrl,
+        'id': 'index',
+      };
+      final String? first =
+          _parse(genericOn('https://site.test/index.html?id=1'))!.videoKey;
+      final String? second =
+          _parse(genericOn('https://site.test/index.html?id=2'))!.videoKey;
+      expect(first, isNotNull);
+      expect(second, isNotNull);
+      expect(first, isNot(second));
+    });
+
+    test('the same generic link gets the same key every time', () {
+      Map<String, dynamic> generic() => <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'webpage_url': 'https://site.test/index.html?id=1',
+        'id': 'index',
+      };
+      final String? first = _parse(generic())!.videoKey;
+      final String? second = _parse(generic())!.videoKey;
+      expect(first, isNotNull);
+      expect(first, second);
+    });
+
+    test('rotated media signatures do not change a generic key', () {
+      Map<String, dynamic> generic(String mediaUrl) => <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'webpage_url': 'https://site.test/page.html',
+        'id': 'index',
+        'url': mediaUrl,
+      };
+      final String? first = _parse(
+        generic(
+          'https://cdn.test/a.mp4?id=1&expires=100&sig=old&token=one',
+        ),
+      )!.videoKey;
+      final String? second = _parse(
+        generic(
+          'https://cdn.test/a.mp4?id=1&x-amz-date=now&expires=200'
+          '&signature=new&token=two',
+        ),
+      )!.videoKey;
+      final String? third = _parse(
+        generic('https://cdn.test/a.mp4?id=1#t=10'),
+      )!.videoKey;
+      expect(first, isNotNull);
+      expect(first, second);
+      expect(first, third);
+    });
+
+    test('a generic video without a page address has no key', () {
+      final Map<String, dynamic> entry = <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'id': 'index',
+      }..remove('webpage_url')..remove('original_url');
+      expect(_parse(entry)!.videoKey, isNull);
     });
 
     test('leaves videoKey null when extractor or id is missing', () {

@@ -68,7 +68,8 @@ class MediaInfo {
   /// Available qualities, best first; never empty.
   final List<MediaOption> options;
 
-  /// Video identity from the engine (lowercased extractor key + video id).
+  /// Video identity from the engine (lowercased extractor key + video id, or
+  /// the page address for generic sites).
   final String? videoKey;
 
   /// Address of a preview picture.
