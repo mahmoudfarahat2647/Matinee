@@ -469,6 +469,7 @@ class PartsTest(unittest.TestCase):
         "check_cache_clear",
         "check_background_downloads",
         "check_update_install",
+        "check_preferred_quality",
         "assert_both_installed",
     )
 
@@ -530,6 +531,13 @@ class PartsTest(unittest.TestCase):
     def test_the_update_runs_after_the_thumbnail_it_must_keep(self):
         ran = self._run("downloads")
         self.assertLess(ran.index("check_ytdlp"), ran.index("check_update_install"))
+
+    def test_nothing_that_needs_a_question_runs_after_good_is_remembered(self):
+        for part in ("downloads", None):
+            ran = self._run(part)
+            self.assertEqual(
+                ran[-2:], ["check_preferred_quality", "assert_both_installed"], part
+            )
 
     def test_the_workflow_runs_every_part(self):
         path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")
@@ -598,6 +606,13 @@ class OpenPickerTest(unittest.TestCase):
         for label in ("1 video", "3 videos", "Download video"):
             button = (label, (248, 568, 304, 624), True)
             self.assertEqual(self.open_from(button), (button, self.SHEET[0]), label)
+
+    def test_answers_the_question_about_a_shared_video_link(self):
+        # The size shows when the server has told it by then.
+        for label in ("Original", "Original\n8.0 MB"):
+            choice = (label, (16, 200, 304, 260), True)
+            list_button = ("1 video", (248, 568, 304, 624), True)
+            self.assertEqual(self.open_from(list_button, choice), (None, choice), label)
 
     def test_waits_while_the_button_is_hidden_or_missing(self):
         for label in ("1 video", "Download video"):

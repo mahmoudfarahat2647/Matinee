@@ -617,6 +617,25 @@ class AlternatingRunsTest(unittest.TestCase):
         self.assertIn(f"metric: [{', '.join(cmp_tool.METRICS)}]", workflow)
         self.assertIn("--metric ${{ matrix.metric }}", workflow)
 
+    def test_match_qualities_screen_supports_new_and_legacy(self):
+        new_nodes = [
+            ("Good", (0, 0, 100, 40)),
+            ("Sound", (0, 50, 100, 90)),
+        ]
+        legacy_nodes = [
+            ("720p · MP4", (0, 0, 100, 40)),
+            ("Audio only · M4A", (0, 50, 100, 90)),
+        ]
+        self.assertEqual(
+            cmp_tool.match_qualities_screen(new_nodes),
+            cmp_tool.QUALITIES_INDICATOR_TEXTS,
+        )
+        self.assertEqual(
+            cmp_tool.match_qualities_screen(legacy_nodes),
+            cmp_tool.LEGACY_QUALITIES_INDICATOR_TEXTS,
+        )
+        self.assertIsNone(cmp_tool.match_qualities_screen([("Other", (0, 0, 10, 10))]))
+
 
 class ScreencapHelpersTest(unittest.TestCase):
     def test_parse_screencap_supports_12_and_16_byte_headers(self):

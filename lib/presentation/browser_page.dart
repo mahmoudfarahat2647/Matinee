@@ -4,6 +4,7 @@ import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/existing_download_check.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
@@ -11,8 +12,11 @@ import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_saved_files.dart';
+import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
+import 'package:downloader/domain/preferred_quality.dart';
+import 'package:downloader/domain/quality_choices.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
@@ -21,12 +25,13 @@ import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
 import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
+import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
 import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
 import 'package:downloader/presentation/widgets/link_input_bar.dart';
 import 'package:downloader/presentation/widgets/link_notice_banner.dart';
 import 'package:downloader/presentation/widgets/matinee_top_bar.dart';
-import 'package:downloader/presentation/widgets/media_options_sheet.dart';
+import 'package:downloader/presentation/widgets/quality_screen.dart';
 import 'package:downloader/presentation/widgets/video_picker_tile.dart';
 import 'package:flutter/material.dart';
 
@@ -48,6 +53,7 @@ class BrowserPage extends StatefulWidget {
     required this.receiveShareGateway,
     this.downloadStore,
     this.savedFiles,
+    this.settingsStore,
     this.engineUpdater,
     this.mediaExtractor,
     this.recentSites,
@@ -71,6 +77,9 @@ class BrowserPage extends StatefulWidget {
 
   /// Opens saved files in another app on Android 7–14.
   final ISavedFiles? savedFiles;
+
+  /// Persists preferred quality and theme settings.
+  final ISettingsStore? settingsStore;
 
   /// Reports and updates yt-dlp; null hides the downloader settings.
   final IEngineUpdater? engineUpdater;
@@ -118,8 +127,12 @@ class _BrowserPageState extends State<BrowserPage> {
   /// State of the last opened page link, shown as a banner.
   LinkNotice? _linkNotice;
 
-  /// Whether the qualities of a link are on screen.
+  /// Whether the qualities of a link, or `Already downloaded`, are on screen.
   bool _optionsOpen = false;
+
+  /// Incremented whenever a link is opened or left, so that a late answer about
+  /// an earlier one does not cover the screen.
+  int _linkGeneration = 0;
 
   Timer? _pasteScanTimeout;
 
@@ -242,9 +255,7 @@ class _BrowserPageState extends State<BrowserPage> {
     _browserCtrl.clearFallbacks();
     _cancelPasteScanTimeout();
     if (_pageVideos.openDirectLink(url)) {
-      widget.detector.addManualUrl(url);
-      _reofferIfKnown(url);
-      _showMessage('Video link ready — tap the download button');
+      unawaited(_openDirectLink(url));
       return;
     }
     unawaited(_linkCards.openPageLink(url));
@@ -252,40 +263,290 @@ class _BrowserPageState extends State<BrowserPage> {
 
   /// Forgets the link opened last, along with anything shown about it.
   void _leaveLink() {
+    _linkGeneration++;
     _linkCards.cancelActiveRead();
-    if (_optionsOpen) Navigator.of(context).pop();
+    _closeOptions();
     if (_linkNotice != null) setState(() => _linkNotice = null);
   }
 
+  void _closeOptions() {
+    if (!_optionsOpen) return;
+    _optionsOpen = false;
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  Future<PreferredQuality> _readPreferredQuality() async {
+    final ISettingsStore? store = widget.settingsStore;
+    if (store == null) return PreferredQuality.ask;
+    try {
+      return await store.getPreferredQuality();
+    } catch (_) {
+      return PreferredQuality.ask;
+    }
+  }
+
+  Future<void> _openDirectLink(String url) async {
+    final int generation = _linkGeneration;
+    widget.detector.addManualUrl(url);
+    _reofferIfKnown(url);
+    final PreferredQuality preferred = await _readPreferredQuality();
+    if (!mounted || generation != _linkGeneration) return;
+    // The background probe may have opened it as a page meanwhile.
+    if (_pageVideos.isWebPage(url)) return;
+    final DownloadRequest req = _directRequestFor(url);
+    if (shouldAskForDirectLink(preferred)) {
+      _optionsOpen = true;
+      final bool? confirmed = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) => QualityScreen.direct(
+            title: req.title ?? req.suggestedFileName,
+            url: req.url,
+            sizeBytes: req.contentLength,
+          ),
+        ),
+      );
+      _optionsOpen = false;
+      if (!mounted || confirmed != true) return;
+    }
+    await _downloadUnlessExisting(
+      generation: generation,
+      videoKey: VideoUrlMatcher.normalizeForDedup(req.url),
+      option: null,
+      title: req.title ?? req.suggestedFileName,
+      download: () => unawaited(
+        _downloads.startDownload(
+          req,
+          pageUrl: _pageVideos.pageUrlFor(req.url),
+        ),
+      ),
+    );
+  }
+
+  DownloadRequest _directRequestFor(String url) {
+    final String key = PageVideos.keyFor(url);
+    for (final DownloadRequest req in _pageVideos.offered) {
+      if (PageVideos.keyFor(req.url) == key) return req;
+    }
+    return DownloadRequest(
+      url: url,
+      suggestedFileName: VideoUrlMatcher.suggestFileName(url),
+      detectedAt: DateTime.now(),
+    );
+  }
+
   Future<void> _showOptions(List<MediaInfo> videos) async {
+    if (videos.isEmpty || !mounted) return;
+    final int generation = _linkGeneration;
+    final MediaInfo video = videos.first;
+    final PreferredQuality preferred = await _readPreferredQuality();
+    if (!mounted || generation != _linkGeneration) return;
+
+    MediaOption? option = pickPreferredOption(video.options, preferred);
+    if (option == null) {
+      _optionsOpen = true;
+      final QualitySelection? selection =
+          await Navigator.of(context).push<QualitySelection>(
+        MaterialPageRoute<QualitySelection>(
+          builder: (_) => QualityScreen(video: video),
+        ),
+      );
+      _optionsOpen = false;
+      if (!mounted || selection == null) return;
+      option = selection.option;
+
+      final QualityChoice? remembered = selection.remembered;
+      if (remembered != null) {
+        final bool saved = await _savePreferredQuality(remembered.preferred);
+        if (!mounted) return;
+        if (saved) _showMessage(remembered.confirmationMessage);
+      }
+    }
+    final MediaOption chosen = option;
+    await _downloadUnlessExisting(
+      generation: generation,
+      videoKey: video.videoKey,
+      option: chosen,
+      title: video.title,
+      download: () => _enqueueMedia(video, chosen),
+    );
+  }
+
+  /// Returns whether [quality] was stored.
+  Future<bool> _savePreferredQuality(PreferredQuality quality) async {
+    final ISettingsStore? store = widget.settingsStore;
+    if (store == null) return false;
+    try {
+      await store.setPreferredQuality(quality);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Runs [download], unless the same video is saved or on its way already.
+  ///
+  /// [generation] is the [_linkGeneration] of the link the video came from.
+  Future<void> _downloadUnlessExisting({
+    required int generation,
+    required String? videoKey,
+    required MediaOption? option,
+    required String title,
+    required VoidCallback download,
+  }) async {
+    final ExistingDownloadMatch match = await _checkExisting(
+      videoKey: videoKey,
+      option: option,
+    );
+    if (!mounted) return;
+    switch (match.kind) {
+      case ExistingDownloadKind.none:
+        download();
+      case ExistingDownloadKind.alreadyDownloading:
+        _showMessage('Already downloading');
+      case ExistingDownloadKind.alreadyDownloaded:
+        if (generation != _linkGeneration) return;
+        await _showAlreadyDownloaded(
+          match.record!,
+          title: title,
+          onDownloadAgain: download,
+        );
+    }
+  }
+
+  void _enqueueMedia(MediaInfo video, MediaOption option) {
+    unawaited(
+      _downloads.enqueue(
+        MediaDownloadJob(
+          id: DownloadController.newJobId(),
+          title: video.title,
+          pageUrl: video.pageUrl,
+          infoFilePath: video.infoFilePath,
+          formatSelector: option.formatSelector,
+          kind: option.kind,
+          videoKey: video.videoKey,
+          thumbnailUrl: video.thumbnailUrl,
+          durationMs: video.duration?.inMilliseconds,
+          qualityLabel: option.quality,
+        ),
+      ),
+    );
+  }
+
+  Future<ExistingDownloadMatch> _checkExisting({
+    required String? videoKey,
+    required MediaOption? option,
+  }) async {
+    final IDownloadStore? store = widget.downloadStore;
+    if (store == null || videoKey == null || videoKey.trim().isEmpty) {
+      return const ExistingDownloadMatch.none();
+    }
+    List<DownloadRecord> records;
+    try {
+      records = await store.listByState(const <DownloadState>{
+        DownloadState.waiting,
+        DownloadState.running,
+        DownloadState.saved,
+      });
+    } catch (_) {
+      return const ExistingDownloadMatch.none();
+    }
+    final List<String> uris = records
+        .where(
+          (DownloadRecord r) =>
+              r.state == DownloadState.saved && r.videoKey == videoKey,
+        )
+        .map((DownloadRecord r) => r.fileUri)
+        .whereType<String>()
+        .where((String uri) => uri.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    Map<String, SavedFileCheck> checks = const <String, SavedFileCheck>{};
+    final ISavedFiles? savedFiles = widget.savedFiles;
+    if (savedFiles != null && uris.isNotEmpty) {
+      try {
+        checks = await savedFiles.checkAll(uris);
+      } catch (_) {}
+    }
+    return checkExistingDownload(
+      records: records,
+      videoKey: videoKey,
+      option: option,
+      fileExists: (DownloadRecord record) {
+        final String? uri = record.fileUri;
+        if (uri == null || uri.isEmpty) return false;
+        final SavedFileCheck? check = checks[uri];
+        if (check == null) return true;
+        return check.status != SavedFileStatus.missing;
+      },
+    );
+  }
+
+  Future<void> _showAlreadyDownloaded(
+    DownloadRecord record, {
+    required String title,
+    required VoidCallback onDownloadAgain,
+  }) async {
+    if (!mounted) return;
+    final TextTheme texts = Theme.of(context).textTheme;
     _optionsOpen = true;
     await showModalBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
-      builder: (BuildContext sheetContext) => MediaOptionsSheet(
-        videos: videos,
-        onSelected: (MediaInfo video, MediaOption option) {
-          Navigator.of(sheetContext).pop();
-          unawaited(
-            _downloads.enqueue(
-              MediaDownloadJob(
-                id: DownloadController.newJobId(),
-                title: video.title,
-                pageUrl: video.pageUrl,
-                infoFilePath: video.infoFilePath,
-                formatSelector: option.formatSelector,
-                kind: option.kind,
-                videoKey: video.videoKey,
-                thumbnailUrl: video.thumbnailUrl,
-                durationMs: video.duration?.inMilliseconds,
-                qualityLabel: option.quality,
+      builder: (BuildContext sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text('Already downloaded', style: texts.titleLarge),
+              const SizedBox(height: 8),
+              VideoTitleText(
+                title,
+                maxLines: 2,
+                style: texts.bodyMedium,
               ),
-            ),
-          );
-        },
+              const SizedBox(height: 20),
+              FilledButton(
+                onPressed: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_playRecord(record));
+                },
+                child: const Text('Play'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton(
+                onPressed: () {
+                  Navigator.of(sheetContext).pop();
+                  onDownloadAgain();
+                },
+                child: const Text('Download again'),
+              ),
+            ],
+          ),
+        ),
       ),
     );
     _optionsOpen = false;
+  }
+
+  Future<void> _playRecord(DownloadRecord record) async {
+    final OpenFileResult? result = await widget.savedFiles?.open(
+      record.fileUri ?? '',
+      fileName: record.fileName,
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case OpenFileResult.opened:
+        return;
+      case OpenFileResult.noApp:
+        _showMessage('No app on this phone can play this file.');
+      case OpenFileResult.missing:
+        // Marks its card too.
+        _linkCards.refresh();
+        _showMessage('File missing');
+      case OpenFileResult.failed:
+        _showMessage('Couldn’t open this file.');
+    }
   }
 
   bool _handleWebPageDownloadFailure(String jobId, String url) {
@@ -320,6 +581,7 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   void _openPage(String url) {
+    _closeOptions();
     _pageVideos.setPageUrl(url);
     _pageVideos.awaitPage();
     _selectTab(1);
@@ -416,6 +678,10 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _showCandidates() {
     if (_pageVideos.isEmpty) return;
+    // On Videos the list holds the link that was handed to the app, so it is
+    // checked like that link. Browser videos just download.
+    final bool fromOpenedLink = _tabIndex == 0;
+    final int generation = _linkGeneration;
     unawaited(
       showModalBottomSheet<void>(
         context: context,
@@ -516,10 +782,25 @@ class _BrowserPageState extends State<BrowserPage> {
                             request: req,
                             onDownload: () {
                               Navigator.of(sheetContext).pop();
-                              unawaited(
+                              void download() => unawaited(
                                 _downloads.startDownload(
                                   req,
                                   pageUrl: _pageVideos.pageUrlFor(req.url),
+                                ),
+                              );
+                              if (!fromOpenedLink) {
+                                download();
+                                return;
+                              }
+                              unawaited(
+                                _downloadUnlessExisting(
+                                  generation: generation,
+                                  videoKey: VideoUrlMatcher.normalizeForDedup(
+                                    req.url,
+                                  ),
+                                  option: null,
+                                  title: req.title ?? req.suggestedFileName,
+                                  download: download,
                                 ),
                               );
                             },

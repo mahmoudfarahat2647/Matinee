@@ -234,12 +234,21 @@ def assert_single_instance():
 
 
 def open_picker():
-    """Opens the list of videos and returns its first Save button."""
+    """Opens the list of videos and returns its first Save button.
+
+    From 1.2 on, a shared video link opens a question with one choice instead;
+    returns that choice.
+    """
+    all_nodes = nodes()
+    # The size follows the name when the server has told it by then.
+    original = next((n for n in all_nodes if n[0].split("\n")[0] == "Original"), None)
+    if original is not None and original[1][0] < original[1][2]:
+        return original
     # v1.1.0, which check_release_update starts from, names it "Download video".
     button = next(
         (
             n
-            for n in nodes()
+            for n in all_nodes
             if re.fullmatch(r"\d+ videos?|Download video", n[0])
         ),
         None,
@@ -717,6 +726,16 @@ def tap_text(text, timeout=90):
     tap(node)
 
 
+def scroll_down():
+    """Scrolls the list on screen towards its end."""
+    left, top, right, bottom = wait_for("the screen can be read", nodes)[0][1]
+    x, height = (left + right) // 2, bottom - top
+    adb(
+        "shell",
+        f"input swipe {x} {top + height * 7 // 10} {x} {top + height * 3 // 10} 300",
+    )
+
+
 def tap_cancel():
     """Taps Cancel in the open notification shade, unfolding what hides it."""
     screen = nodes()
@@ -964,7 +983,8 @@ def check_ytdlp(server, folder):
 
     share(f"{base}/watch.html")
     wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
-    tap_text("720p ·")
+    wait_for("quality screen offers Good and Sound", lambda: on_screen("Good") and on_screen("Sound"))
+    tap_text("Good")
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
     row = wait_for_saved_row(
@@ -988,7 +1008,7 @@ def check_ytdlp(server, folder):
     print("ok: picture and sound are merged and recorded", flush=True)
 
     share(f"{base}/watch.html")
-    tap_text("Audio only")
+    tap_text("Sound")
     found = saved_streams("Smoke*.m4a", folder)
     assert found == [("audio", "aac", None)], f"wrong streams: {found}"
     audio_row = wait_for_saved_row(
@@ -1013,7 +1033,7 @@ def check_ytdlp(server, folder):
     print("ok: only the sound is saved and recorded without a picture", flush=True)
 
     share(f"{base}/watchslow.html")
-    tap_text("720p ·")
+    tap_text("Good")
     wait_for("yt-dlp shows progress", is_downloading)
     assert list_dir(FILES_MEDIA), (
         f"yt-dlp download files not in files/media: {list_dir(FILES_MEDIA)}"
@@ -1049,17 +1069,71 @@ def check_ytdlp(server, folder):
     return closed_row["thumbnail_path"]
 
 
+def check_preferred_quality(server, folder):
+    """Remembers Good, after which shared links are not asked about.
+
+    Runs last: the other checks answer the question that this one turns off.
+    """
+    url = f"http://10.0.2.2:{server.server_port}/watch.html"
+    seen_ids = {row["id"] for row in saved_rows(folder)}
+
+    def saved_in_good(how):
+        found = saved_streams("Smoke*.mp4", folder)
+        assert found == [("audio", "aac", None), ("video", "h264", 720)], (
+            f"wrong streams {how}: {found}"
+        )
+        # The picture comes last; until then the service still needs the file.
+        row = wait_for_saved_row(
+            folder,
+            f"a video {how} has a full history row",
+            lambda r: r["id"] not in seen_ids and r["thumbnail_path"],
+        )
+        assert row["quality_label"] == "720p", f"wrong quality {how}: {row}"
+        seen_ids.add(row["id"])
+        return row
+
+    share(url)
+    wait_for("the quality screen is shown", lambda: on_screen("Good"))
+    scroll_down()
+    tap_text("Always use what I pick")
+    tap_text("Good")
+    row = saved_in_good("picked with Always use what I pick")
+
+    share(url)
+    wait_for(
+        "a video that is already saved says so",
+        lambda: on_screen("Already downloaded") and on_screen("Download again"),
+    )
+    assert not is_downloading(), "a video that is already saved is downloaded again"
+    adb("shell", "input keyevent KEYCODE_BACK")
+
+    # Without its file it downloads again. Nothing is tapped, so nothing was asked.
+    remove_saved_row(row)
+    share(url)
+    remove_saved_row(saved_in_good("shared with Good preferred"))
+    print("ok: with Good a shared link saves 720p without a question", flush=True)
+
+
 def check_link(apk, link):
     adb("install", "-r", apk)
     adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
     share(link)
     wait_for(
         "yt-dlp is done with the link",
-        lambda: on_screen("Audio only") or on_screen("Dismiss message")
+        lambda: on_screen("Sound") or on_screen("Dismiss message")
         or on_screen("Scanning page"),
         timeout=240,
     )
     print(f"on screen: {[n[0] for n in nodes() if n[0]]}", flush=True)
+    if not on_screen("360p ·"):
+        # The names cover only some qualities; the others are behind this button.
+        scroll_down()
+        tap_text("All qualities", timeout=10)
+        wait_for(
+            "360p is in the full list",
+            lambda: on_screen("360p ·") or scroll_down(),
+            timeout=30,
+        )
     tap_text("360p ·", timeout=10)
     wait_for(
         "the video is saved",
@@ -1551,7 +1625,7 @@ def check_engine_prepare(server):
     )
     wait_for(
         "link shared during prepare shows qualities",
-        lambda: on_screen("720p ·"),
+        lambda: on_screen("Good"),
         timeout=30,
     )
     adb("shell", "input keyevent KEYCODE_BACK")
@@ -1993,6 +2067,7 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
                 check_update_install(
                     server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
                 )
+            check_preferred_quality(server, folder)
 
         kept = adb("shell", f"cat {existing_file}", check=False)
         assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"

@@ -376,7 +376,9 @@ void main() {
 
       expect(extractor.urls, <String>['https://example.com/watch/1']);
       expect(find.text('Clip title'), findsOneWidget);
-      expect(find.text('720p · MP4 · 12.0 MB'), findsOneWidget);
+      expect(find.text('Good'), findsOneWidget);
+      expect(find.text('720p. Fine for most videos.'), findsOneWidget);
+      expect(find.text('12.0 MB'), findsOneWidget);
       expect(platform.created, isFalse);
       await tearDownHome(tester);
     });
@@ -444,6 +446,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(extractor.urls, <String>['https://example.com/watch/4']);
       expect(find.text('Clip title'), findsOneWidget);
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
       expect(find.text('Save your first video.'), findsOneWidget);
       await tearDownHome(tester);
     });

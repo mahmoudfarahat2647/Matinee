@@ -257,7 +257,9 @@ void main() {
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
       expect(platform.created, isFalse);
-      await downloadFirst(tester);
+      expect(find.text('Original'), findsOneWidget);
+      await tester.tap(find.text('Original'));
+      await tester.pumpAndSettle();
 
       expect(
         downloader.requests.single.url,
@@ -309,12 +311,14 @@ void main() {
       await pumpPage(tester);
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
-      await downloadFirst(tester);
+      await tester.tap(find.text('Original'));
+      await tester.pumpAndSettle();
 
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 1.0);
-      await downloadFirst(tester);
+      expect(find.text('Original'), findsOneWidget);
+      await tester.tap(find.text('Original'));
+      await tester.pumpAndSettle();
 
       expect(downloader.requests, hasLength(2));
       await tearDownPage(tester);
@@ -438,7 +442,8 @@ void main() {
       await shareLink(tester, url);
       await tester.pumpAndSettle();
       downloader.error = 'The server returned a web page instead of the video';
-      await downloadFirst(tester);
+      await tester.tap(find.text('Original'));
+      await tester.pumpAndSettle();
       expect(platform.created, isTrue);
       platform.completeCreation();
       await tester.pump();
@@ -502,9 +507,13 @@ void main() {
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await platform.request('https://cdn.example.com/first.mp4');
       await tester.pumpAndSettle();
+
+      expect(find.text('Original'), findsOneWidget);
+      expect(find.text('https://cdn.example.com/movie.mp4'), findsOneWidget);
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.download));
       await tester.pumpAndSettle();
-
       expect(find.text('Videos found (1)'), findsOneWidget);
       await tearDownPage(tester);
     });
@@ -631,9 +640,7 @@ void main() {
       storage.gate = Completer<void>();
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
-      await tester.tap(find.byIcon(Icons.download));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save').first);
+      await tester.tap(find.text('Original'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
 
@@ -780,10 +787,7 @@ void main() {
       );
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
-      await downloadFirst(tester);
-      ScaffoldMessenger.of(
-        tester.element(find.byType(BrowserPage)),
-      ).removeCurrentSnackBar();
+      await tester.tap(find.text('Original'));
       await tester.pumpAndSettle();
       expect(
         find.text('Download failed: Storage permission denied'),

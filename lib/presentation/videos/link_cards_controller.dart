@@ -162,6 +162,9 @@ class LinkCardsController extends ChangeNotifier {
     unawaited(_deleteRow(activeId, DownloadState.reading));
   }
 
+  /// Has Videos read its rows and check its files again.
+  void refresh() => _bump();
+
   /// Notifies the controller that download running state changed.
   void onDownloadsChanged() {
     if (_waitingForDownload && !isDownloadRunning()) {
@@ -235,7 +238,6 @@ class LinkCardsController extends ChangeNotifier {
   /// Removes the failed card of a download that needs none after all.
   Future<void> removeFailed(String id) async {
     await _deleteRow(id, DownloadState.failed);
-    _bump();
   }
 
   /// Removes a reading or failed card from the store and cancels any active work.
@@ -249,7 +251,6 @@ class LinkCardsController extends ChangeNotifier {
     }
     _localCards.remove(record.id);
     await _deleteRow(record.id, record.state);
-    _bump();
   }
 
   /// Updates the video engine for [record], waiting if a download is running,
@@ -341,7 +342,6 @@ class LinkCardsController extends ChangeNotifier {
     if (_activeReadId != id) {
       // Cancelled or replaced while its row was being stored.
       await _deleteRow(id, DownloadState.reading);
-      _bump();
       return;
     }
     _localCards[id] = DownloadRecord(
@@ -366,8 +366,9 @@ class LinkCardsController extends ChangeNotifier {
         if (_activeReadId == id) _activeReadId = null;
         _localCards.remove(id);
         _bump();
-        await _deleteRow(id, DownloadState.reading);
+        // Handed over before any wait: a link opened meanwhile is newer.
         onVideos(videos);
+        await _deleteRow(id, DownloadState.reading);
       case ReadLinkFailed(:final MediaFailure failure):
         if (_activeReadId == id) _activeReadId = null;
         if (failure == MediaFailure.cancelled) {
@@ -427,12 +428,13 @@ class LinkCardsController extends ChangeNotifier {
     _updateMessage = null;
   }
 
+  /// Deletes a row, then has the rows read again: an answer from before the
+  /// deletion would leave its card on screen.
   Future<void> _deleteRow(String id, DownloadState expectedState) async {
-    final IDownloadStore? s = store;
-    if (s == null) return;
     try {
-      await s.deleteIfState(jobId: id, expectedState: expectedState);
+      await store?.deleteIfState(jobId: id, expectedState: expectedState);
     } catch (_) {}
+    _bump();
   }
 
   void _bump() {

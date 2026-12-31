@@ -157,6 +157,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         recentSites: widget.recentSites,
         downloadStore: widget.downloadStore,
         savedFiles: widget.savedFiles,
+        settingsStore: widget.settingsStore,
         engineUpdater: widget.engineUpdater,
         mediaExtractor: widget.mediaExtractor,
       ),
