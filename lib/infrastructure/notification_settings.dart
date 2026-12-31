@@ -1,5 +1,6 @@
 import 'package:downloader/domain/i_notification_settings.dart';
 import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 /// Reads and opens Matinee's notification settings through Android.
 class ChannelNotificationSettings implements INotificationSettings {
@@ -13,8 +14,7 @@ class ChannelNotificationSettings implements INotificationSettings {
   @override
   Future<bool> areEnabled() async {
     try {
-      return await _channel.invokeMethod<bool>('areNotificationsEnabled') ??
-          false;
+      return await Permission.notification.isGranted;
     } catch (_) {
       return false;
     }

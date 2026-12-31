@@ -1,6 +1,5 @@
 package com.example.downloader
 
-import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -10,7 +9,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
-/** Reads and opens Matinee's notification settings for the Settings screen. */
+/** Opens Matinee's notification settings in Android for the Settings screen. */
 class SettingsChannel(context: Context, messenger: BinaryMessenger) :
     MethodChannel.MethodCallHandler {
 
@@ -30,11 +29,6 @@ class SettingsChannel(context: Context, messenger: BinaryMessenger) :
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "areNotificationsEnabled" -> {
-                val manager =
-                    appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                result.success(manager.areNotificationsEnabled())
-            }
             "openNotificationSettings" -> openNotificationSettings(result)
             else -> result.notImplemented()
         }

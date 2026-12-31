@@ -5,6 +5,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 /// Shows the source code link and the third-party licenses.
 class LicensesPage extends StatelessWidget {
+  /// Creates the page; [openUrl] opens the link instead of the in-app browser.
   const LicensesPage({super.key, this.openUrl});
 
   /// Replaces opening the link in the in-app browser for tests.

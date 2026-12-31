@@ -136,15 +136,19 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: MatineeTheme.dark(),
-        home: SettingsScreen(
-          settingsStore: store,
-          engineUpdater: updater ?? _FakeUpdater(),
-          unfinishedFiles: unfinished ?? _FakeUnfinishedFiles(0),
-          browserData: browserData ?? _FakeBrowserData(),
-          notificationSettings: notifications ?? _FakeNotificationSettings(),
-          onThemeChanged: onThemeChanged,
-          onBrowserDataCleared: onBrowserDataCleared,
-          busyRetryDelay: busyRetryDelay,
+        home: Builder(
+          builder: (BuildContext context) => SettingsScreen(
+            settingsStore: store,
+            engineUpdater: updater ?? _FakeUpdater(),
+            unfinishedFiles: unfinished ?? _FakeUnfinishedFiles(0),
+            browserData: browserData ?? _FakeBrowserData(),
+            notificationSettings: notifications ?? _FakeNotificationSettings(),
+            onThemeChanged: onThemeChanged,
+            onBrowserDataCleared: onBrowserDataCleared,
+            onMessage: (String message) => ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(message))),
+            busyRetryDelay: busyRetryDelay,
+          ),
         ),
       ),
     );

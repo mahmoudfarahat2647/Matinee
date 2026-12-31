@@ -18,15 +18,12 @@ class WebViewBrowserData implements IBrowserData {
 
   @override
   Future<void> clear() async {
-    try {
-      await _recentSites.clear();
-    } catch (_) {}
-    try {
-      await _deleteCookies();
-    } catch (_) {}
-    try {
-      await _deleteSiteData();
-    } catch (_) {}
+    // Every step runs, even after one that failed.
+    await Future.wait<void>(<Future<void>>[
+      _recentSites.clear(),
+      _deleteCookies(),
+      _deleteSiteData(),
+    ]);
   }
 
   static Future<void> _clearCookies() async {

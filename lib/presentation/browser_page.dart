@@ -153,6 +153,9 @@ class _BrowserPageState extends State<BrowserPage> {
   /// an earlier one does not cover the screen.
   int _linkGeneration = 0;
 
+  /// Whether Settings is on screen, maybe with a page or a question over it.
+  bool _settingsOpen = false;
+
   Timer? _pasteScanTimeout;
 
   /// Retry offers that were neither taken nor swiped away.
@@ -253,6 +256,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _onSharedUrlReceived(String url) {
     if (!mounted) return;
+    _closeSettings();
     _selectTab(0);
     final String? link = VideoUrlMatcher.extractFirstUrl(url);
     if (link == null || link.isEmpty) {
@@ -841,7 +845,15 @@ class _BrowserPageState extends State<BrowserPage> {
   // Build
   // ---------------------------------------------------------------------------
 
+  /// Leaves Settings and whatever is over it, which would hide a shared link.
+  void _closeSettings() {
+    if (!_settingsOpen) return;
+    _closeOptions();
+    Navigator.of(context).popUntil((Route<dynamic> route) => route.isFirst);
+  }
+
   Future<void> _openSettings() async {
+    _settingsOpen = true;
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => SettingsScreen(
@@ -852,9 +864,12 @@ class _BrowserPageState extends State<BrowserPage> {
           notificationSettings: widget.notificationSettings,
           onThemeChanged: widget.onThemeChanged,
           onBrowserDataCleared: _browserCtrl.refreshRecentSites,
+          onMessage: _showMessage,
+          isDownloadRunning: () => _downloads.current != null,
         ),
       ),
     );
+    _settingsOpen = false;
   }
 
   @override

@@ -7,12 +7,14 @@ import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_unfinished_files.dart';
 import 'package:downloader/domain/preferred_quality.dart';
 import 'package:downloader/domain/saved_video_format.dart';
-import 'package:downloader/presentation/settings/licenses_page.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
 import 'package:flutter/material.dart';
 
+import 'licenses_page.dart';
+
 /// Settings for downloads, look, cleanup, updates and about.
 class SettingsScreen extends StatefulWidget {
+  /// Creates the screen; a setting without its service cannot be used.
   const SettingsScreen({
     super.key,
     this.settingsStore,
@@ -22,20 +24,38 @@ class SettingsScreen extends StatefulWidget {
     this.notificationSettings,
     this.onThemeChanged,
     this.onBrowserDataCleared,
+    this.onMessage,
+    this.isDownloadRunning,
     this.busyRetryDelay = const Duration(seconds: 2),
   });
 
+  /// Keeps the preferred quality and the theme.
   final ISettingsStore? settingsStore;
+
+  /// Checks for a newer video engine and installs it.
   final IEngineUpdater? engineUpdater;
+
+  /// Measures and clears what failed downloads left.
   final IUnfinishedFiles? unfinishedFiles;
+
+  /// Clears what the in-app browser keeps.
   final IBrowserData? browserData;
+
+  /// Reads and opens Android's notification settings.
   final INotificationSettings? notificationSettings;
 
   /// Called after a new theme is saved so the app can apply it at once.
   final ValueChanged<AppTheme>? onThemeChanged;
 
-  /// Called after browser data was cleared so the Browser tab can refresh.
+  /// Called after browser data, or a part of it, was cleared so the Browser tab
+  /// can refresh.
   final VoidCallback? onBrowserDataCleared;
+
+  /// Shows a short message without losing a Retry offer that is on screen.
+  final ValueChanged<String>? onMessage;
+
+  /// Whether a download is using the video engine right now.
+  final bool Function()? isDownloadRunning;
 
   /// Wait before asking a busy video engine to update again.
   final Duration busyRetryDelay;
@@ -46,8 +66,9 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
-  PreferredQuality _quality = PreferredQuality.ask;
-  AppTheme _theme = AppTheme.dark;
+  /// Null until the stored choice is known or another one is made.
+  PreferredQuality? _quality;
+  AppTheme? _theme;
 
   String? _version;
   bool _versionFailed = false;
@@ -60,7 +81,8 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _unfinishedLoaded = false;
   bool _clearingUnfinished = false;
 
-  bool _notificationsEnabled = false;
+  /// Null until Android has answered.
+  bool? _notificationsEnabled;
   bool _clearingBrowserData = false;
 
   @override
@@ -87,19 +109,19 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   Future<void> _loadSettings() async {
     final ISettingsStore? store = widget.settingsStore;
-    if (store == null) return;
     PreferredQuality quality = PreferredQuality.ask;
     AppTheme theme = AppTheme.dark;
     try {
-      quality = await store.getPreferredQuality();
+      quality = await store?.getPreferredQuality() ?? quality;
     } catch (_) {}
     try {
-      theme = await store.getTheme();
+      theme = await store?.getTheme() ?? theme;
     } catch (_) {}
     if (!mounted) return;
+    // A choice made meanwhile is newer than what was read.
     setState(() {
-      _quality = quality;
-      _theme = theme;
+      _quality ??= quality;
+      _theme ??= theme;
     });
   }
 
@@ -177,8 +199,12 @@ class _SettingsScreenState extends State<SettingsScreen>
         }
         return;
       } on EngineBusyException {
-        if (!mounted || generation != _updateGeneration) return;
-        await Future<void>.delayed(widget.busyRetryDelay);
+        // Every try downloads the new engine before it hears that the old one
+        // is in use, so a running download is waited for.
+        do {
+          await Future<void>.delayed(widget.busyRetryDelay);
+          if (!mounted || generation != _updateGeneration) return;
+        } while (widget.isDownloadRunning?.call() ?? false);
       } catch (_) {
         if (!mounted || generation != _updateGeneration) return;
         setState(() {
@@ -211,26 +237,23 @@ class _SettingsScreenState extends State<SettingsScreen>
   Future<void> _clearUnfinished() async {
     final IUnfinishedFiles? files = widget.unfinishedFiles;
     if (files == null || _clearingUnfinished || _unfinishedBytes <= 0) return;
-    final int cleared = _unfinishedBytes;
     setState(() => _clearingUnfinished = true);
+    int before = _unfinishedBytes;
+    int remaining = before;
     try {
+      // A download may have failed since the screen was opened.
+      remaining = before = await files.sizeBytes();
       await files.clear();
-    } catch (_) {
-      if (mounted) setState(() => _clearingUnfinished = false);
-      return;
-    }
-    int remaining = 0;
-    try {
       remaining = await files.sizeBytes();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
       _clearingUnfinished = false;
       _unfinishedBytes = remaining;
-      _unfinishedLoaded = true;
     });
-    final String? size = _formatSize(cleared);
-    if (size != null) _showSnack('$size cleared');
+    final int cleared = before - remaining;
+    if (cleared <= 0) return;
+    widget.onMessage?.call('${_formatSize(cleared)} cleared');
   }
 
   Future<void> _loadNotifications() async {
@@ -277,28 +300,21 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
     if (!mounted || confirmed != true) return;
     setState(() => _clearingBrowserData = true);
+    bool cleared = true;
     try {
       await widget.browserData!.clear();
     } catch (_) {
-      if (mounted) setState(() => _clearingBrowserData = false);
-      return;
+      cleared = false;
     }
     if (!mounted) return;
     setState(() => _clearingBrowserData = false);
     widget.onBrowserDataCleared?.call();
-    _showSnack('Browser data cleared');
+    if (cleared) widget.onMessage?.call('Browser data cleared');
   }
 
-  void _showSnack(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..clearSnackBars()
-      ..showSnackBar(SnackBar(content: Text(message)));
-  }
-
-  static String? _formatSize(int bytes) {
-    final String? formatted = SavedVideoFormat.formatFileSize(bytes);
-    if (formatted == null) return null;
+  static String _formatSize(int bytes) {
+    final String formatted =
+        SavedVideoFormat.formatFileSize(bytes) ?? '$bytes B';
     for (final String unit in const <String>['MB', 'GB']) {
       final String suffix = '.0 $unit';
       if (formatted.endsWith(suffix)) {
@@ -308,26 +324,21 @@ class _SettingsScreenState extends State<SettingsScreen>
     return formatted;
   }
 
-  static String _qualityLabel(PreferredQuality quality) => switch (quality) {
-    PreferredQuality.ask => '',
-    PreferredQuality.great => '1080p',
-    PreferredQuality.good => '720p',
-    PreferredQuality.small => '480p',
-    PreferredQuality.sound => 'Sound',
-  };
-
   String get _qualitySubtitle {
-    if (_quality == PreferredQuality.ask) {
+    final PreferredQuality? quality = _quality;
+    if (quality == null || quality == PreferredQuality.ask) {
       return 'Matinee shows the choices for every video.';
     }
-    return '${_qualityLabel(_quality)}. If a video doesn’t have it, you get the next one down.';
+    final int? height = quality.targetHeight;
+    final String label = height == null ? 'Sound' : '${height}p';
+    return '$label. If a video doesn’t have it, you get the next one down.';
   }
 
   String get _unfinishedSubtitle {
-    if (!_unfinishedLoaded) return 'Loading…';
+    // Empty while measuring; the line keeps its place.
+    if (!_unfinishedLoaded) return '';
     if (_unfinishedBytes <= 0) return 'Nothing to clear.';
-    final String size = _formatSize(_unfinishedBytes) ?? '$_unfinishedBytes B';
-    return '$size from downloads that failed';
+    return '${_formatSize(_unfinishedBytes)} from downloads that failed';
   }
 
   @override
@@ -400,14 +411,18 @@ class _SettingsScreenState extends State<SettingsScreen>
             contentPadding: const EdgeInsets.symmetric(horizontal: 20),
             title: const Text('Notifications'),
             subtitle: Text(
-              _notificationsEnabled
+              _notificationsEnabled ?? true
                   ? 'Progress, and questions that need you.'
                   : 'You won’t see progress or questions',
             ),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Text(_notificationsEnabled ? 'On' : 'Off'),
+                Text(switch (_notificationsEnabled) {
+                  null => '',
+                  true => 'On',
+                  false => 'Off',
+                }),
                 const SizedBox(width: 4),
                 Icon(
                   Icons.chevron_right,
@@ -455,7 +470,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('Matinee and video engine', style: text.bodyLarge),
+                Text('Video engine', style: text.bodyLarge),
                 const SizedBox(height: 4),
                 Text(
                   versionText,
@@ -576,7 +591,6 @@ class _SelectChip extends StatelessWidget {
             minWidth: MatineeTheme.minTapTarget,
             minHeight: MatineeTheme.minTapTarget,
           ),
-          alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: selected ? colors.primary : Colors.transparent,
@@ -585,10 +599,15 @@ class _SelectChip extends StatelessWidget {
               color: selected ? colors.primary : colors.outline,
             ),
           ),
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.labelLarge?.copyWith(
-              color: selected ? colors.onPrimary : colors.onSurface,
+          // Without the factors it would take the whole line for itself.
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                color: selected ? colors.onPrimary : colors.onSurface,
+              ),
             ),
           ),
         ),

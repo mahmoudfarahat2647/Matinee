@@ -8,6 +8,9 @@ import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_unfinished_files.dart';
 import 'download_files_cleanup.dart';
 
+/// A file or folder, and the failed download that left it.
+typedef _Leftover = ({String rowId, FileSystemEntity entity});
+
 /// Finds and removes the files left by downloads that failed.
 ///
 /// Only looks at folders named after failed jobs and the info files of failed
@@ -25,27 +28,30 @@ class UnfinishedFilesCleanup implements IUnfinishedFiles {
 
   @override
   Future<int> sizeBytes() async {
-    final List<FileSystemEntity> leftovers = await _leftovers();
+    final List<_Leftover> leftovers = await _leftovers();
     int total = 0;
-    for (final FileSystemEntity entity in leftovers) {
-      total += await _sizeOf(entity);
+    for (final _Leftover leftover in leftovers) {
+      total += await _sizeOf(leftover.entity);
     }
     return total;
   }
 
   @override
   Future<void> clear() async {
-    final List<FileSystemEntity> leftovers = await _leftovers();
-    for (final FileSystemEntity entity in leftovers) {
+    final List<_Leftover> leftovers = await _leftovers();
+    for (final _Leftover leftover in leftovers) {
       try {
-        await entity.delete(recursive: true);
+        // Retry may have started it again meanwhile; it needs its files then.
+        final DownloadRecord? row = await _store.get(leftover.rowId);
+        if (row?.state != DownloadState.failed) continue;
+        await leftover.entity.delete(recursive: true);
       } catch (_) {
         // Best effort; a later Clear tries again.
       }
     }
   }
 
-  Future<List<FileSystemEntity>> _leftovers() async {
+  Future<List<_Leftover>> _leftovers() async {
     final List<DownloadRecord> failed;
     try {
       failed = await _store.listByState(<DownloadState>{
@@ -53,7 +59,7 @@ class UnfinishedFilesCleanup implements IUnfinishedFiles {
       });
     } catch (_) {
       // Without knowing which rows failed, nothing may be measured or removed.
-      return const <FileSystemEntity>[];
+      return const <_Leftover>[];
     }
     final Directory files = await _filesDir();
     final Directory media = Directory(
@@ -62,13 +68,13 @@ class UnfinishedFilesCleanup implements IUnfinishedFiles {
     final String mediaPrefix = '${media.path}${Platform.pathSeparator}';
     final Set<String> seenFolders = <String>{};
     final Set<String> seenInfoFiles = <String>{};
-    final List<FileSystemEntity> found = <FileSystemEntity>[];
+    final List<_Leftover> found = <_Leftover>[];
     for (final DownloadRecord row in failed) {
       final DownloadJob? job = row.job;
       if (job == null) continue;
       if (seenFolders.add(row.id)) {
         final Directory folder = Directory('$mediaPrefix${row.id}');
-        if (await folder.exists()) found.add(folder);
+        if (await folder.exists()) found.add((rowId: row.id, entity: folder));
       }
       if (job is MediaDownloadJob && job.infoFilePath.isNotEmpty) {
         final File info = File(job.infoFilePath);
@@ -80,7 +86,9 @@ class UnfinishedFilesCleanup implements IUnfinishedFiles {
         } catch (_) {
           continue;
         }
-        if (seenInfoFiles.add(info.path)) found.add(info);
+        if (seenInfoFiles.add(info.path)) {
+          found.add((rowId: row.id, entity: info));
+        }
       }
     }
     return found;
