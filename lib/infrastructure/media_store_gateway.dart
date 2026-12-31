@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_storage_gateway.dart';
 
 /// Persists temp downloads into `Download/Matinee` on Android.
@@ -9,7 +10,7 @@ import 'package:downloader/domain/i_storage_gateway.dart';
 /// Both Android 10+ (MediaStore) and Android 7–9 (direct copy + media scan)
 /// run in Kotlin through the platform channel so every saved file reports its
 /// real name and size and is visible to other apps.
-class MediaStoreGateway implements IStorageGateway {
+class MediaStoreGateway implements IStorageGateway, ISavedFiles {
   static const MethodChannel _channel =
       MethodChannel('com.example.downloader/mediastore');
 
@@ -78,6 +79,34 @@ class MediaStoreGateway implements IStorageGateway {
       return path != null && path.isNotEmpty ? path : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  @override
+  Future<OpenFileResult> open(
+    String uri, {
+    String? fileName,
+    String? mimeType,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return OpenFileResult.noApp;
+    }
+    try {
+      final String? outcome = await _channel.invokeMethod<String>(
+        'openFile',
+        <String, Object?>{
+          'uri': uri,
+          'fileName': fileName,
+          'mimeType': mimeType,
+        },
+      );
+      return switch (outcome) {
+        'opened' => OpenFileResult.opened,
+        'no_app' => OpenFileResult.noApp,
+        _ => OpenFileResult.failed,
+      };
+    } catch (_) {
+      return OpenFileResult.failed;
     }
   }
 

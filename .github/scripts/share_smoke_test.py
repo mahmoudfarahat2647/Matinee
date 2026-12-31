@@ -1498,6 +1498,31 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         f"duplicate reused first URI: {renamed_row}"
     )
     print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
+
+    # Verify the Videos tab shows the saved hero with Play and Play launches
+    # Android's viewer or shows the approved message when no player exists.
+    tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
+    play_button = wait_for("Play button is shown on Home", lambda: on_screen("Play"))
+    assert on_screen("Just saved") or on_screen("Latest"), (
+        "Home hero card missing Just saved/Latest label"
+    )
+    print("ok: Videos tab shows saved video hero card with Play", flush=True)
+
+    tap(play_button)
+    def play_handled():
+        if on_screen("No app on this phone can play this file."):
+            return "no_app"
+        focus = adb("shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", check=False)
+        if PACKAGE not in focus and focus.strip():
+            return "opened"
+        return None
+
+    outcome = wait_for("Play opens another app or shows no-app message", play_handled, timeout=20)
+    print(f"ok: Play handled on Android 14 ({outcome})", flush=True)
+    if outcome == "opened":
+        adb("shell", "input keyevent KEYCODE_BACK")
+        wait_for("returned to Matinee Videos tab", lambda: on_screen("Play"), timeout=20)
+
     remove_saved_row(renamed_row)
     remove_saved_row(first_row)
 

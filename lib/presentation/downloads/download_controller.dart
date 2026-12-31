@@ -32,11 +32,23 @@ class DownloadController extends ChangeNotifier {
   final bool Function(String url) onWebPageDetected;
 
   DownloadSnapshot? _current;
+  String? _lastSavedJobId;
+  int _savedRevision = 0;
+  int _queueRevision = 0;
   StreamSubscription<DownloadSnapshot>? _subscription;
   bool _disposed = false;
 
   /// The download shown in the progress bar, if one is running.
   DownloadSnapshot? get current => _current;
+
+  /// Id of the most recent download that finished in this session.
+  String? get lastSavedJobId => _lastSavedJobId;
+
+  /// Increments each time a download finishes saving.
+  int get savedRevision => _savedRevision;
+
+  /// Increments when queued or active rows may have changed.
+  int get queueRevision => _queueRevision;
 
   /// Subscribes to queue updates, resumes unfinished downloads, and offers
   /// failures that nobody saw earlier.
@@ -80,9 +92,11 @@ class DownloadController extends ChangeNotifier {
     }
     try {
       await _queue.enqueue(job);
+      _bumpQueueRevision();
     } catch (e) {
       if (_disposed) return;
       if (_current?.jobId == job.id) _setCurrent(null);
+      _bumpQueueRevision();
       _showFailure(e is StateError ? e.message : e, job);
     }
   }
@@ -91,7 +105,16 @@ class DownloadController extends ChangeNotifier {
   void cancel() {
     final DownloadSnapshot? download = _current;
     if (download == null) return;
-    unawaited(_queue.cancel(download.jobId));
+    cancelJob(download.jobId);
+  }
+
+  /// Cancels a specific running or waiting download by [jobId].
+  void cancelJob(String jobId) {
+    unawaited(
+      _queue.cancel(jobId).whenComplete(() {
+        if (!_disposed) _bumpQueueRevision();
+      }),
+    );
   }
 
   Future<void> _restore() async {
@@ -119,11 +142,21 @@ class DownloadController extends ChangeNotifier {
   void _onDownloadChanged(DownloadSnapshot snapshot) {
     if (_disposed) return;
     if (!snapshot.phase.isFinal) {
+      final bool waitingChanged = _current?.waiting != snapshot.waiting ||
+          _current?.jobId != snapshot.jobId;
+      if (waitingChanged) _queueRevision++;
       _setCurrent(snapshot);
       return;
     }
+    _queueRevision++;
+    if (snapshot.phase == DownloadPhase.done) {
+      _lastSavedJobId = snapshot.jobId;
+      _savedRevision++;
+    }
     if (_current?.jobId == snapshot.jobId) {
       _setCurrent(null);
+    } else if (!_disposed) {
+      notifyListeners();
     }
     final DownloadJob? job = snapshot.job;
     switch (snapshot.phase) {
@@ -143,6 +176,11 @@ class DownloadController extends ChangeNotifier {
 
   void _showFailure(Object? reason, DownloadJob? job) =>
       onRetryOffer('Download failed: $reason', job);
+
+  void _bumpQueueRevision() {
+    _queueRevision++;
+    if (!_disposed) notifyListeners();
+  }
 
   void _setCurrent(DownloadSnapshot? value) {
     _current = value;

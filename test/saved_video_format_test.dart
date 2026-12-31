@@ -1,0 +1,116 @@
+import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
+import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/saved_video_format.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+DownloadRecord _record(
+  String id, {
+  int position = 1,
+  int? finishedAtMs,
+  int? durationMs,
+  String? qualityLabel,
+  int? sizeBytes,
+  String? fileName,
+  String? fileUri,
+}) => DownloadRecord(
+  id: id,
+  state: DownloadState.saved,
+  position: position,
+  title: 'Video $id',
+  job: DirectDownloadJob(
+    id: id,
+    request: DownloadRequest(url: 'https://example.com/$id.mp4'),
+  ),
+  finishedAtMs: finishedAtMs,
+  durationMs: durationMs,
+  qualityLabel: qualityLabel,
+  sizeBytes: sizeBytes,
+  fileName: fileName,
+  fileUri: fileUri,
+);
+
+void main() {
+  group('SavedVideoFormat.containsArabic', () {
+    test('detects Arabic text and ignores Latin text', () {
+      expect(SavedVideoFormat.containsArabic('فيديو تجربة'), isTrue);
+      expect(SavedVideoFormat.containsArabic('Flutter شرح'), isTrue);
+      expect(SavedVideoFormat.containsArabic('Smoke clip 1080p'), isFalse);
+      expect(SavedVideoFormat.containsArabic(''), isFalse);
+    });
+  });
+
+  group('SavedVideoFormat.formatDuration', () {
+    test('formats minutes/seconds and hours/minutes/seconds', () {
+      expect(SavedVideoFormat.formatDuration(null), isNull);
+      expect(SavedVideoFormat.formatDuration(0), isNull);
+      expect(SavedVideoFormat.formatDuration(500), isNull);
+      expect(SavedVideoFormat.formatDuration(65000), '1:05');
+      expect(SavedVideoFormat.formatDuration(760000), '12:40');
+      expect(SavedVideoFormat.formatDuration(3725000), '1:02:05');
+    });
+  });
+
+  group('SavedVideoFormat.formatFileSize', () {
+    test('formats bytes, KB, MB, and GB cleanly', () {
+      expect(SavedVideoFormat.formatFileSize(null), isNull);
+      expect(SavedVideoFormat.formatFileSize(0), isNull);
+      expect(SavedVideoFormat.formatFileSize(512), '512 B');
+      expect(SavedVideoFormat.formatFileSize(15 * 1024), '15 KB');
+      expect(SavedVideoFormat.formatFileSize(12 * 1024 * 1024), '12.0 MB');
+      expect(SavedVideoFormat.formatFileSize(402 * 1024 * 1024), '402 MB');
+      expect(SavedVideoFormat.formatFileSize(2 * 1024 * 1024 * 1024), '2.0 GB');
+    });
+  });
+
+  group('SavedVideoFormat.formatMetadata', () {
+    test('joins only available parts without dangling separators', () {
+      expect(
+        SavedVideoFormat.formatMetadata(
+          _record(
+            '1',
+            durationMs: 760000,
+            qualityLabel: '720p',
+            sizeBytes: 402 * 1024 * 1024,
+          ),
+        ),
+        '12:40 · 720p · 402 MB',
+      );
+      expect(
+        SavedVideoFormat.formatMetadata(_record('2', qualityLabel: '1080p')),
+        '1080p',
+      );
+      expect(
+        SavedVideoFormat.formatMetadata(_record('3', durationMs: 252000)),
+        '4:12',
+      );
+      expect(SavedVideoFormat.formatMetadata(_record('4')), isNull);
+    });
+  });
+
+  group('SavedVideoFormat.sortNewestFirst', () {
+    test('orders by finishedAtMs descending with position tie-breaker', () {
+      final List<DownloadRecord> sorted = SavedVideoFormat.sortNewestFirst(
+        <DownloadRecord>[
+          _record('old', position: 1, finishedAtMs: 100),
+          _record('newest', position: 2, finishedAtMs: 300),
+          _record('tie-a', position: 3, finishedAtMs: 200),
+          _record('tie-b', position: 4, finishedAtMs: 200),
+        ],
+      );
+      expect(
+        sorted.map((DownloadRecord r) => r.id).toList(),
+        <String>['newest', 'tie-b', 'tie-a', 'old'],
+      );
+    });
+  });
+
+  group('SavedVideoFormat.isAudio', () {
+    test('recognizes common audio extensions', () {
+      expect(SavedVideoFormat.isAudio(_record('1', fileName: 'song.m4a')), isTrue);
+      expect(SavedVideoFormat.isAudio(_record('2', fileUri: 'file:///a.mp3')), isTrue);
+      expect(SavedVideoFormat.isAudio(_record('3', fileName: 'clip.mp4')), isFalse);
+      expect(SavedVideoFormat.isAudio(_record('4')), isFalse);
+    });
+  });
+}

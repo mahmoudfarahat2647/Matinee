@@ -14,6 +14,7 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
     MethodChannel.MethodCallHandler {
 
     private val appContext = context.applicationContext
+    private var launchContext: Context? = context
     private val channel = MethodChannel(messenger, "com.example.downloader/mediastore")
 
     /** Copies finished downloads and builds thumbnails off the main thread. */
@@ -30,6 +31,7 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
     /** Lets a save already in progress finish, then ends the thread. */
     fun detach() {
         attached = false
+        launchContext = null
         channel.setMethodCallHandler(null)
         saveExecutor.shutdown()
     }
@@ -38,6 +40,7 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
         when (call.method) {
             "saveToDownloads" -> save(call, result)
             "saveThumbnail" -> saveThumbnail(call, result)
+            "openFile" -> openFile(call, result)
             "getSdkVersion" -> result.success(Build.VERSION.SDK_INT)
             else -> result.notImplemented()
         }
@@ -89,6 +92,24 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
                 thumbnailUrl
             )
             post { result.success(path) }
+        }
+    }
+
+    private fun openFile(call: MethodCall, result: MethodChannel.Result) {
+        val uri = call.argument<String>("uri")
+        val fileName = call.argument<String>("fileName")
+        val mimeType = call.argument<String>("mimeType")
+        if (uri.isNullOrBlank()) {
+            result.success(MediaStoreHelper.OPEN_FAILED)
+            return
+        }
+        saveExecutor.execute {
+            val intent = MediaStoreHelper.prepareOpenIntent(appContext, uri, fileName, mimeType)
+            post {
+                val target = launchContext ?: appContext
+                val outcome = MediaStoreHelper.startOpenIntent(target, intent)
+                result.success(outcome)
+            }
         }
     }
 

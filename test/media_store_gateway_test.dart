@@ -1,3 +1,4 @@
+import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/saved_file.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:flutter/foundation.dart';
@@ -175,6 +176,42 @@ void main() {
         (calls.single.arguments as Map<Object?, Object?>)['thumbnailUrl'],
         'https://cdn.example.com/cover.jpg?u=http://a',
       );
+    });
+  });
+
+  group('MediaStoreGateway.open', () {
+    test('sends openFile and maps opened, no_app, and failed outcomes',
+        () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'openFile');
+        expect(call.arguments, <String, Object?>{
+          'uri': 'content://media/external/downloads/42',
+          'fileName': 'clip.mp4',
+          'mimeType': 'video/mp4',
+        });
+        return 'opened';
+      };
+
+      final OpenFileResult opened = await MediaStoreGateway().open(
+        'content://media/external/downloads/42',
+        fileName: 'clip.mp4',
+        mimeType: 'video/mp4',
+      );
+      expect(opened, OpenFileResult.opened);
+
+      handler = (MethodCall call) => 'no_app';
+      final OpenFileResult noApp = await MediaStoreGateway().open(
+        '/storage/emulated/0/Download/Matinee/clip.mp4',
+        fileName: 'clip.mp4',
+      );
+      expect(noApp, OpenFileResult.noApp);
+
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'ERR', message: 'boom');
+      final OpenFileResult failed = await MediaStoreGateway().open(
+        'content://media/external/downloads/42',
+      );
+      expect(failed, OpenFileResult.failed);
     });
   });
 }
