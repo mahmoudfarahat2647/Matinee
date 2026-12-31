@@ -9,8 +9,11 @@ import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
+import 'package:downloader/domain/i_saved_files.dart';
+import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/domain/media_info.dart';
+import 'package:downloader/domain/preferred_quality.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser_page.dart';
 import 'package:flutter/material.dart';
@@ -94,6 +97,54 @@ class _UnusedDownloader implements IFileDownloader {
   void cancel() {}
 }
 
+class _MemorySettingsStore implements ISettingsStore {
+  PreferredQuality preferred = PreferredQuality.ask;
+  AppTheme theme = AppTheme.dark;
+
+  @override
+  Future<PreferredQuality> getPreferredQuality() async => preferred;
+
+  @override
+  Future<void> setPreferredQuality(PreferredQuality quality) async {
+    preferred = quality;
+  }
+
+  @override
+  Future<AppTheme> getTheme() async => theme;
+
+  @override
+  Future<void> setTheme(AppTheme value) async {
+    theme = value;
+  }
+}
+
+class _FakeSavedFiles implements ISavedFiles {
+  Map<String, SavedFileCheck> checks = <String, SavedFileCheck>{};
+  OpenFileResult openResult = OpenFileResult.opened;
+  final List<String> opened = <String>[];
+
+  @override
+  Future<OpenFileResult> open(String uri, {String? fileName}) async {
+    opened.add(uri);
+    return openResult;
+  }
+
+  @override
+  Future<ShareFileResult> share(String uri, {String? fileName}) async =>
+      ShareFileResult.shared;
+
+  @override
+  Future<DeleteFileResult> delete(String uri) async =>
+      DeleteFileResult.deleted;
+
+  @override
+  Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async =>
+      <String, SavedFileCheck>{
+        for (final String uri in uris)
+          uri: checks[uri] ?? const SavedFileCheck(SavedFileStatus.exists),
+      };
+}
+
 class _UnusedStorage implements IStorageGateway {
   @override
   Future<SavedFile> saveToDownloads(
@@ -112,6 +163,8 @@ void main() {
   Future<void> pumpPage(
     WidgetTester tester, {
     MemoryDownloadStore? store,
+    ISettingsStore? settingsStore,
+    ISavedFiles? savedFiles,
   }) async {
     platform = FakeWebViewPlatform();
     InAppWebViewPlatform.instance = platform;
@@ -133,6 +186,8 @@ void main() {
           downloadQueue: queue,
           receiveShareGateway: share,
           downloadStore: store,
+          savedFiles: savedFiles,
+          settingsStore: settingsStore,
           engineUpdater: updater,
           mediaExtractor: extractor,
         ),
@@ -186,8 +241,16 @@ void main() {
     expect(find.text('Reading the link…'), findsNothing);
     expect(find.text('My clip'), findsOneWidget);
     expect(find.text('3:32'), findsOneWidget);
-    expect(find.text('1080p · MP4 · 84.2 MB'), findsOneWidget);
-    expect(find.text('Audio only · M4A'), findsOneWidget);
+    expect(find.text('Great'), findsOneWidget);
+    expect(find.text('1080p. Looks sharp on a phone.'), findsOneWidget);
+    expect(find.text('84.2 MB'), findsOneWidget);
+    expect(find.text('Good'), findsNothing);
+    expect(find.text('Small'), findsNothing);
+    expect(find.text('Sound'), findsOneWidget);
+    expect(find.text('M4A. No picture.'), findsOneWidget);
+    expect(find.text('Always use what I pick'), findsOneWidget);
+    expect(find.text('Next time it saves without asking.'), findsOneWidget);
+    expect(find.text('All qualities'), findsOneWidget);
     expect(platform.loadedUrls, isEmpty);
     await tearDownPage(tester);
   });
@@ -198,7 +261,7 @@ void main() {
     await pumpPage(tester);
     await shareLink(tester, _link);
     await succeed(tester, 'clip');
-    await tester.tap(find.text('Audio only · M4A'));
+    await tester.tap(find.text('Sound'));
     await settle(tester);
 
     final MediaDownloadJob job = queue.enqueued.single as MediaDownloadJob;
@@ -211,7 +274,7 @@ void main() {
     expect(job.thumbnailUrl, 'https://i.example.com/clip.jpg');
     expect(job.durationMs, const Duration(minutes: 3, seconds: 32).inMilliseconds);
     expect(job.qualityLabel, isNull);
-    expect(find.text('Audio only · M4A'), findsNothing);
+    expect(find.text('Sound'), findsNothing);
     await tearDownPage(tester);
   });
 
@@ -563,5 +626,273 @@ void main() {
     expect(find.text('Reading the link…'), findsNothing);
     expect(platform.loadedUrls, <String>['https://example.com/x']);
     await tearDownPage(tester);
+  });
+
+  group('quality screen and preferred quality', () {
+    MediaInfo multiQualityInfo() => const MediaInfo(
+      title: 'Multi clip',
+      pageUrl: _link,
+      infoFilePath: '/cache/multi.json',
+      videoKey: 'youtube multi',
+      options: <MediaOption>[
+        MediaOption(
+          kind: MediaOptionKind.video,
+          label: '1080p60',
+          container: 'MP4',
+          formatSelector: '299+140',
+        ),
+        MediaOption(
+          kind: MediaOptionKind.video,
+          label: '1080p',
+          container: 'MP4',
+          formatSelector: '137+140',
+        ),
+        MediaOption(
+          kind: MediaOptionKind.video,
+          label: '720p',
+          container: 'MP4',
+          formatSelector: '136+140',
+        ),
+        MediaOption(
+          kind: MediaOptionKind.video,
+          label: '360p',
+          container: 'MP4',
+          formatSelector: '18',
+        ),
+        MediaOption(
+          kind: MediaOptionKind.audio,
+          label: 'Audio only',
+          container: 'M4A',
+          formatSelector: '140',
+        ),
+      ],
+    );
+
+    testWidgets(
+      'Always use what I pick starts off and saves only for named choices',
+      (WidgetTester tester) async {
+        final _MemorySettingsStore settings = _MemorySettingsStore()
+          ..preferred = PreferredQuality.ask;
+        await pumpPage(tester, settingsStore: settings);
+        await shareLink(tester, _link);
+        extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+        await settle(tester);
+
+        expect(find.text('Great'), findsOneWidget);
+        expect(find.text('Good'), findsOneWidget);
+        expect(find.text('Small'), findsNothing);
+        expect(find.text('Sound'), findsOneWidget);
+
+        final SwitchListTile toggle = tester.widget<SwitchListTile>(
+          find.byType(SwitchListTile),
+        );
+        expect(toggle.value, isFalse);
+
+        await tester.tap(find.text('Always use what I pick'));
+        await settle(tester);
+        await tester.tap(find.text('Good'));
+        await settle(tester);
+
+        expect(settings.preferred, PreferredQuality.good);
+        expect(
+          find.text('Good from now on. Change it in Settings.'),
+          findsOneWidget,
+        );
+        final MediaDownloadJob job = queue.enqueued.single as MediaDownloadJob;
+        expect(job.formatSelector, '136+140');
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'All qualities shows raw list without Always use what I pick',
+      (WidgetTester tester) async {
+        final _MemorySettingsStore settings = _MemorySettingsStore();
+        await pumpPage(tester, settingsStore: settings);
+        await shareLink(tester, _link);
+        extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+        await settle(tester);
+
+        await tester.tap(find.text('All qualities'));
+        await settle(tester);
+
+        expect(find.text('1080p60 · MP4'), findsOneWidget);
+        expect(find.text('360p · MP4'), findsOneWidget);
+        expect(find.text('Always use what I pick'), findsNothing);
+
+        await tester.tap(find.text('1080p60 · MP4'));
+        await settle(tester);
+
+        expect(settings.preferred, PreferredQuality.ask);
+        final MediaDownloadJob job = queue.enqueued.single as MediaDownloadJob;
+        expect(job.formatSelector, '299+140');
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'preferred Good downloads 720p without opening the quality screen',
+      (WidgetTester tester) async {
+        final _MemorySettingsStore settings = _MemorySettingsStore()
+          ..preferred = PreferredQuality.good;
+        await pumpPage(tester, settingsStore: settings);
+        await shareLink(tester, _link);
+        extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+        await settle(tester);
+
+        expect(find.text('Choose quality'), findsNothing);
+        final MediaDownloadJob job = queue.enqueued.single as MediaDownloadJob;
+        expect(job.formatSelector, '136+140');
+        expect(job.qualityLabel, '720p');
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'preferred Sound opens the screen when video has no sound, with toggle off',
+      (WidgetTester tester) async {
+        final _MemorySettingsStore settings = _MemorySettingsStore()
+          ..preferred = PreferredQuality.sound;
+        await pumpPage(tester, settingsStore: settings);
+        await shareLink(tester, _link);
+        extractor.answers.last.complete(<MediaInfo>[
+          const MediaInfo(
+            title: 'Silent clip',
+            pageUrl: _link,
+            infoFilePath: '/cache/silent.json',
+            videoKey: 'youtube silent',
+            options: <MediaOption>[
+              MediaOption(
+                kind: MediaOptionKind.video,
+                label: '720p',
+                container: 'MP4',
+                formatSelector: '136',
+              ),
+            ],
+          ),
+        ]);
+        await settle(tester);
+
+        expect(find.text('Choose quality'), findsOneWidget);
+        expect(find.text('Good'), findsOneWidget);
+        expect(find.text('Sound'), findsNothing);
+        final SwitchListTile toggle = tester.widget<SwitchListTile>(
+          find.byType(SwitchListTile),
+        );
+        expect(toggle.value, isFalse);
+        expect(queue.enqueued, isEmpty);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets('already downloaded shows Play and Download again', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      final _MemorySettingsStore settings = _MemorySettingsStore()
+        ..preferred = PreferredQuality.good;
+      const MediaDownloadJob existingJob = MediaDownloadJob(
+        id: 'old',
+        title: 'Multi clip',
+        pageUrl: _link,
+        infoFilePath: '/cache/old.json',
+        formatSelector: '136+140',
+        kind: MediaOptionKind.video,
+        videoKey: 'youtube multi',
+        qualityLabel: '720p',
+      );
+      await store.addWaiting(existingJob, pageUrl: _link);
+      await store.transition(
+        jobId: 'old',
+        from: DownloadState.waiting,
+        to: DownloadState.saved,
+        fileUri: 'content://media/1',
+        fileName: 'Multi clip.mp4',
+      );
+
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: settings,
+        savedFiles: savedFiles,
+      );
+      await shareLink(tester, _link);
+      extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+      await settle(tester);
+
+      expect(find.text('Already downloaded'), findsOneWidget);
+      expect(find.text('Play'), findsOneWidget);
+      expect(find.text('Download again'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+
+      await tester.tap(find.text('Play'));
+      await settle(tester);
+      expect(savedFiles.opened, <String>['content://media/1']);
+
+      await shareLink(tester, _link);
+      extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+      await settle(tester);
+      await tester.tap(find.text('Download again'));
+      await settle(tester);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
+
+    testWidgets('already downloading shows Already downloading', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      final _MemorySettingsStore settings = _MemorySettingsStore()
+        ..preferred = PreferredQuality.good;
+      const MediaDownloadJob runningJob = MediaDownloadJob(
+        id: 'run1',
+        title: 'Multi clip',
+        pageUrl: _link,
+        infoFilePath: '/cache/run.json',
+        formatSelector: '136+140',
+        kind: MediaOptionKind.video,
+        videoKey: 'youtube multi',
+        qualityLabel: '720p',
+      );
+      await store.addWaiting(runningJob, pageUrl: _link);
+      await store.transition(
+        jobId: 'run1',
+        from: DownloadState.waiting,
+        to: DownloadState.running,
+      );
+
+      await pumpPage(tester, store: store, settingsStore: settings);
+      await shareLink(tester, _link);
+      extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+      await settle(tester);
+
+      expect(find.text('Already downloading'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+      await tearDownPage(tester);
+    });
+
+    testWidgets(
+      'direct link downloads directly with Good and shows Original with Sound',
+      (WidgetTester tester) async {
+        final _MemorySettingsStore settings = _MemorySettingsStore()
+          ..preferred = PreferredQuality.good;
+        await pumpPage(tester, settingsStore: settings);
+        await shareLink(tester, 'https://cdn.example.com/direct.mp4');
+        expect(find.text('Original'), findsNothing);
+        expect(queue.enqueued, hasLength(1));
+
+        settings.preferred = PreferredQuality.sound;
+        await shareLink(tester, 'https://cdn.example.com/direct2.mp4');
+        expect(find.text('Original'), findsOneWidget);
+        expect(find.text('Always use what I pick'), findsNothing);
+        expect(queue.enqueued, hasLength(1));
+
+        await tester.tap(find.text('Original'));
+        await settle(tester);
+        expect(queue.enqueued, hasLength(2));
+        await tearDownPage(tester);
+      },
+    );
   });
 }

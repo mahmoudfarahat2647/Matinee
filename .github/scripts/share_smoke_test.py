@@ -234,12 +234,19 @@ def assert_single_instance():
 
 
 def open_picker():
-    """Opens the list of videos and returns its first Save button."""
+    """Opens the list of videos and returns its first Save button.
+
+    For a shared direct link on 1.2+, returns the Original choice directly.
+    """
+    all_nodes = nodes()
+    original = next((n for n in all_nodes if n[0] == "Original"), None)
+    if original is not None and original[1][0] < original[1][2]:
+        return original
     # v1.1.0, which check_release_update starts from, names it "Download video".
     button = next(
         (
             n
-            for n in nodes()
+            for n in all_nodes
             if re.fullmatch(r"\d+ videos?|Download video", n[0])
         ),
         None,
@@ -964,7 +971,8 @@ def check_ytdlp(server, folder):
 
     share(f"{base}/watch.html")
     wait_for("yt-dlp finds the title", lambda: on_screen(TITLE))
-    tap_text("720p ·")
+    wait_for("quality screen offers Good and Sound", lambda: on_screen("Good") and on_screen("Sound"))
+    tap_text("Good")
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
     row = wait_for_saved_row(
@@ -988,7 +996,7 @@ def check_ytdlp(server, folder):
     print("ok: picture and sound are merged and recorded", flush=True)
 
     share(f"{base}/watch.html")
-    tap_text("Audio only")
+    tap_text("Sound")
     found = saved_streams("Smoke*.m4a", folder)
     assert found == [("audio", "aac", None)], f"wrong streams: {found}"
     audio_row = wait_for_saved_row(
@@ -1012,8 +1020,27 @@ def check_ytdlp(server, folder):
     remove_saved_row(audio_row)
     print("ok: only the sound is saved and recorded without a picture", flush=True)
 
+    # Remember Good, then verify watchslow.html starts downloading without asking.
+    share(f"{base}/watch.html")
+    wait_for("quality screen offers Always use what I pick", lambda: on_screen("Always use what I pick"))
+    tap_text("Always use what I pick")
+    tap_text("Good")
+    wait_for("preferred quality download starts", is_downloading)
+    wait_for_saved_row(
+        folder,
+        "remembered Good download has a saved history row",
+        lambda r: r["id"] not in seen_ids and (r["file_name"] or "").endswith(".mp4"),
+    )
+    pref_row = next(
+        r for r in saved_rows(folder)
+        if r["id"] not in seen_ids and (r["file_name"] or "").endswith(".mp4")
+    )
+    assert pref_row["quality_label"] == "720p", f"wrong preferred quality: {pref_row}"
+    seen_ids.add(pref_row["id"])
+    remove_saved_row(pref_row)
+    print("ok: Good preferred quality saves 720p without asking", flush=True)
+
     share(f"{base}/watchslow.html")
-    tap_text("720p ·")
     wait_for("yt-dlp shows progress", is_downloading)
     assert list_dir(FILES_MEDIA), (
         f"yt-dlp download files not in files/media: {list_dir(FILES_MEDIA)}"
@@ -1046,6 +1073,28 @@ def check_ytdlp(server, folder):
     assert_no_download_leftovers("cache-cleared yt-dlp download")
     remove_saved_row(closed_row)
     print("ok: yt-dlp finishes intact after emptying cache with app closed", flush=True)
+    # Reset preferred_quality back to ask so subsequent direct-link checks see Original.
+    owner = adb("shell", f"stat -c %u:%g /data/data/{PACKAGE}/databases", check=False).strip()
+    adb("shell", f"am force-stop {PACKAGE}")
+    with tempfile.TemporaryDirectory() as db_dir:
+        local_db = os.path.join(db_dir, "downloads.db")
+        adb("pull", DB_PATH, local_db)
+        for suffix in ("-wal", "-shm"):
+            remote = f"{DB_PATH}{suffix}"
+            if adb("shell", f"test -f {remote} && echo yes", check=False).strip() == "yes":
+                adb("pull", remote, f"{local_db}{suffix}")
+        conn = sqlite3.connect(local_db)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (name, value) VALUES ('preferred_quality', 'ask')"
+        )
+        conn.commit()
+        conn.close()
+        for suffix in ("-wal", "-shm"):
+            adb("shell", f"rm -f {DB_PATH}{suffix}", check=False)
+        adb("push", local_db, DB_PATH)
+        if owner:
+            adb("shell", f"chown {owner} {DB_PATH}")
+    reopen()
     return closed_row["thumbnail_path"]
 
 
@@ -1055,7 +1104,7 @@ def check_link(apk, link):
     share(link)
     wait_for(
         "yt-dlp is done with the link",
-        lambda: on_screen("Audio only") or on_screen("Dismiss message")
+        lambda: on_screen("Sound") or on_screen("Dismiss message")
         or on_screen("Scanning page"),
         timeout=240,
     )
@@ -1551,7 +1600,7 @@ def check_engine_prepare(server):
     )
     wait_for(
         "link shared during prepare shows qualities",
-        lambda: on_screen("720p ·"),
+        lambda: on_screen("Good"),
         timeout=30,
     )
     adb("shell", "input keyevent KEYCODE_BACK")

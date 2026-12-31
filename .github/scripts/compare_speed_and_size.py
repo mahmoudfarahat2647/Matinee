@@ -53,7 +53,13 @@ LAUNCH_SCREEN_SPECS = (
     (LAUNCH_INDICATOR_TEXTS, LAUNCH_ANCHOR_TEXTS),
     (LEGACY_LAUNCH_INDICATOR_TEXTS, LEGACY_LAUNCH_ANCHOR_TEXTS),
 )
-QUALITIES_INDICATOR_TEXTS = ("720p ·", "Audio only")
+# New quality screen (1.2+) and legacy bottom sheet (<= 1.1.0).
+QUALITIES_INDICATOR_TEXTS = ("Good", "Sound")
+LEGACY_QUALITIES_INDICATOR_TEXTS = ("720p ·", "Audio only")
+QUALITIES_SCREEN_SPECS = (
+    QUALITIES_INDICATOR_TEXTS,
+    LEGACY_QUALITIES_INDICATOR_TEXTS,
+)
 SAMPLE_TITLE = "Bench clip فيديو"
 
 PIXEL_DIFF_THRESHOLD = 8.0
@@ -103,6 +109,7 @@ class PreparedBuild:
     launch_slices: list[tuple[int, int]]
     qual_ref: bytes
     qual_slices: list[tuple[int, int]]
+    qual_indicators: tuple[str, ...] = QUALITIES_INDICATOR_TEXTS
 
 
 @dataclass(frozen=True)
@@ -680,6 +687,34 @@ def match_launch_screen(
     return None
 
 
+def match_qualities_screen(
+    nodes: list[tuple[str, tuple[int, int, int, int]]],
+) -> tuple[str, ...] | None:
+    """Returns indicator texts for whichever quality screen is shown."""
+    for indicators in QUALITIES_SCREEN_SPECS:
+        if all(any(req in label for label, _ in nodes) for req in indicators):
+            return indicators
+    return None
+
+
+def wait_for_qualities_screen(
+    description: str,
+    timeout: float = 180.0,
+) -> tuple[tuple[str, ...], list[tuple[int, int, int, int]]]:
+    """Polls uiautomator dump until either the new or legacy quality screen appears."""
+    deadline = time.monotonic() + timeout
+    last_nodes: list[tuple[str, tuple[int, int, int, int]]] = []
+    while time.monotonic() < deadline:
+        last_nodes = dump_nodes()
+        matched = match_qualities_screen(last_nodes)
+        if matched is not None:
+            return matched, last_nodes
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Timed out waiting for {description} ({QUALITIES_SCREEN_SPECS}). On screen: {[n[0] for n in last_nodes if n[0]]}"
+    )
+
+
 def wait_for_launch_screen(
     description: str,
     timeout: float = 120.0,
@@ -875,10 +910,12 @@ def prepare_build(
     # Warm-up share (not counted): unpacks yt-dlp and captures quality-row reference pixels.
     print(f"[{label}] warm-up share -> qualities (unpacks yt-dlp, not counted)...", flush=True)
     _dispatch_share(meta.activity, watch_url)
-    qual_nodes = wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{label} warm-up qualities", timeout=180.0)
+    qual_indicators, qual_nodes = wait_for_qualities_screen(
+        f"{label} warm-up qualities", timeout=180.0
+    )
     time.sleep(0.5)
-    qual_boxes = find_boxes(qual_nodes, QUALITIES_INDICATOR_TEXTS)
-    if len(qual_boxes) != len(QUALITIES_INDICATOR_TEXTS):
+    qual_boxes = find_boxes(qual_nodes, qual_indicators)
+    if len(qual_boxes) != len(qual_indicators):
         raise RuntimeError(f"Missing quality anchor boxes for {label}: {qual_nodes}")
     qual_ref, qual_slices = _capture_slice_reference(qual_boxes)
 
@@ -899,6 +936,7 @@ def prepare_build(
         launch_indicators=launch_indicators,
         launch_ref=launch_ref,
         launch_slices=launch_slices,
+        qual_indicators=qual_indicators,
         qual_ref=qual_ref,
         qual_slices=qual_slices,
     )
@@ -933,7 +971,7 @@ def time_share(build: PreparedBuild, number: int) -> tuple[float, float]:
     elapsed_ms, err_ms, score = _measure_event_on_device(
         _share_cmd(build.activity, build.watch_url), build.qual_ref, build.qual_slices, timeout=120.0
     )
-    wait_for_ui_texts(QUALITIES_INDICATOR_TEXTS, f"{build.label} qualities #{number} confirm", timeout=15.0)
+    wait_for_ui_texts(build.qual_indicators, f"{build.label} qualities #{number} confirm", timeout=15.0)
     print(
         f"[{build.label}] qualities {number}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
         flush=True,
@@ -983,7 +1021,7 @@ def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
         timeout=180.0,
     )
     wait_for_ui_texts(
-        QUALITIES_INDICATOR_TEXTS,
+        build.qual_indicators,
         f"{build.label} first-link #{number} confirm",
         timeout=15.0,
     )

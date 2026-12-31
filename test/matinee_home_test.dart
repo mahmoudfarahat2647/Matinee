@@ -376,7 +376,9 @@ void main() {
 
       expect(extractor.urls, <String>['https://example.com/watch/1']);
       expect(find.text('Clip title'), findsOneWidget);
-      expect(find.text('720p · MP4 · 12.0 MB'), findsOneWidget);
+      expect(find.text('Good'), findsOneWidget);
+      expect(find.text('720p. Fine for most videos.'), findsOneWidget);
+      expect(find.text('12.0 MB'), findsOneWidget);
       expect(platform.created, isFalse);
       await tearDownHome(tester);
     });
