@@ -1,13 +1,25 @@
+import 'dart:async';
+
 import 'package:downloader/domain/app_update.dart';
+import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_app_updater.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
+import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_settings_store.dart';
+import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/domain/preferred_quality.dart';
+import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/presentation/browser_page.dart';
 import 'package:downloader/presentation/settings/settings_screen.dart';
 import 'package:downloader/presentation/updates/app_update_banner.dart';
 import 'package:downloader/presentation/updates/app_update_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_browser.dart';
+import 'support/in_process_download_queue.dart';
 
 class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality quality = PreferredQuality.ask;
@@ -51,6 +63,14 @@ class _FakeAppUpdater implements IAppUpdater {
   Object? checkError;
   bool downloaded = false;
   bool canInstall = true;
+  int checks = 0;
+
+  /// What each cleaning of the folder was told to keep.
+  final List<String?> kept = <String?>[];
+
+  /// Hold an answer back until completed, when set.
+  Completer<void>? checkGate;
+  Completer<void>? downloadGate;
   AppInstallResult installResult = AppInstallResult.launched;
   int installCalls = 0;
 
@@ -59,6 +79,8 @@ class _FakeAppUpdater implements IAppUpdater {
 
   @override
   Future<AppUpdateInfo?> checkLatest() async {
+    checks++;
+    await checkGate?.future;
     if (checkError != null) throw checkError!;
     return latest;
   }
@@ -69,6 +91,7 @@ class _FakeAppUpdater implements IAppUpdater {
     void Function(double progress)? onProgress,
   }) async {
     onProgress?.call(0.38);
+    await downloadGate?.future;
     downloaded = true;
     return '/files/app_updates/matinee-${release.version}.apk';
   }
@@ -77,7 +100,8 @@ class _FakeAppUpdater implements IAppUpdater {
   Future<bool> hasDownloadedApk(AppUpdateInfo release) async => downloaded;
 
   @override
-  Future<void> cleanUpOldApks({String? keepVersion}) async {}
+  Future<void> cleanUpOldApks({String? keepVersion}) async =>
+      kept.add(keepVersion);
 
   @override
   Future<bool> canInstallPackages() async => canInstall;
@@ -103,6 +127,27 @@ class _FakeEngineUpdater implements IEngineUpdater {
     if (outcome == EngineUpdate.updated) current = '2026.12.28';
     return outcome;
   }
+}
+
+class _UnusedDownloader implements IFileDownloader {
+  @override
+  Future<void> download(
+    DownloadRequest request, {
+    required void Function(double) onProgress,
+    required void Function(String tempPath) onComplete,
+    required void Function(String) onError,
+  }) async {}
+
+  @override
+  void cancel() {}
+}
+
+class _UnusedStorage implements IStorageGateway {
+  @override
+  Future<SavedFile> saveToDownloads(
+    String tempFilePath,
+    String fileName,
+  ) async => SavedFile(uri: fileName, fileName: fileName);
 }
 
 void main() {
@@ -197,6 +242,219 @@ void main() {
     });
   });
 
+  group('a version found earlier', () {
+    const int hourMs = 60 * 60 * 1000;
+    late _MemorySettingsStore store;
+    late _FakeAppUpdater updater;
+    late int now;
+
+    /// Opens the app again: everything but the phone's storage is new.
+    Future<AppUpdateController> open() async {
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: store,
+        nowMs: () => now,
+      );
+      await controller.checkDailyIfDue();
+      return controller;
+    }
+
+    setUp(() {
+      store = _MemorySettingsStore();
+      updater = _FakeAppUpdater(latest: v130);
+      now = 1000 * hourMs;
+    });
+
+    test('is still offered when the app opens again the same day', () async {
+      await open();
+      now += hourMs;
+
+      final AppUpdateController reopened = await open();
+      expect(reopened.showHomeBanner, isTrue);
+      expect(reopened.availableRelease, equals(v130));
+      expect(reopened.state, equals(AppUpdateState.available));
+      expect(updater.checks, equals(1), reason: 'one check a day');
+    });
+
+    test('can still be installed when Android closed the app meanwhile', () async {
+      // Android 11 and newer close an app that is allowed to install others.
+      final AppUpdateController first = await open();
+      await first.downloadUpdate();
+      now += hourMs;
+
+      final AppUpdateController reopened = await open();
+      expect(reopened.state, equals(AppUpdateState.downloaded));
+      expect(reopened.showHomeBanner, isTrue);
+      expect(updater.kept.last, equals('1.3.0'), reason: 'its APK is kept');
+    });
+
+    test('goes away with its APK once it is installed', () async {
+      final AppUpdateController first = await open();
+      await first.downloadUpdate();
+      updater
+        ..installed = '1.3.0'
+        ..latest = null;
+      now += hourMs;
+
+      final AppUpdateController reopened = await open();
+      expect(reopened.showHomeBanner, isFalse);
+      expect(updater.checks, equals(1));
+      expect(updater.kept, isNotEmpty);
+      expect(updater.kept.last, isNull, reason: 'nothing is kept');
+    });
+
+    test('gives way to a newer one on the next day', () async {
+      final AppUpdateController first = await open();
+      await first.downloadUpdate();
+      updater
+        ..latest = v140
+        ..downloaded = false;
+      now += 25 * hourMs;
+
+      final AppUpdateController reopened = await open();
+      expect(reopened.availableRelease, equals(v140));
+      expect(reopened.state, equals(AppUpdateState.available));
+    });
+
+    test('stays when a check from Settings fails', () async {
+      final AppUpdateController controller = await open();
+      await controller.downloadUpdate();
+      updater.checkError = Exception('offline');
+
+      expect(await controller.checkNow(), isFalse);
+      expect(controller.state, equals(AppUpdateState.downloaded));
+      expect(controller.showHomeBanner, isTrue);
+    });
+  });
+
+  group('checks and downloads at the same time', () {
+    test('a failed check does not use up the day', () async {
+      final _MemorySettingsStore store = _MemorySettingsStore();
+      final _FakeAppUpdater updater = _FakeAppUpdater(latest: v130)
+        ..checkError = Exception('offline');
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: store,
+        nowMs: () => 5000,
+      );
+      await controller.checkDailyIfDue();
+      expect(store.lastAppUpdateCheckMs, isNull);
+
+      updater.checkError = null;
+      await controller.checkDailyIfDue();
+      expect(controller.showHomeBanner, isTrue);
+      expect(store.lastAppUpdateCheckMs, equals(5000));
+    });
+
+    test('a late check leaves the running download alone', () async {
+      final _FakeAppUpdater updater = _FakeAppUpdater(latest: v130);
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: _MemorySettingsStore(),
+        nowMs: () => 5000,
+      );
+      await controller.checkNow();
+
+      updater
+        ..latest = v140
+        ..checkGate = Completer<void>()
+        ..downloadGate = Completer<void>();
+      final Future<bool> check = controller.checkNow();
+      await pumpEventQueue();
+      final Future<void> download = controller.downloadUpdate();
+      await pumpEventQueue();
+      updater.checkGate!.complete();
+      await check;
+
+      expect(controller.state, equals(AppUpdateState.downloading));
+      expect(controller.availableRelease, equals(v130));
+      updater.downloadGate!.complete();
+      await download;
+      expect(controller.state, equals(AppUpdateState.downloaded));
+      expect(controller.availableRelease, equals(v130));
+    });
+
+    test('a dismissed version stays off Home while Settings gets it', () async {
+      final _FakeAppUpdater updater = _FakeAppUpdater(latest: v130)
+        ..downloadGate = Completer<void>();
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: _MemorySettingsStore(),
+      );
+      await controller.checkNow();
+      await controller.dismiss();
+
+      final Future<void> download = controller.downloadUpdate();
+      expect(controller.state, equals(AppUpdateState.downloading));
+      expect(controller.showHomeBanner, isFalse);
+      updater.downloadGate!.complete();
+      await download;
+      expect(controller.showHomeBanner, isFalse);
+    });
+
+    test('two quick taps on Install open one screen', () async {
+      final _FakeAppUpdater updater = _FakeAppUpdater(latest: v130)
+        ..downloaded = true;
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: _MemorySettingsStore(),
+      );
+      await controller.checkNow();
+      await Future.wait(<Future<void>>[
+        controller.installUpdate(),
+        controller.installUpdate(),
+      ]);
+      expect(updater.installCalls, equals(1));
+    });
+  });
+
+  group('Home', () {
+    Future<void> pumpHome(
+      WidgetTester tester, {
+      required _FakeAppUpdater updater,
+      required _MemorySettingsStore store,
+    }) async {
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
+      final _UnusedStorage storage = _UnusedStorage();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BrowserPage(
+            detector: sniffer,
+            detectUseCase: DetectVideoUseCase(sniffer),
+            downloadQueue: InProcessDownloadQueue(
+              direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
+              storage: storage,
+            ),
+            receiveShareGateway: FakeShareGateway(),
+            settingsStore: store,
+            appUpdater: updater,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('an app left open for days checks when it comes back', (
+      WidgetTester tester,
+    ) async {
+      final _MemorySettingsStore store = _MemorySettingsStore();
+      final _FakeAppUpdater updater = _FakeAppUpdater();
+      await pumpHome(tester, updater: updater, store: store);
+      expect(updater.checks, equals(1));
+
+      updater.latest = v130;
+      store.lastAppUpdateCheckMs = DateTime.now()
+          .subtract(const Duration(days: 2))
+          .millisecondsSinceEpoch;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Matinee 1.3.0 is ready'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
   group('AppUpdateBanner', () {
     testWidgets('shows approved text, Download, Install, and dismiss', (
       WidgetTester tester,
@@ -231,6 +489,24 @@ void main() {
   });
 
   group('SettingsScreen app + engine updates', () {
+    // Tall enough for the whole list, so that every tap lands.
+    setUp(() {
+      final TestWidgetsFlutterBinding binding =
+          TestWidgetsFlutterBinding.ensureInitialized();
+      binding.platformDispatcher.views.first.physicalSize = const Size(
+        412,
+        2400,
+      );
+      binding.platformDispatcher.views.first.devicePixelRatio = 1.0;
+    });
+
+    tearDown(() {
+      final TestWidgetsFlutterBinding binding =
+          TestWidgetsFlutterBinding.ensureInitialized();
+      binding.platformDispatcher.views.first.resetPhysicalSize();
+      binding.platformDispatcher.views.first.resetDevicePixelRatio();
+    });
+
     testWidgets('checks app and video engine and shows approved texts', (
       WidgetTester tester,
     ) async {
@@ -251,10 +527,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('check-for-updates')),
-        200,
-      );
       await tester.tap(find.byKey(const Key('check-for-updates')));
       await tester.pumpAndSettle();
 
@@ -265,6 +537,30 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('1.3.0 is downloaded'), findsOneWidget);
       expect(find.text('Install'), findsOneWidget);
+    });
+
+    testWidgets('shows how far the download is', (WidgetTester tester) async {
+      final _FakeAppUpdater updater = _FakeAppUpdater(latest: v130)
+        ..downloadGate = Completer<void>();
+      final AppUpdateController controller = AppUpdateController(
+        updater: updater,
+        settingsStore: _MemorySettingsStore(),
+      );
+      await controller.checkNow();
+      await tester.pumpWidget(
+        MaterialApp(home: SettingsScreen(appUpdate: controller)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1.3.0 is ready'), findsOneWidget);
+      expect(find.text('1.1.0'), findsOneWidget, reason: 'installed version');
+
+      await tester.tap(find.byKey(const Key('settings-app-update-download')));
+      await tester.pumpAndSettle();
+      expect(find.text('Downloading 1.3.0, 38%.'), findsOneWidget);
+
+      updater.downloadGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('1.3.0 is downloaded'), findsOneWidget);
     });
 
     testWidgets('shows Up to date when both are current', (
@@ -284,10 +580,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('check-for-updates')),
-        200,
-      );
       await tester.tap(find.byKey(const Key('check-for-updates')));
       await tester.pumpAndSettle();
 
@@ -313,10 +605,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('check-for-updates')),
-        200,
-      );
       await tester.tap(find.byKey(const Key('check-for-updates')));
       await tester.pumpAndSettle();
 
