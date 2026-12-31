@@ -463,6 +463,7 @@ class PartsTest(unittest.TestCase):
         "check_release_update",
         "install_alongside_old",
         "assert_launcher_activity",
+        "check_engine_prepare",
         "check_sharing_and_saving",
         "check_ytdlp",
         "check_cache_clear",
@@ -520,6 +521,12 @@ class PartsTest(unittest.TestCase):
             self.assertIn("install_alongside_old", ran)
             self.assertEqual(ran[-1], "assert_both_installed")
 
+    def test_engine_prepare_runs_in_the_sharing_part_before_sharing_checks(self):
+        ran = self._run("sharing")
+        self.assertLess(
+            ran.index("check_engine_prepare"), ran.index("check_sharing_and_saving")
+        )
+
     def test_the_update_runs_after_the_thumbnail_it_must_keep(self):
         ran = self._run("downloads")
         self.assertLess(ran.index("check_ytdlp"), ran.index("check_update_install"))
@@ -530,6 +537,66 @@ class PartsTest(unittest.TestCase):
             workflow = handle.read()
         self.assertIn(f"part: [{', '.join(smoke.PARTS)}]", workflow)
         self.assertIn("--part ${{ matrix.part }}", workflow)
+
+
+class EnginePrepareHelpersTest(unittest.TestCase):
+    def test_engine_is_prepared_checks_ytdlp_python_and_ffmpeg(self):
+        seen = []
+
+        def fake_adb(*args, check=True):
+            seen.append(args)
+            return "ready\n"
+
+        with mock.patch.object(smoke, "adb", fake_adb), mock.patch.object(smoke, "ensure_root"):
+            self.assertTrue(smoke.engine_is_prepared())
+
+        cmd = seen[0][-1]
+        self.assertIn("__main__.py", cmd)
+        self.assertIn("pythonLibVersion", cmd)
+        self.assertIn("ffmpegLibVersion", cmd)
+
+    def test_engine_is_prepared_returns_false_when_not_ready(self):
+        with (
+            mock.patch.object(smoke, "adb", return_value=""),
+            mock.patch.object(smoke, "ensure_root"),
+        ):
+            self.assertFalse(smoke.engine_is_prepared())
+
+    def test_share_while_engine_prepares_succeeds_when_in_progress(self):
+        commands = []
+
+        def fake_adb(*args, check=True):
+            commands.append(args)
+            if "IN_PROGRESS" in args[-1]:
+                return "IN_PROGRESS\nStarting: Intent { ... }\n"
+            return ""
+
+        with (
+            mock.patch.object(smoke, "adb", fake_adb),
+            mock.patch.object(smoke, "ensure_root"),
+            mock.patch.object(smoke, "list_dir", return_value=[]),
+            mock.patch.object(smoke, "reopen") as reopen_mock,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")
+
+        reopen_mock.assert_called_once()
+        self.assertTrue(any("pm clear" in c[-1] for c in commands))
+        self.assertTrue(any("ACTION_SEND" in c[-1] or "action.SEND" in c[-1] for c in commands))
+
+    def test_share_while_engine_prepares_fails_if_already_done_or_not_started(self):
+        for status in ("ALREADY_DONE", "NOT_STARTED"):
+            def fake_adb(*args, check=True, reply=status):
+                return f"{reply}\n" if "IN_PROGRESS" in args[-1] else ""
+
+            with (
+                mock.patch.object(smoke, "adb", fake_adb),
+                mock.patch.object(smoke, "ensure_root"),
+                mock.patch.object(smoke, "list_dir", return_value=[]),
+                mock.patch.object(smoke, "reopen"),
+                self.assertRaisesRegex(AssertionError, status),
+            ):
+                smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")
 
 
 if __name__ == "__main__":

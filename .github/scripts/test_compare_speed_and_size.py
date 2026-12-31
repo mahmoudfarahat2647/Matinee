@@ -377,10 +377,15 @@ class AlternatingRunsTest(unittest.TestCase):
             events.append(("share", prepared))
             return float(len(events)), 2.0
 
+        def fake_first_link(prepared, number):
+            events.append(("first_link", prepared))
+            return float(len(events)), 3.0
+
         with (
             mock.patch.object(cmp_tool, "prepare_build", side_effect=fake_prepare),
             mock.patch.object(cmp_tool, "time_launch", side_effect=fake_launch),
             mock.patch.object(cmp_tool, "time_share", side_effect=fake_share),
+            mock.patch.object(cmp_tool, "time_first_link", side_effect=fake_first_link),
         ):
             results = cmp_tool.measure_builds(
                 baseline,
@@ -417,15 +422,20 @@ class AlternatingRunsTest(unittest.TestCase):
                 ("prepare", "new.apk", "com.example.old"),
             ],
         )
-        launches, shares = 3 * cmp_tool.LAUNCHES_PER_ROUND, 3 * cmp_tool.SHARES_PER_ROUND
+        launches = 3 * cmp_tool.LAUNCHES_PER_ROUND
+        shares = 3 * cmp_tool.SHARES_PER_ROUND
+        first_links = 3 * cmp_tool.FIRST_LINKS_PER_ROUND
         for result in (base, curr):
             self.assertEqual(len(result[0].samples_ms), launches)
             self.assertEqual(len(result[0].poll_errors_ms), launches)
             self.assertEqual(len(result[1].samples_ms), shares)
             self.assertEqual(result[1].poll_errors_ms, [2.0] * shares)
+            self.assertEqual(len(result[2].samples_ms), first_links)
+            self.assertEqual(result[2].poll_errors_ms, [3.0] * first_links)
         for apk in ("old.apk", "new.apk"):
             self.assertEqual(events.count(("launch", apk)), launches)
             self.assertEqual(events.count(("share", apk)), shares)
+            self.assertEqual(events.count(("first_link", apk)), first_links)
 
     def test_each_run_belongs_to_the_build_prepared_just_before_it(self):
         # With one id, installing a build removes the other, so timing a build
@@ -469,13 +479,13 @@ class AlternatingRunsTest(unittest.TestCase):
         self.assertIn("median of 9 launches and 6 shares", md)
         self.assertIn("take turns", md)
 
-
     def test_one_metric_alone_keeps_the_turns_and_the_number_of_runs(self):
         old = cmp_tool.Build("latest release", "old.apk", "com.example.old")
         both, _ = self._measure(old)
         for metric, kind, runs in (
             ("launch", "launch", 3 * cmp_tool.LAUNCHES_PER_ROUND),
             ("qualities", "share", 3 * cmp_tool.SHARES_PER_ROUND),
+            ("first_link", "first_link", 3 * cmp_tool.FIRST_LINKS_PER_ROUND),
         ):
             events, (base, curr) = self._measure(old, metrics=(metric,))
             expected = [e for e in both if e[0] in ("prepare", kind)]
@@ -490,7 +500,9 @@ class AlternatingRunsTest(unittest.TestCase):
             index = cmp_tool.METRICS.index(metric)
             for result in (base, curr):
                 self.assertEqual(len(result[index].samples_ms), runs)
-                self.assertIsNone(result[1 - index])
+                for other_index in range(len(cmp_tool.METRICS)):
+                    if other_index != index:
+                        self.assertIsNone(result[other_index])
 
     def test_summary_of_one_metric_has_no_row_for_the_other(self):
         launch = cmp_tool.TimingResult(samples_ms=[1000] * 9, poll_errors_ms=[50] * 9)
@@ -512,6 +524,71 @@ class AlternatingRunsTest(unittest.TestCase):
         self.assertIn("App launch to usable screen", md)
         self.assertNotIn("qualities", md.lower())
         self.assertIn("median of 9 launches per build", md)
+
+    def test_summary_of_first_link_reports_faster_result_without_warning(self):
+        base = cmp_tool.TimingResult(samples_ms=[14000] * 3, poll_errors_ms=[150] * 3)
+        curr = cmp_tool.TimingResult(samples_ms=[7000] * 3, poll_errors_ms=[150] * 3)
+        report = cmp_tool.ComparisonReport(
+            baseline_tag="v1.1.0",
+            no_release=False,
+            launch_baseline=None,
+            launch_current=None,
+            qualities_baseline=None,
+            qualities_current=None,
+            first_link_baseline=base,
+            first_link_current=curr,
+            arm64_baseline_bytes=63_087_038,
+            arm64_current_bytes=63_087_038,
+        )
+        exit_code, warnings, errors = cmp_tool.evaluate_report(report)
+        md = cmp_tool.format_summary_markdown(report, warnings, errors)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(warnings, [])
+        self.assertEqual(errors, [])
+        self.assertIn("First link after open to qualities visible", md)
+        self.assertIn("14.00 s", md)
+        self.assertIn("7.00 s", md)
+        self.assertIn("median of 3 first links per build", md)
+        self.assertIn("- Release first link:", md)
+        self.assertIn("- This build first link:", md)
+
+    def test_time_first_link_clears_data_waits_fixed_time_then_shares(self):
+        adb_calls = []
+        sleeps = []
+
+        def fake_adb(*args, check=True, timeout=120):
+            adb_calls.append(args)
+            if args[-1].startswith("pidof "):
+                return "12345\n"
+            return ""
+
+        prepared = cmp_tool.PreparedBuild(
+            label="this build",
+            package="io.github.mahmoudfarahat2647.matinee",
+            activity="io.github.mahmoudfarahat2647.matinee/com.example.downloader.MainActivity",
+            watch_url="http://10.0.2.2:8080/watch.html",
+            launch_ref=b"L",
+            launch_slices=[(0, 1)],
+            qual_ref=b"Q",
+            qual_slices=[(0, 1)],
+        )
+        with (
+            mock.patch.object(cmp_tool, "adb", side_effect=fake_adb),
+            mock.patch.object(cmp_tool.time, "sleep", side_effect=sleeps.append),
+            mock.patch.object(cmp_tool, "wait_for_ui_texts", return_value=[]),
+            mock.patch.object(cmp_tool, "_wait_until_differs", return_value=20.0),
+            mock.patch.object(
+                cmp_tool, "_measure_event_on_device", return_value=(6500.0, 150.0, 0.0)
+            ) as measure_mock,
+            mock.patch("builtins.print"),
+        ):
+            elapsed, err = cmp_tool.time_first_link(prepared, 1)
+
+        self.assertEqual((elapsed, err), (6500.0, 150.0))
+        self.assertTrue(any("pm clear" in c[-1] for c in adb_calls))
+        self.assertTrue(any("POST_NOTIFICATIONS" in c[-1] for c in adb_calls))
+        self.assertIn(cmp_tool.FIRST_LINK_OPEN_WAIT_SECONDS, sleeps)
+        self.assertIn("watch.html", measure_mock.call_args.args[0])
 
     def test_the_workflow_measures_every_metric(self):
         path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")

@@ -38,6 +38,12 @@ class YtDlpBridge(context: Context, messenger: BinaryMessenger) :
         channel.setMethodCallHandler(null)
     }
 
+    /** Unpacks yt-dlp, Python and FFmpeg on a background thread so the first link is faster. */
+    fun prepareInBackground() {
+        if (YtDlpEngine.isReady) return
+        executor.execute { YtDlpEngine.prepareInBackground(appContext) }
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "run" -> run(call, result)
@@ -114,10 +120,28 @@ private object YtDlpEngine {
     private const val EXIT_CANCELLED = 130
 
     private val lock = Any()
+    @Volatile
     private var ready = false
     private var activeRuns = 0
     private val activeIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val cancelledIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    val isReady: Boolean get() = ready
+
+    /**
+     * Runs [prepare] quietly; a failure leaves [ready] false so the next link
+     * tries again.
+     */
+    fun prepareInBackground(context: Context) {
+        if (ready) return
+        try {
+            synchronized(lock) {
+                prepare(context)
+            }
+        } catch (_: Throwable) {
+            // Silent during warm-up; the next real run retries and reports any error.
+        }
+    }
 
     /** Announces the run [id]; [run] must follow. */
     fun register(id: String) {
