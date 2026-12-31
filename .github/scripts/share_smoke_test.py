@@ -328,6 +328,9 @@ def saved_rows(folder):
 def all_rows(folder):
     """Returns all rows from downloads.db on the emulator."""
     ensure_root()
+    # The app makes the database at its first download.
+    if adb("shell", f"test -f {DB_PATH} && echo yes", check=False).strip() != "yes":
+        return []
     with tempfile.TemporaryDirectory(dir=folder) as db_dir:
         local_db = os.path.join(db_dir, "downloads.db")
         adb("pull", DB_PATH, local_db)

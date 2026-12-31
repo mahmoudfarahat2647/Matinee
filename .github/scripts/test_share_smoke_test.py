@@ -442,6 +442,20 @@ class CheckReleaseUpdateTest(unittest.TestCase):
             self._check()
 
 
+class AllRowsTest(unittest.TestCase):
+    """A part starts on a fresh device, where no download has made the database."""
+
+    def test_no_database_yet_means_no_rows(self):
+        def adb(*args, check=True):
+            if args[0] == "pull":
+                raise RuntimeError("failed to stat remote object")
+            return ""
+
+        with mock.patch.object(smoke, "adb", adb), mock.patch.object(smoke, "ensure_root"):
+            with tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(smoke.all_rows(folder), [])
+
+
 class PartsTest(unittest.TestCase):
     """CI runs main in parts on separate machines; no check may fall between them."""
 
