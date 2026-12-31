@@ -1612,6 +1612,16 @@ def check_play(newest_row):
         wait_for("returned to Matinee Videos tab", lambda: on_screen("Play"), timeout=20)
 
 
+def remove_failed_card():
+    """Removes the one failed card from Videos. Open leaves it there."""
+    tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
+    tap(wait_for("Remove button on failed card", lambda: on_screen("Remove")))
+    wait_for(
+        "removing the failed card returns to the Videos poster",
+        lambda: on_screen("Save your first video"),
+    )
+
+
 def check_sharing_and_saving(server, folder, clip_size, expected):
     """Shares links into the app and saves the same direct video twice."""
     share("Look https://example.com/?cold-start")
@@ -1636,6 +1646,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         lambda: sites() == ["https://example.com/?cold-start"],
         timeout=30,
     )
+    remove_failed_card()
 
     share("Look https://example.com/while-running")
     wait_for(
@@ -1655,11 +1666,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     assert on_screen("Videos") and on_screen("Browser") and on_screen("Paste"), (
         f"missing Videos tab chrome: {nodes()}"
     )
-    tap(wait_for("Remove button on failed card", lambda: on_screen("Remove")))
-    wait_for(
-        "removing the failed card returns to the Videos poster",
-        lambda: on_screen("Save your first video"),
-    )
+    remove_failed_card()
     assert not on_screen("example.com/while-running"), (
         f"removed card still shown: {nodes()}"
     )
@@ -1679,13 +1686,8 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
 
     kill_in_background()
     reopen()
-    wait_for(
-        "the app reopens on the Videos tab",
-        lambda: on_screen("Save your first video") or on_screen("example.com/while-running"),
-    )
-    if on_screen("Remove"):
-        tap(on_screen("Remove"))
-        wait_for("poster shown after cleanup", lambda: on_screen("Save your first video"))
+    # The card opened above is still there.
+    remove_failed_card()
     assert not on_screen("example.com/while-running"), (
         f"replayed old share: {nodes()}"
     )
@@ -1749,6 +1751,9 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         "tapping Open after kill opens the link",
         lambda: on_screen("example.com/after-kill") and on_screen("Go"),
     )
+    # check_leaving_browser_stops_media expects the poster on Videos.
+    remove_failed_card()
+    tap(wait_for("Browser tab is shown again", lambda: on_screen("Browser")))
     check_leaving_browser_stops_media(folder)
 
     # Proves that Python and yt-dlp really run on Android.
