@@ -235,8 +235,13 @@ def assert_single_instance():
 
 def open_picker():
     """Opens the list of videos and returns its first Save button."""
+    # v1.1.0, which check_release_update starts from, names it "Download video".
     button = next(
-        (n for n in nodes() if re.fullmatch(r"\d+ videos?", n[0])),
+        (
+            n
+            for n in nodes()
+            if re.fullmatch(r"\d+ videos?|Download video", n[0])
+        ),
         None,
     )
     # A hidden button is still listed, with no size.
