@@ -21,6 +21,15 @@ abstract class IDownloadStore {
     String? qualityLabel,
   });
 
+  /// Inserts a link row in [DownloadState.reading] with no download job.
+  ///
+  /// Returns true when the row was inserted.
+  Future<bool> addReading({
+    required String id,
+    required String pageUrl,
+    required String title,
+  });
+
   /// Returns the row with [jobId], or null when absent.
   Future<DownloadRecord?> get(String jobId);
 

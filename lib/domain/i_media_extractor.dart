@@ -29,6 +29,15 @@ enum MediaFailure {
   /// Stopped by the user.
   cancelled,
 
+  /// The site is refusing requests because there were too many.
+  rateLimited,
+
+  /// A direct file or stream link has expired.
+  linkExpired,
+
+  /// Moving the finished file into Downloads failed.
+  saveFailed,
+
   /// Anything else.
   unknown,
 }

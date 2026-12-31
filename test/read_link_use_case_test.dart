@@ -135,27 +135,27 @@ void main() {
 
       final ReadLinkFailed result = await pending as ReadLinkFailed;
       expect(result.failure, MediaFailure.unknown);
-      expect(result.openInBrowser, isTrue);
-      expect(result.action, LinkFailureAction.none);
+      expect(result.openInBrowser, isFalse);
+      expect(result.action, LinkFailureAction.open);
     });
 
     const Map<MediaFailure, ({bool openInBrowser, LinkFailureAction action})>
     expectedNextSteps =
         <MediaFailure, ({bool openInBrowser, LinkFailureAction action})>{
           MediaFailure.loginRequired: (
-            openInBrowser: true,
-            action: LinkFailureAction.none,
+            openInBrowser: false,
+            action: LinkFailureAction.open,
           ),
           MediaFailure.privateVideo: (
-            openInBrowser: true,
-            action: LinkFailureAction.none,
+            openInBrowser: false,
+            action: LinkFailureAction.open,
           ),
           MediaFailure.drmProtected: (
             openInBrowser: false,
             action: LinkFailureAction.none,
           ),
           MediaFailure.engineOutdated: (
-            openInBrowser: true,
+            openInBrowser: false,
             action: LinkFailureAction.updateEngine,
           ),
           MediaFailure.liveStream: (
@@ -163,24 +163,36 @@ void main() {
             action: LinkFailureAction.none,
           ),
           MediaFailure.noSpace: (
-            openInBrowser: true,
-            action: LinkFailureAction.none,
+            openInBrowser: false,
+            action: LinkFailureAction.retry,
           ),
           MediaFailure.network: (
-            openInBrowser: true,
+            openInBrowser: false,
             action: LinkFailureAction.retry,
           ),
           MediaFailure.unsupported: (
-            openInBrowser: true,
-            action: LinkFailureAction.none,
+            openInBrowser: false,
+            action: LinkFailureAction.open,
           ),
           MediaFailure.cancelled: (
             openInBrowser: false,
             action: LinkFailureAction.none,
           ),
+          MediaFailure.rateLimited: (
+            openInBrowser: false,
+            action: LinkFailureAction.retry,
+          ),
+          MediaFailure.linkExpired: (
+            openInBrowser: false,
+            action: LinkFailureAction.openPage,
+          ),
+          MediaFailure.saveFailed: (
+            openInBrowser: false,
+            action: LinkFailureAction.retry,
+          ),
           MediaFailure.unknown: (
-            openInBrowser: true,
-            action: LinkFailureAction.none,
+            openInBrowser: false,
+            action: LinkFailureAction.open,
           ),
         };
 

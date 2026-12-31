@@ -5,23 +5,27 @@ import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_saved_files.dart';
+import 'package:downloader/domain/link_failure_display.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
+import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:downloader/presentation/widgets/matinee_ticket.dart';
 import 'package:flutter/material.dart';
 
 /// Videos tab shown when the app opens.
 ///
-/// Displays the newest existing saved video as a large picture, then active and
-/// waiting downloads, then older (and any missing) saved videos in a two-column
-/// wall. Before the first video or download, shows the Matinee ticket poster.
+/// Displays the newest existing saved video as a large picture, then active,
+/// reading, failed, and waiting downloads, then older (and any missing) saved
+/// videos in a two-column wall. Before the first video or download, shows the
+/// Matinee ticket poster.
 class VideosTab extends StatefulWidget {
   /// Creates the Videos tab.
   const VideosTab({
     super.key,
     this.noticeBanner,
     this.downloads,
+    this.linkCards,
     this.store,
     this.savedFiles,
     this.onPlay,
@@ -35,7 +39,10 @@ class VideosTab extends StatefulWidget {
   /// Active download controller, if provided.
   final DownloadController? downloads;
 
-  /// Persistent store backing saved and queued downloads.
+  /// Controller owning reading-link and failed cards, if provided.
+  final LinkCardsController? linkCards;
+
+  /// Persistent store backing saved, queued, reading, and failed rows.
   final IDownloadStore? store;
 
   /// Opens, shares, deletes, and checks saved files on the phone.
@@ -75,6 +82,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   List<DownloadRecord> _saved = const <DownloadRecord>[];
   List<DownloadRecord> _waiting = const <DownloadRecord>[];
   Map<String, SavedFileCheck> _fileChecks = const <String, SavedFileCheck>{};
+  List<DownloadRecord> _reading = const <DownloadRecord>[];
+  List<DownloadRecord> _failed = const <DownloadRecord>[];
   DownloadRecord? _runningRecord;
 
   /// The running download; one that ended stays until the rows are read again,
@@ -83,10 +92,12 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
 
   /// Whether the rows were read, so that the poster is not shown too early.
   bool _loaded = false;
+  bool _resumedReading = false;
   String? _justSavedId;
   bool _waitingExpanded = false;
   int _lastSavedRevision = 0;
   int _lastQueueRevision = 0;
+  int _lastLinkRevision = 0;
   int _loadToken = 0;
   Timer? _thumbTimer;
   int _thumbAttempt = 0;
@@ -96,6 +107,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _attachDownloads(widget.downloads);
+    _attachLinkCards(widget.linkCards);
     unawaited(_reload());
   }
 
@@ -105,6 +117,10 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     if (oldWidget.downloads != widget.downloads) {
       oldWidget.downloads?.removeListener(_onDownloadsChanged);
       _attachDownloads(widget.downloads);
+    }
+    if (oldWidget.linkCards != widget.linkCards) {
+      oldWidget.linkCards?.removeListener(_onLinkCardsChanged);
+      _attachLinkCards(widget.linkCards);
     }
     if (oldWidget.store != widget.store ||
         oldWidget.savedFiles != widget.savedFiles) {
@@ -116,6 +132,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.downloads?.removeListener(_onDownloadsChanged);
+    widget.linkCards?.removeListener(_onLinkCardsChanged);
     _cancelThumbnailRetry();
     super.dispose();
   }
@@ -134,6 +151,25 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     _lastSavedRevision = controller.savedRevision;
     _lastQueueRevision = controller.queueRevision;
     controller.addListener(_onDownloadsChanged);
+  }
+
+  void _attachLinkCards(LinkCardsController? controller) {
+    if (controller == null) return;
+    _lastLinkRevision = controller.revision;
+    controller.addListener(_onLinkCardsChanged);
+  }
+
+  void _onLinkCardsChanged() {
+    final LinkCardsController? controller = widget.linkCards;
+    if (!mounted || controller == null) return;
+    if (controller.revision != _lastLinkRevision) {
+      _lastLinkRevision = controller.revision;
+      if (widget.store == null) {
+        setState(() {});
+      } else {
+        unawaited(_reload());
+      }
+    }
   }
 
   void _onDownloadsChanged() {
@@ -168,6 +204,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
         DownloadState.saved,
         DownloadState.running,
         DownloadState.waiting,
+        DownloadState.reading,
+        DownloadState.failed,
       });
     } catch (_) {}
     if (!mounted || token != _loadToken) return;
@@ -182,10 +220,23 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
             .toList(),
       );
       _saved = saved!;
+      _reading = rows
+          .where((DownloadRecord r) => r.state == DownloadState.reading)
+          .toList();
+      _failed = rows
+          .where((DownloadRecord r) => r.state == DownloadState.failed)
+          .toList()
+          .reversed
+          .toList();
       _applyActiveRows(
         rows.where((DownloadRecord r) => r.state.isUnfinished).toList(),
       );
     });
+    // Only the first answer can hold rows that an earlier run left.
+    if (!_resumedReading && rows != null) {
+      _resumedReading = true;
+      unawaited(widget.linkCards?.resumeReadingRows(_reading));
+    }
     _maybeScheduleThumbnailRetry();
     if (saved != null) {
       unawaited(_checkSavedFiles(token, saved!));
@@ -574,6 +625,24 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     _thumbAttempt = 0;
   }
 
+  List<DownloadRecord> _visibleReading() {
+    if (widget.store != null) return _reading;
+    return widget.linkCards?.localCards
+            .where((DownloadRecord r) => r.state == DownloadState.reading)
+            .toList() ??
+        const <DownloadRecord>[];
+  }
+
+  List<DownloadRecord> _visibleFailed() {
+    if (widget.store != null) return _failed;
+    return widget.linkCards?.localCards
+            .where((DownloadRecord r) => r.state == DownloadState.failed)
+            .toList()
+            .reversed
+            .toList() ??
+        const <DownloadRecord>[];
+  }
+
   @override
   Widget build(BuildContext context) {
     final Widget? notice = widget.noticeBanner;
@@ -584,10 +653,16 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
         : _waiting
             .where((DownloadRecord r) => r.id != activeJobId)
             .toList(growable: false);
+    final List<DownloadRecord> reading = _visibleReading();
+    // A retried download keeps its failed row until the service stores it.
+    final List<DownloadRecord> failed = _visibleFailed()
+        .where((DownloadRecord r) => r.id != activeJobId)
+        .toList(growable: false);
     final int fallbackWaiting = snapshot?.waiting ?? 0;
     final bool hasRunning = snapshot != null || _runningRecord != null;
     final bool hasWaiting = visibleWaiting.isNotEmpty || fallbackWaiting > 0;
-    final bool hasDownloads = hasRunning || hasWaiting;
+    final bool hasDownloads =
+        hasRunning || hasWaiting || reading.isNotEmpty || failed.isNotEmpty;
     final bool hasSaved = _saved.isNotEmpty;
 
     return Column(
@@ -601,6 +676,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   snapshot: snapshot,
                   visibleWaiting: visibleWaiting,
                   fallbackWaiting: fallbackWaiting,
+                  reading: reading,
+                  failed: failed,
                 ),
         ),
       ],
@@ -658,6 +735,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     required DownloadSnapshot? snapshot,
     required List<DownloadRecord> visibleWaiting,
     required int fallbackWaiting,
+    required List<DownloadRecord> reading,
+    required List<DownloadRecord> failed,
   }) {
     final int heroIndex = _saved.indexWhere(
       (DownloadRecord r) => !_isMissing(r),
@@ -672,6 +751,9 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     final DownloadRecord? runningRecord = _runningRecord;
     final bool hasRunning = snapshot != null || runningRecord != null;
     final bool hasWaiting = visibleWaiting.isNotEmpty || fallbackWaiting > 0;
+    final bool hasCards =
+        hasRunning || hasWaiting || reading.isNotEmpty || failed.isNotEmpty;
+    final LinkCardsController? linkCards = widget.linkCards;
 
     return CustomScrollView(
       slivers: <Widget>[
@@ -687,8 +769,16 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   onShare: () => unawaited(_shareRecord(latest)),
                   onMore: () => unawaited(_showVideoMenu(latest)),
                 ),
-              if (latest != null && (hasRunning || hasWaiting))
-                const SizedBox(height: 16),
+              if (latest != null && hasCards) const SizedBox(height: 16),
+              for (int i = 0; i < reading.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(height: 10),
+                ReadingLinkCard(
+                  url: reading[i].pageUrl ?? reading[i].title,
+                  onCancel: () => unawaited(linkCards?.removeCard(reading[i])),
+                ),
+              ],
+              if (reading.isNotEmpty && (hasRunning || failed.isNotEmpty || hasWaiting))
+                const SizedBox(height: 10),
               if (snapshot != null)
                 _buildActiveCard()
               else if (runningRecord != null)
@@ -698,7 +788,23 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   progress: runningRecord.progress,
                   onCancel: () => widget.downloads?.cancelJob(runningRecord.id),
                 ),
-              if (hasRunning && hasWaiting) const SizedBox(height: 10),
+              if (hasRunning && (failed.isNotEmpty || hasWaiting))
+                const SizedBox(height: 10),
+              for (int i = 0; i < failed.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(height: 10),
+                FailedCard(
+                  record: failed[i],
+                  isBusy: linkCards?.updatingCardId == failed[i].id &&
+                      (linkCards?.isUpdateBusy ?? false),
+                  statusMessage: linkCards?.updatingCardId == failed[i].id
+                      ? linkCards?.updateMessage
+                      : null,
+                  onAction: (FailureCardButton button) =>
+                      linkCards?.handleCardAction(failed[i], button),
+                  onRemove: () => unawaited(linkCards?.removeCard(failed[i])),
+                ),
+              ],
+              if (failed.isNotEmpty && hasWaiting) const SizedBox(height: 10),
               if (hasWaiting)
                 WaitingDownloadsSection(
                   records: visibleWaiting,

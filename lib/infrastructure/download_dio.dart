@@ -10,3 +10,12 @@ Dio createDownloadDio({Duration silence = const Duration(seconds: 60)}) => Dio(
     receiveTimeout: silence,
   ),
 );
+
+/// Whether [e] means the site could not be reached or stopped answering.
+bool isConnectionLost(DioException e) => switch (e.type) {
+  DioExceptionType.connectionError ||
+  DioExceptionType.connectionTimeout ||
+  DioExceptionType.sendTimeout ||
+  DioExceptionType.receiveTimeout => true,
+  _ => false,
+};

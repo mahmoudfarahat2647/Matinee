@@ -4,11 +4,17 @@ import 'media_info.dart';
 
 /// Follow-up action offered when reading a link fails.
 enum LinkFailureAction {
-  /// No retry or update button is shown.
+  /// No action button is shown.
   none,
 
   /// Offer to read the same link again.
   retry,
+
+  /// Offer to open the link in the Browser tab.
+  open,
+
+  /// Offer to open the source page in the Browser tab.
+  openPage,
 
   /// Offer to update the extraction engine and then read the link again.
   updateEngine,
@@ -92,6 +98,9 @@ class ReadLinkUseCase {
   /// Whether an extraction started by [read] has not yet settled.
   bool _reading = false;
 
+  /// A use case on the same extractor whose engine updates no link supersedes.
+  ReadLinkUseCase forEngineUpdates() => ReadLinkUseCase(_extractor);
+
   /// Drops any in-flight link read or engine update result.
   void cancel() {
     _linkCount++;
@@ -125,20 +134,29 @@ class ReadLinkUseCase {
   }
 
   /// Maps [failure] for [url] to its next step without inspecting UI state.
+  ///
+  /// Failed links never open the browser automatically; the user chooses Open
+  /// or Open page on the card.
   static ReadLinkFailed resultForFailure(String url, MediaFailure failure) {
-    final bool isHopeless =
-        failure == MediaFailure.drmProtected ||
-        failure == MediaFailure.liveStream ||
-        failure == MediaFailure.cancelled;
     final LinkFailureAction action = switch (failure) {
       MediaFailure.engineOutdated => LinkFailureAction.updateEngine,
-      MediaFailure.network => LinkFailureAction.retry,
-      _ => LinkFailureAction.none,
+      MediaFailure.network ||
+      MediaFailure.noSpace ||
+      MediaFailure.rateLimited ||
+      MediaFailure.saveFailed => LinkFailureAction.retry,
+      MediaFailure.unsupported ||
+      MediaFailure.unknown ||
+      MediaFailure.loginRequired ||
+      MediaFailure.privateVideo => LinkFailureAction.open,
+      MediaFailure.linkExpired => LinkFailureAction.openPage,
+      MediaFailure.drmProtected ||
+      MediaFailure.liveStream ||
+      MediaFailure.cancelled => LinkFailureAction.none,
     };
     return ReadLinkFailed(
       url,
       failure,
-      openInBrowser: !isHopeless,
+      openInBrowser: false,
       action: action,
     );
   }

@@ -5,13 +5,15 @@ import 'download_record.dart';
 import 'download_snapshot.dart';
 import 'download_video_use_case.dart';
 import 'i_download_store.dart';
+import 'i_file_downloader.dart';
 import 'i_media_downloader.dart';
 import 'i_media_extractor.dart';
 import 'i_storage_gateway.dart';
+import 'link_failure_display.dart';
 import 'media_file_name.dart';
 import 'video_url_matcher.dart';
 
-const String _noSpaceText = 'Not enough free space on this phone.';
+final String _noSpaceText = FailureCardDisplay.noSpace.message;
 
 const Duration _retryDelay = Duration(milliseconds: 500);
 
@@ -83,11 +85,13 @@ class DownloadWorker {
         );
         int added = 0;
         for (final DownloadRecord row in waiting) {
-          if (_running?.job.id == row.id ||
+          final DownloadJob? job = row.job;
+          if (job == null ||
+              _running?.job.id == row.id ||
               _jobs.any((DownloadJob j) => j.id == row.id)) {
             continue;
           }
-          _jobs.add(row.job);
+          _jobs.add(job);
           added++;
         }
         if (added > 0) {
@@ -330,9 +334,7 @@ class DownloadWorker {
     SavedFile? savedFile;
     void fail(String error) {
       if (saved.isCompleted) return;
-      saved.completeError(
-        _DirectFailure(_isDiskFull(error) ? _noSpaceText : error),
-      );
+      saved.completeError(_DirectFailure(_explainDirect(error)));
     }
 
     unawaited(
@@ -383,9 +385,9 @@ class DownloadWorker {
     } catch (e) {
       if (_isDiskFull(e)) {
         await _media.discard(_withoutInfoFile(job));
-        throw const _DirectFailure(_noSpaceText);
+        throw _DirectFailure(_noSpaceText);
       }
-      throw _DirectFailure('Save failed: $e');
+      throw _DirectFailure(FailureCardDisplay.saveFailed.message);
     }
     await _media.discard(job);
     return saved;
@@ -526,18 +528,46 @@ class DownloadWorker {
     return text.contains('No space left') || text.contains('disk is full');
   }
 
+  static String _explainDirect(String error) {
+    if (error == kWebPageInsteadOfVideo) return error;
+    if (_isDiskFull(error)) return _noSpaceText;
+    final String lower = error.toLowerCase();
+    if (lower.contains('http 429') ||
+        lower.contains('too many requests') ||
+        lower.contains('rate-limit')) {
+      return FailureCardDisplay.rateLimited.message;
+    }
+    if (lower.contains('http 403') ||
+        lower.contains('http 410') ||
+        lower.contains('expired')) {
+      return FailureCardDisplay.linkExpired.message;
+    }
+    if (lower.contains('connection was lost') ||
+        lower.contains('timed out') ||
+        lower.contains('connection reset') ||
+        lower.contains('connection refused') ||
+        lower.contains('name resolution') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('socketexception')) {
+      return FailureCardDisplay.network.message;
+    }
+    if (lower.contains('save failed') || lower.contains('couldn’t save')) {
+      return FailureCardDisplay.saveFailed.message;
+    }
+    if (lower.contains('encrypted') || lower.contains('drm')) {
+      return FailureCardDisplay.drmProtected.message;
+    }
+    if (lower.contains('live stream') || lower.contains('this is live')) {
+      return FailureCardDisplay.liveStream.message;
+    }
+    return FailureCardDisplay.downloadUnknown.message;
+  }
+
   static String _explain(Object error) => switch (error) {
     _DirectFailure(:final String message) => message,
-    MediaExtractionException(:final MediaFailure failure, :final String detail) =>
-      switch (failure) {
-        MediaFailure.noSpace => _noSpaceText,
-        MediaFailure.network =>
-          'No connection to the site. Check your internet and try again.',
-        MediaFailure.engineOutdated =>
-          'The site refused the download. Updating yt-dlp usually fixes it.',
-        _ => detail.isEmpty ? 'Download failed' : detail,
-      },
-    _ => error.toString(),
+    MediaExtractionException(:final MediaFailure failure) =>
+      FailureCardDisplay.forDownloadFailure(failure).message,
+    _ => FailureCardDisplay.downloadUnknown.message,
   };
 }
 

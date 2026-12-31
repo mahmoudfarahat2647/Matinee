@@ -360,6 +360,7 @@ class HlsDownloadService implements IHlsDownloader {
     if (e.type == DioExceptionType.cancel) {
       return 'Download cancelled';
     }
+    if (isConnectionLost(e)) return 'Download failed — the connection was lost';
     final int? statusCode = e.response?.statusCode;
     final String detail = e.message ?? e.toString();
     return statusCode == null

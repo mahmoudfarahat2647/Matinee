@@ -14,10 +14,12 @@ import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
+import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
 import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
@@ -101,6 +103,7 @@ class _BrowserPageState extends State<BrowserPage> {
   final PageVideos _pageVideos = PageVideos();
 
   late final DownloadController _downloads;
+  late final LinkCardsController _linkCards;
   ReadLinkUseCase? _readLink;
 
   StreamSubscription<DownloadRequest>? _detectSub;
@@ -139,6 +142,19 @@ class _BrowserPageState extends State<BrowserPage> {
       onWebPageDetected: _handleWebPageDownloadFailure,
     )..start();
 
+    _linkCards = LinkCardsController(
+      store: widget.downloadStore,
+      readLink: _readLink,
+      updater: widget.engineUpdater,
+      isDownloadRunning: () => _downloads.current != null,
+      onVideos: (List<MediaInfo> videos) => unawaited(_showOptions(videos)),
+      onRetryDownload: (DownloadJob job) => unawaited(_downloads.enqueue(job)),
+      onOpenBrowser: (String url) {
+        if (mounted) _openPage(url);
+      },
+    );
+    _downloads.addListener(_linkCards.onDownloadsChanged);
+
     // Subscribe to detected videos (initial emission + enrichment re-emissions).
     _detectSub = widget.detectUseCase.videos.listen(_onVideoDetected);
 
@@ -154,6 +170,8 @@ class _BrowserPageState extends State<BrowserPage> {
     _shareSub?.cancel();
     _shareSub = null;
     _cancelPasteScanTimeout();
+    _downloads.removeListener(_linkCards.onDownloadsChanged);
+    _linkCards.dispose();
     _downloads.dispose();
     super.dispose();
   }
@@ -204,16 +222,19 @@ class _BrowserPageState extends State<BrowserPage> {
   void _onSharedUrlReceived(String url) {
     if (!mounted) return;
     _selectTab(0);
-    _openLink(url);
+    final String? link = VideoUrlMatcher.extractFirstUrl(url);
+    if (link == null || link.isEmpty) {
+      _showMessage('No link in what you shared');
+      return;
+    }
+    _openLink(link);
   }
 
   /// Opens a link handed to the app (shared or pasted).
   ///
   /// Direct media links are offered for download straight away. Page links are
-  /// read by [BrowserPage.mediaExtractor]; without a result they are opened in
-  /// the WebView and scanned for videos with a 25s timeout. A link
-  /// only named like a video (file-sharing pages do this) is opened as a page
-  /// once the server answers with one.
+  /// read by [BrowserPage.mediaExtractor] as a card on Home; failed links stay
+  /// as cards and never open the browser by themselves.
   void _openLink(String url) {
     _leaveLink();
     // Videos of the previous page are not what the user just asked for.
@@ -226,128 +247,14 @@ class _BrowserPageState extends State<BrowserPage> {
       _showMessage('Video link ready — tap the download button');
       return;
     }
-    final ReadLinkUseCase? readLink = _readLink;
-    if (readLink == null) {
-      _openPage(url);
-    } else {
-      unawaited(_extract(readLink, url));
-    }
+    unawaited(_linkCards.openPageLink(url));
   }
 
   /// Forgets the link opened last, along with anything shown about it.
   void _leaveLink() {
-    _readLink?.cancel();
+    _linkCards.cancelActiveRead();
     if (_optionsOpen) Navigator.of(context).pop();
     if (_linkNotice != null) setState(() => _linkNotice = null);
-  }
-
-  /// Reads the videos behind [url] and offers their qualities.
-  Future<void> _extract(ReadLinkUseCase readLink, String url) async {
-    setState(
-      () => _linkNotice = LinkNotice(
-        'Getting video details…',
-        isBusy: true,
-        actionLabel: 'Open in browser',
-        onAction: () {
-          _leaveLink();
-          _openPage(url);
-        },
-      ),
-    );
-    final ReadLinkResult result = await readLink.read(url);
-    if (!mounted) return;
-    switch (result) {
-      case ReadLinkSuperseded():
-        return;
-      case ReadLinkVideos(:final List<MediaInfo> videos):
-        setState(() => _linkNotice = null);
-        unawaited(_showOptions(videos));
-      case ReadLinkFailed():
-        _onExtractionFailed(result);
-    }
-  }
-
-  /// Explains [result] and leaves its link to the browser where that may help.
-  void _onExtractionFailed(ReadLinkFailed result) {
-    final String? message = switch (result.failure) {
-      MediaFailure.loginRequired => 'This video needs you to sign in.',
-      MediaFailure.privateVideo =>
-        'This video is private. Only accounts that were given access can '
-            'download it.',
-      MediaFailure.drmProtected =>
-        "This video is DRM-protected and can't be downloaded.",
-      MediaFailure.engineOutdated =>
-        'yt-dlp could not read this page. Updating yt-dlp usually fixes it.',
-      MediaFailure.liveStream =>
-        "Live streams can't be downloaded. Try again after the stream ends.",
-      MediaFailure.noSpace => 'Not enough free space on this phone.',
-      MediaFailure.network =>
-        'No connection to the site. Check your internet and try again.',
-      MediaFailure.unsupported ||
-      MediaFailure.unknown ||
-      MediaFailure.cancelled => null,
-    };
-    setState(
-      () => _linkNotice = message == null
-          ? null
-          : switch (result.action) {
-              LinkFailureAction.updateEngine =>
-                _updateNotice(result.url, message),
-              LinkFailureAction.retry => LinkNotice(
-                message,
-                actionLabel: 'Retry',
-                onAction: () => _openLink(result.url),
-              ),
-              LinkFailureAction.none => LinkNotice(message),
-            },
-    );
-    if (result.openInBrowser) _openPage(result.url);
-  }
-
-  LinkNotice _updateNotice(String url, String message) {
-    final IEngineUpdater? updater = widget.engineUpdater;
-    final ReadLinkUseCase? readLink = _readLink;
-    if (updater == null || readLink == null) return LinkNotice(message);
-    return LinkNotice(
-      message,
-      actionLabel: 'Update',
-      onAction: () => unawaited(_updateEngine(readLink, updater, url)),
-    );
-  }
-
-  /// Updates the engine, then reads [url] again if that installed something.
-  Future<void> _updateEngine(
-    ReadLinkUseCase readLink,
-    IEngineUpdater updater,
-    String url,
-  ) async {
-    setState(
-      () => _linkNotice = const LinkNotice('Updating yt-dlp…', isBusy: true),
-    );
-    final EngineUpdateOutcome outcome = await readLink.updateEngine(updater);
-    if (!mounted) return;
-    switch (outcome) {
-      case EngineUpdateOutcome.superseded:
-        return;
-      case EngineUpdateOutcome.updated:
-        _openLink(url);
-      case EngineUpdateOutcome.alreadyLatest:
-        setState(() => _linkNotice = const LinkNotice('yt-dlp is up to date'));
-      case EngineUpdateOutcome.busy:
-        setState(
-          () => _linkNotice = _updateNotice(
-            url,
-            'Wait for the current download to finish, then update.',
-          ),
-        );
-      case EngineUpdateOutcome.failed:
-        setState(
-          () => _linkNotice = _updateNotice(
-            url,
-            'Update failed. Check your internet and try again.',
-          ),
-        );
-    }
   }
 
   Future<void> _showOptions(List<MediaInfo> videos) async {
@@ -381,13 +288,17 @@ class _BrowserPageState extends State<BrowserPage> {
     _optionsOpen = false;
   }
 
-  bool _handleWebPageDownloadFailure(String url) {
+  bool _handleWebPageDownloadFailure(String jobId, String url) {
     // The background probe may already have opened the page.
-    if (_pageVideos.isWebPage(url)) return true;
+    if (_pageVideos.isWebPage(url)) {
+      unawaited(_linkCards.removeFailed(jobId));
+      return true;
+    }
     if (!_pageVideos.shouldOpenFailedDirectDownloadAsWebPage(url)) {
       return false;
     }
     _pageVideos.markAsWebPage(url);
+    unawaited(_linkCards.removeFailed(jobId));
     setState(() {});
     _openPage(url);
     return true;
@@ -486,8 +397,11 @@ class _BrowserPageState extends State<BrowserPage> {
       _openLink(pageUrl);
       return;
     }
-    final DownloadJob job = record.job;
+    final DownloadJob? job = record.job;
     switch (job) {
+      // A saved row always has its job; a link row is never missing.
+      case null:
+        break;
       // A new id: the old one belongs to the saved row, which stays listed.
       case DirectDownloadJob():
         unawaited(_downloads.startDownload(job.request));
@@ -676,6 +590,7 @@ class _BrowserPageState extends State<BrowserPage> {
                     VideosTab(
                       noticeBanner: _tabIndex == 0 ? noticeBanner : null,
                       downloads: _downloads,
+                      linkCards: _linkCards,
                       store: widget.downloadStore,
                       savedFiles: widget.savedFiles,
                       onDownloadAgain: _downloadAgain,

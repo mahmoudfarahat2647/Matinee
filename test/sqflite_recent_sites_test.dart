@@ -202,10 +202,22 @@ Future<Map<String, Object?>> _readSchema(String dbPath) async {
       columns[name] = await db.rawQuery('PRAGMA table_info($name)');
     }
   }
+  // SQLite quotes the identifier after ALTER TABLE ... RENAME TO.
+  final List<Map<String, Object?>> normalizedObjects = objects
+      .map(
+        (Map<String, Object?> obj) => <String, Object?>{
+          ...obj,
+          'sql': (obj['sql'] as String?)?.replaceFirst(
+            'CREATE TABLE "downloads"',
+            'CREATE TABLE downloads',
+          ),
+        },
+      )
+      .toList();
   await db.close();
   return <String, Object?>{
     'version': version.single.values.single,
-    'objects': objects,
+    'objects': normalizedObjects,
     'columns': columns,
   };
 }
@@ -388,7 +400,7 @@ void main() {
     });
     expect(find.text('Saved Clip'), findsOneWidget);
     expect(find.text('Play'), findsOneWidget);
-    expect((await tester.runAsync(() => _readSchema(dbPath)))!['version'], 3);
+    expect((await tester.runAsync(() => _readSchema(dbPath)))!['version'], 4);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -444,7 +456,7 @@ void main() {
     final Map<String, Object?> freshSchema = await _readSchema(freshPath);
     final Map<String, Object?> v1Schema = await _readSchema(fromV1Path);
     final Map<String, Object?> v2Schema = await _readSchema(fromV2Path);
-    expect(freshSchema['version'], 3);
+    expect(freshSchema['version'], 4);
     expect(v1Schema, equals(freshSchema));
     expect(v2Schema, equals(freshSchema));
   });
@@ -496,7 +508,7 @@ void main() {
 
     expect(factory.options, hasLength(3));
     for (final OpenDatabaseOptions opts in factory.options) {
-      expect(opts.version, 3);
+      expect(opts.version, 4);
       expect(opts.singleInstance, isTrue);
       expect((opts as dynamic).rollbackActiveTransactionOnOpen, isFalse);
       expect(opts.onCreate, isNotNull);

@@ -13,6 +13,7 @@ import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser_page.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
+import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +43,13 @@ class _FakeDownloadStore implements IDownloadStore {
     String? thumbnailPath,
     int? durationMs,
     String? qualityLabel,
+  }) async => true;
+
+  @override
+  Future<bool> addReading({
+    required String id,
+    required String pageUrl,
+    required String title,
   }) async => true;
 
   @override
@@ -477,6 +485,62 @@ void main() {
       expect(find.text('File missing'), findsOneWidget);
       expect(messages, isEmpty);
       expect(store.rows, hasLength(1));
+
+      await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
+    'a failed link card and the saved video menus work on the same screen',
+    (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      store.rows.addAll(<DownloadRecord>[
+        _savedRow('v1', title: 'Saved clip', position: 1, finishedAtMs: 1000),
+        const DownloadRecord(
+          id: 'link_1',
+          state: DownloadState.failed,
+          position: 2,
+          title: 'https://example.com/broken',
+          pageUrl: 'https://example.com/broken',
+          failureReason: 'Couldn’t read this link.',
+        ),
+      ]);
+      final LinkCardsController linkCards = LinkCardsController(
+        store: store,
+        isDownloadRunning: () => false,
+        onVideos: (_) {},
+        onRetryDownload: (_) {},
+        onOpenBrowser: (_) {},
+      );
+      addTearDown(linkCards.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              linkCards: linkCards,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(FailedCard), findsOneWidget);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LatestVideoCard), findsNothing);
+      expect(find.byType(FailedCard), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Remove'));
+      await tester.pumpAndSettle();
+      expect(store.rows, isEmpty);
 
       await tearDownVideos(tester);
     },

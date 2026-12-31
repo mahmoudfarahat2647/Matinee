@@ -29,7 +29,7 @@ class DownloadController extends ChangeNotifier {
   /// Handles a direct download URL that turned out to be a web page.
   ///
   /// Returns true when the caller handled the URL so no failure banner is shown.
-  final bool Function(String url) onWebPageDetected;
+  final bool Function(String jobId, String url) onWebPageDetected;
 
   DownloadSnapshot? _current;
   String? _lastSavedJobId;
@@ -132,7 +132,7 @@ class DownloadController extends ChangeNotifier {
       for (final DownloadRecord record in records) {
         final String reason = record.failureReason ?? '';
         final String message = reason.isEmpty
-            ? '${record.job.displayName} did not finish'
+            ? '${record.job?.displayName ?? record.title} did not finish'
             : 'Download failed: $reason';
         onRetryOffer(message, record.job);
       }
@@ -165,7 +165,7 @@ class DownloadController extends ChangeNotifier {
       case DownloadPhase.failed:
         if (job is DirectDownloadJob &&
             snapshot.message == kWebPageInsteadOfVideo &&
-            onWebPageDetected(job.request.url)) {
+            onWebPageDetected(job.id, job.request.url)) {
           return;
         }
         _showFailure(snapshot.message, job);

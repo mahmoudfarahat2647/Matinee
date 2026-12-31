@@ -56,6 +56,9 @@ class ReceiveShareGateway implements IReceiveShareGateway {
       final String? url = extractFirstUrl(candidate);
       if (url != null && url.isNotEmpty) {
         _emit(url);
+      } else if (candidate.isNotEmpty) {
+        // Signals a share with no link without changing IReceiveShareGateway.
+        _emit('');
       }
     }
     // Acknowledge consumption so the plugin does not re-deliver on next resume.

@@ -1612,14 +1612,31 @@ def check_play(newest_row):
         wait_for("returned to Matinee Videos tab", lambda: on_screen("Play"), timeout=20)
 
 
+def remove_failed_card():
+    """Removes the one failed card from Videos. Open leaves it there."""
+    tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
+    tap(wait_for("Remove button on failed card", lambda: on_screen("Remove")))
+    wait_for(
+        "removing the failed card returns to the Videos poster",
+        lambda: on_screen("Save your first video"),
+    )
+
+
 def check_sharing_and_saving(server, folder, clip_size, expected):
     """Shares links into the app and saves the same direct video twice."""
     share("Look https://example.com/?cold-start")
     wait_for(
-        "a share that launches the app opens the link",
-        lambda: on_screen("example.com/?cold-start"),
+        "a share that launches the app stays on Videos as a failed card",
+        lambda: on_screen("example.com/?cold-start")
+        and on_screen("Open")
+        and not on_screen("Go"),
     )
     assert_recent_apps_label()
+    tap(wait_for("Open button on failed card", lambda: on_screen("Open")))
+    wait_for(
+        "tapping Open opens the link in Browser",
+        lambda: on_screen("example.com/?cold-start") and on_screen("Go"),
+    )
 
     def sites():
         return [row["url"] for row in query_rows(folder, "SELECT url FROM sites")]
@@ -1629,14 +1646,35 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         lambda: sites() == ["https://example.com/?cold-start"],
         timeout=30,
     )
+    remove_failed_card()
 
     share("Look https://example.com/while-running")
     wait_for(
-        "a share while running opens the link",
-        lambda: on_screen("example.com/while-running"),
+        "a share while running shows a failed card on Videos",
+        lambda: on_screen("example.com/while-running")
+        and on_screen("Open")
+        and not on_screen("Go"),
     )
     assert_single_instance()
-    # The site has no such page and answers 404.
+    # The failed card must survive killing and reopening the app.
+    kill_in_background()
+    reopen()
+    wait_for(
+        "the failed card stays after restarting the app",
+        lambda: on_screen("example.com/while-running") and on_screen("Open"),
+    )
+    assert on_screen("Videos") and on_screen("Browser") and on_screen("Paste"), (
+        f"missing Videos tab chrome: {nodes()}"
+    )
+    remove_failed_card()
+    assert not on_screen("example.com/while-running"), (
+        f"removed card still shown: {nodes()}"
+    )
+    print("ok: failed card stays after restart until removed", flush=True)
+
+    # Opening the second failed page via Open still rejects failed pages from sites.
+    share("Look https://example.com/while-running")
+    tap(wait_for("Open button on failed card", lambda: on_screen("Open")))
     wait_for(
         "a page that failed says so",
         lambda: on_screen("This page didn’t load.") and on_screen("Retry"),
@@ -1648,19 +1686,23 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
 
     kill_in_background()
     reopen()
-    wait_for(
-        "the app reopens on the Videos tab",
-        lambda: on_screen("Save your first video"),
-    )
-    time.sleep(10)
-    assert on_screen("Save your first video"), f"unexpected screen: {nodes()}"
+    # The card opened above is still there.
+    remove_failed_card()
     assert not on_screen("example.com/while-running"), (
         f"replayed old share: {nodes()}"
     )
-    assert on_screen("Videos") and on_screen("Browser") and on_screen("Paste"), (
-        f"missing Videos tab chrome: {nodes()}"
-    )
     print("ok: reopening shows Videos tab and does not replay an old share", flush=True)
+
+    # Sharing text with no link shows the approved message and adds no card.
+    share("just some text with no link")
+    wait_for(
+        "share with no link says so",
+        lambda: on_screen("No link in what you shared"),
+    )
+    assert on_screen("Save your first video"), (
+        f"share with no link added a card: {nodes()}"
+    )
+    print("ok: share with no link shows the approved message", flush=True)
 
     # Invalid link typed into the link box shows the approved error message.
     link_box = wait_for(
@@ -1700,10 +1742,18 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     kill_in_background()
     share("Look https://example.com/after-kill")
     wait_for(
-        "a share after the app was killed opens the link",
-        lambda: on_screen("example.com/after-kill"),
+        "a share after the app was killed shows a failed card",
+        lambda: on_screen("example.com/after-kill") and on_screen("Open"),
     )
     assert_single_instance()
+    tap(wait_for("Open button on after-kill card", lambda: on_screen("Open")))
+    wait_for(
+        "tapping Open after kill opens the link",
+        lambda: on_screen("example.com/after-kill") and on_screen("Go"),
+    )
+    # check_leaving_browser_stops_media expects the poster on Videos.
+    remove_failed_card()
+    tap(wait_for("Browser tab is shown again", lambda: on_screen("Browser")))
     check_leaving_browser_stops_media(folder)
 
     # Proves that Python and yt-dlp really run on Android.

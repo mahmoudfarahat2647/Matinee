@@ -62,6 +62,24 @@ class MemoryDownloadStore implements IDownloadStore {
   }
 
   @override
+  Future<bool> addReading({
+    required String id,
+    required String pageUrl,
+    required String title,
+  }) async {
+    events.add('addReading:$id');
+    if (rows.containsKey(id)) return false;
+    rows[id] = DownloadRecord(
+      id: id,
+      state: DownloadState.reading,
+      position: _nextPosition++,
+      title: title,
+      pageUrl: pageUrl,
+    );
+    return true;
+  }
+
+  @override
   Future<DownloadRecord?> get(String jobId) async => rows[jobId];
 
   @override
@@ -96,6 +114,9 @@ class MemoryDownloadStore implements IDownloadStore {
     events.add('transition:$jobId:${from.name}->${to.name}');
     final DownloadRecord? existing = rows[jobId];
     if (existing == null || existing.state != from) return false;
+    final bool clearingFailure =
+        from == DownloadState.failed &&
+        (to == DownloadState.reading || to == DownloadState.waiting);
     rows[jobId] = DownloadRecord(
       id: existing.id,
       state: to,
@@ -108,14 +129,17 @@ class MemoryDownloadStore implements IDownloadStore {
       durationMs: existing.durationMs,
       qualityLabel: existing.qualityLabel,
       progress: progress ?? existing.progress,
-      failureReason: failureReason ?? existing.failureReason,
-      failureUnseen: failureUnseen ?? existing.failureUnseen,
+      failureReason:
+          failureReason ?? (clearingFailure ? null : existing.failureReason),
+      failureUnseen:
+          failureUnseen ?? (clearingFailure ? false : existing.failureUnseen),
       useMobileDataOnce: existing.useMobileDataOnce,
       removeAtMs: existing.removeAtMs,
       fileUri: fileUri ?? existing.fileUri,
       fileName: fileName ?? existing.fileName,
       sizeBytes: sizeBytes ?? existing.sizeBytes,
-      finishedAtMs: finishedAtMs ?? existing.finishedAtMs,
+      finishedAtMs:
+          finishedAtMs ?? (clearingFailure ? null : existing.finishedAtMs),
     );
     return true;
   }
@@ -274,6 +298,9 @@ class InProcessDownloadQueue implements IDownloadQueue {
   /// Thrown by [enqueue] when set.
   Object? refusal;
 
+  /// Keeps [enqueue] from reaching the worker, as before the service starts.
+  bool holdEnqueue = false;
+
   void publish(DownloadSnapshot snapshot) {
     _latest = snapshot.phase.isFinal ? null : snapshot;
     _snapshots.add(snapshot);
@@ -294,6 +321,7 @@ class InProcessDownloadQueue implements IDownloadQueue {
     final Object? error = refusal;
     if (error != null) throw error;
     enqueued.add(job);
+    if (holdEnqueue) return;
     await _worker.add(job);
   }
 
