@@ -614,5 +614,7 @@ jobs:
         run: |
           cat > notes.md <<'EOF'
           Install `app-arm64-v8a-release.apk` on most phones, or `app-armeabi-v7a-release.apk` on older 32-bit ones. `app-x86_64-release.apk` is for emulators.
+
+          Coming from Video Downloader 1.0.1 or older? Matinee installs as a separate app next to it, so remove the old app by hand. Your older videos stay in Downloads, but they do not show in Matinee.
           EOF
           gh release create "$TAG" apk/app-*-release.apk --target "$GITHUB_SHA" --title "Matinee $VERSION" --notes-file notes.md --generate-notes
