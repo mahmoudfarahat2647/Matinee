@@ -16,6 +16,7 @@ import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/preferred_quality.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser_page.dart';
+import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -101,11 +102,22 @@ class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality preferred = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
 
+  /// Holds [getPreferredQuality] open until completed, when set.
+  Completer<void>? readGate;
+
+  /// Thrown by [setPreferredQuality] when set.
+  Object? saveError;
+
   @override
-  Future<PreferredQuality> getPreferredQuality() async => preferred;
+  Future<PreferredQuality> getPreferredQuality() async {
+    await readGate?.future;
+    return preferred;
+  }
 
   @override
   Future<void> setPreferredQuality(PreferredQuality quality) async {
+    final Object? error = saveError;
+    if (error != null) throw error;
     preferred = quality;
   }
 
@@ -122,6 +134,9 @@ class _FakeSavedFiles implements ISavedFiles {
   Map<String, SavedFileCheck> checks = <String, SavedFileCheck>{};
   OpenFileResult openResult = OpenFileResult.opened;
   final List<String> opened = <String>[];
+
+  /// Holds [checkAll] open until completed, when set.
+  Completer<void>? checkGate;
 
   @override
   Future<OpenFileResult> open(
@@ -145,12 +160,28 @@ class _FakeSavedFiles implements ISavedFiles {
       DeleteFileResult.deleted;
 
   @override
-  Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async =>
-      <String, SavedFileCheck>{
-        for (final String uri in uris)
-          uri: checks[uri] ??
-              const SavedFileCheck(status: SavedFileStatus.exists),
-      };
+  Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async {
+    await checkGate?.future;
+    return <String, SavedFileCheck>{
+      for (final String uri in uris)
+        uri: checks[uri] ??
+            const SavedFileCheck(status: SavedFileStatus.exists),
+    };
+  }
+}
+
+/// Store that removes rows only once [gate] completes, when it is set.
+class _SlowDeleteStore extends MemoryDownloadStore {
+  Completer<void>? gate;
+
+  @override
+  Future<bool> deleteIfState({
+    required String jobId,
+    required DownloadState expectedState,
+  }) async {
+    await gate?.future;
+    return super.deleteIfState(jobId: jobId, expectedState: expectedState);
+  }
 }
 
 class _UnusedStorage implements IStorageGateway {
@@ -167,6 +198,7 @@ void main() {
   late _FakeExtractor extractor;
   late _FakeUpdater updater;
   late InProcessDownloadQueue queue;
+  late WebViewVideoSniffer sniffer;
 
   Future<void> pumpPage(
     WidgetTester tester, {
@@ -179,7 +211,7 @@ void main() {
     share = FakeShareGateway();
     extractor = _FakeExtractor();
     updater = _FakeUpdater();
-    final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
+    sniffer = WebViewVideoSniffer();
     final _UnusedStorage storage = _UnusedStorage();
     queue = InProcessDownloadQueue(
       direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
@@ -726,6 +758,9 @@ void main() {
         extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
         await settle(tester);
 
+        // Turned on, it still does not cover the full list.
+        await tester.tap(find.text('Always use what I pick'));
+        await settle(tester);
         await tester.tap(find.text('All qualities'));
         await settle(tester);
 
@@ -921,5 +956,285 @@ void main() {
         await tearDownPage(tester);
       },
     );
+
+    /// Stores the 720p video behind [_link] as saved in `content://media/1`.
+    Future<void> addSaved(MemoryDownloadStore store) async {
+      const MediaDownloadJob job = MediaDownloadJob(
+        id: 'old',
+        title: 'Multi clip',
+        pageUrl: _link,
+        infoFilePath: '/cache/old.json',
+        formatSelector: '136+140',
+        kind: MediaOptionKind.video,
+        videoKey: 'youtube multi',
+        qualityLabel: '720p',
+      );
+      await store.addWaiting(
+        job,
+        pageUrl: _link,
+        videoKey: job.videoKey,
+        qualityLabel: job.qualityLabel,
+      );
+      await store.transition(
+        jobId: job.id,
+        from: DownloadState.waiting,
+        to: DownloadState.saved,
+        fileUri: 'content://media/1',
+        fileName: 'Multi clip.mp4',
+      );
+    }
+
+    /// Shares [_link] and answers with [multiQualityInfo].
+    Future<void> shareMultiClip(WidgetTester tester) async {
+      await shareLink(tester, _link);
+      extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
+      await settle(tester);
+    }
+
+    testWidgets('a choice that could not be remembered does not say it was', (
+      WidgetTester tester,
+    ) async {
+      final _MemorySettingsStore settings = _MemorySettingsStore()
+        ..saveError = StateError('database is locked');
+      await pumpPage(tester, settingsStore: settings);
+      await shareMultiClip(tester);
+      await tester.tap(find.text('Always use what I pick'));
+      await settle(tester);
+      await tester.tap(find.text('Good'));
+      await settle(tester);
+
+      expect(find.textContaining('from now on'), findsNothing);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a newer link closes Already downloaded', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      await addSaved(store);
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: _FakeSavedFiles(),
+      );
+      await shareMultiClip(tester);
+      expect(find.text('Already downloaded'), findsOneWidget);
+
+      await shareLink(tester, 'https://example.com/newer');
+      expect(find.text('Already downloaded'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a late check of an earlier link does not cover a newer one', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      await addSaved(store);
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: savedFiles,
+      );
+      final Completer<void> gate = savedFiles.checkGate = Completer<void>();
+      await shareMultiClip(tester);
+      await shareLink(tester, 'https://example.com/newer');
+      gate.complete();
+      await settle(tester);
+
+      expect(find.text('Already downloaded'), findsNothing);
+      expect(queue.enqueued, isEmpty);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a link replaced while its row is removed opens no screen', (
+      WidgetTester tester,
+    ) async {
+      final _SlowDeleteStore store = _SlowDeleteStore();
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore(),
+      );
+      final Completer<void> gate = store.gate = Completer<void>();
+      await shareMultiClip(tester);
+      await shareLink(tester, 'https://example.com/newer');
+      gate.complete();
+      await settle(tester);
+
+      expect(find.text('Choose quality'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a link that was read or replaced leaves no card behind', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        store: MemoryDownloadStore(),
+        settingsStore: _MemorySettingsStore(),
+      );
+      await shareMultiClip(tester);
+      await tester.tap(find.byTooltip('Back'));
+      await settle(tester);
+      expect(find.text('Choose quality'), findsNothing);
+      expect(find.text('Reading the link…'), findsNothing);
+
+      await shareLink(tester, _link);
+      expect(find.text('Reading the link…'), findsOneWidget);
+      await shareLink(tester, 'https://cdn.example.com/direct.mp4');
+      await tester.tap(find.byTooltip('Back'));
+      await settle(tester);
+      expect(find.text('Reading the link…'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a video link that proves to be a page asks nothing', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://files.example.com/s/clip.mp4?dl=0';
+      final _MemorySettingsStore settings = _MemorySettingsStore();
+      final Completer<void> gate = settings.readGate = Completer<void>();
+      await pumpPage(tester, settingsStore: settings);
+      await shareLink(tester, url);
+      // The background probe answers before the setting is read.
+      sniffer.handleUrl(url, contentType: 'text/html');
+      await settle(tester);
+      ensureBrowserCreated();
+      gate.complete();
+      await settle(tester);
+
+      expect(platform.loadedUrls, <String>[url]);
+      expect(find.text('Original'), findsNothing);
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a file that went missing before Play is marked as missing', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      await addSaved(store);
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: savedFiles,
+      );
+      await shareMultiClip(tester);
+      savedFiles
+        ..openResult = OpenFileResult.missing
+        ..checks['content://media/1'] = SavedFileCheck.missing;
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('Play'),
+        ),
+      );
+      await settle(tester);
+
+      expect(
+        find.descendant(
+          of: find.byType(VideosTab),
+          matching: find.text('File missing'),
+        ),
+        findsOneWidget,
+      );
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a video whose file was deleted downloads again unasked', (
+      WidgetTester tester,
+    ) async {
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles()
+        ..checks['content://media/1'] = SavedFileCheck.missing;
+      await addSaved(store);
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: savedFiles,
+      );
+      await shareMultiClip(tester);
+
+      expect(find.text('Already downloaded'), findsNothing);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a direct link knows its earlier download', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://cdn.example.com/direct.mp4';
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: _FakeSavedFiles(),
+      );
+      await store.addWaiting(
+        DirectDownloadJob(
+          id: 'old',
+          request: DownloadRequest(
+            url: url,
+            suggestedFileName: 'direct.mp4',
+            detectedAt: DateTime(2026),
+          ),
+        ),
+        pageUrl: url,
+        videoKey: url,
+      );
+      await shareLink(tester, url);
+      expect(find.text('Already downloading'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+
+      await store.transition(
+        jobId: 'old',
+        from: DownloadState.waiting,
+        to: DownloadState.saved,
+        fileUri: 'content://media/2',
+        fileName: 'direct.mp4',
+      );
+      await shareLink(tester, url);
+      expect(find.text('Already downloaded'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+
+      await tester.tap(find.text('Download again'));
+      await settle(tester);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
+
+    testWidgets('a video in the browser asks whatever is preferred', (
+      WidgetTester tester,
+    ) async {
+      await pumpPage(
+        tester,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+      );
+      await tester.tap(find.text('Browser'));
+      await settle(tester);
+      ensureBrowserCreated();
+      await settle(tester);
+      platform.showPage('https://site.example.com/watch/1');
+      await platform.request('https://cdn.example.com/movie.mp4');
+      await settle(tester);
+      expect(queue.enqueued, isEmpty);
+
+      await tester.tap(find.byIcon(Icons.download));
+      await settle(tester);
+      expect(find.text('Videos found (1)'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+
+      await tester.tap(find.text('Save'));
+      await settle(tester);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
   });
 }

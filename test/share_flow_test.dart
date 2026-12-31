@@ -510,7 +510,11 @@ void main() {
 
       expect(find.text('Original'), findsOneWidget);
       expect(find.text('https://cdn.example.com/movie.mp4'), findsOneWidget);
-      expect(find.text('https://cdn.example.com/first.mp4'), findsNothing);
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.download));
+      await tester.pumpAndSettle();
+      expect(find.text('Videos found (1)'), findsOneWidget);
       await tearDownPage(tester);
     });
 
