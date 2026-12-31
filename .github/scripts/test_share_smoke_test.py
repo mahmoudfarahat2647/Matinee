@@ -576,13 +576,17 @@ class EnginePrepareHelpersTest(unittest.TestCase):
             mock.patch.object(smoke, "ensure_root"),
             mock.patch.object(smoke, "list_dir", return_value=[]),
             mock.patch.object(smoke, "reopen") as reopen_mock,
+            mock.patch.object(smoke.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")
 
         reopen_mock.assert_called_once()
-        self.assertTrue(any("pm clear" in c[-1] for c in commands))
-        self.assertTrue(any("ACTION_SEND" in c[-1] or "action.SEND" in c[-1] for c in commands))
+        shell_cmds = [c[-1] for c in commands]
+        force_stop_idx = next(i for i, cmd in enumerate(shell_cmds) if "am force-stop" in cmd)
+        clear_idx = next(i for i, cmd in enumerate(shell_cmds) if "pm clear" in cmd)
+        self.assertLess(force_stop_idx, clear_idx)
+        self.assertTrue(any("action.SEND" in cmd for cmd in shell_cmds))
 
     def test_share_while_engine_prepares_fails_if_already_done_or_not_started(self):
         for status in ("ALREADY_DONE", "NOT_STARTED"):
@@ -594,6 +598,7 @@ class EnginePrepareHelpersTest(unittest.TestCase):
                 mock.patch.object(smoke, "ensure_root"),
                 mock.patch.object(smoke, "list_dir", return_value=[]),
                 mock.patch.object(smoke, "reopen"),
+                mock.patch.object(smoke.time, "sleep"),
                 self.assertRaisesRegex(AssertionError, status),
             ):
                 smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")

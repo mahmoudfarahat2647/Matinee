@@ -585,8 +585,11 @@ class AlternatingRunsTest(unittest.TestCase):
             elapsed, err = cmp_tool.time_first_link(prepared, 1)
 
         self.assertEqual((elapsed, err), (6500.0, 150.0))
-        self.assertTrue(any("pm clear" in c[-1] for c in adb_calls))
-        self.assertTrue(any("POST_NOTIFICATIONS" in c[-1] for c in adb_calls))
+        shell_cmds = [c[-1] for c in adb_calls]
+        force_stop_idx = next(i for i, cmd in enumerate(shell_cmds) if "am force-stop" in cmd)
+        clear_idx = next(i for i, cmd in enumerate(shell_cmds) if "pm clear" in cmd)
+        self.assertLess(force_stop_idx, clear_idx)
+        self.assertTrue(any("POST_NOTIFICATIONS" in cmd for cmd in shell_cmds))
         self.assertIn(cmp_tool.FIRST_LINK_OPEN_WAIT_SECONDS, sleeps)
         self.assertIn("watch.html", measure_mock.call_args.args[0])
 

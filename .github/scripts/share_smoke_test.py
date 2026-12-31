@@ -1241,11 +1241,14 @@ def engine_is_prepared():
 def share_while_engine_prepares(url):
     """Opens a freshly cleared app and shares [url] while the engine is still unpacking."""
     ensure_root()
+    adb("shell", "input keyevent KEYCODE_HOME")
+    adb("shell", f"am force-stop {PACKAGE}")
     adb("shell", f"pm clear {PACKAGE}")
     adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
     assert not list_dir(NO_BACKUP_ENGINE), (
         f"engine files survived pm clear: {list_dir(NO_BACKUP_ENGINE)}"
     )
+    time.sleep(1.5)
     reopen()
     # Catch background preparation on-device as soon as it starts so the share
     # arrives before unpacking finishes.

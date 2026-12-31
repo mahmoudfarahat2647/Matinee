@@ -905,14 +905,15 @@ def time_share(build: PreparedBuild, number: int) -> tuple[float, float]:
 
 def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
     """Resets app data, keeps the app open for a fixed time, then times the first share."""
+    adb("shell", "input keyevent KEYCODE_HOME")
+    adb("shell", f"am force-stop {shlex.quote(build.package)}")
     adb("shell", f"pm clear {shlex.quote(build.package)}")
     adb(
         "shell",
         f"pm grant {shlex.quote(build.package)} android.permission.POST_NOTIFICATIONS",
         check=False,
     )
-    adb("shell", "input keyevent KEYCODE_HOME")
-    time.sleep(0.8)
+    time.sleep(1.5)
     _dispatch_launch(build.activity)
     wait_for_ui_texts(
         LAUNCH_INDICATOR_TEXTS,
