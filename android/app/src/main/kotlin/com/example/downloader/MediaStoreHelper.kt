@@ -1,5 +1,6 @@
 package com.example.downloader
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -7,6 +8,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -19,6 +21,7 @@ import android.provider.OpenableColumns
 import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -268,7 +271,7 @@ object MediaStoreHelper {
         return if (uriString.startsWith("content://")) {
             checkContentUri(context, uriString)
         } else {
-            checkLegacyPath(uriString)
+            checkLegacyPath(context, uriString)
         }
     }
 
@@ -310,9 +313,10 @@ object MediaStoreHelper {
             }
             // On Android 10 a deleted file's MediaStore row can remain until a
             // scan; opening its descriptor confirms the underlying file exists.
+            // A null descriptor means the provider failed, not that the file did.
             try {
                 val fd = context.contentResolver.openAssetFileDescriptor(uri, "r")
-                    ?: return FileCheckResult(STATUS_MISSING)
+                    ?: return FileCheckResult(STATUS_UNKNOWN)
                 fd.close()
             } catch (_: FileNotFoundException) {
                 return FileCheckResult(STATUS_MISSING)
@@ -325,11 +329,13 @@ object MediaStoreHelper {
         }
     }
 
-    private fun checkLegacyPath(uriString: String): FileCheckResult {
+    private fun checkLegacyPath(context: Context, uriString: String): FileCheckResult {
         return try {
             val path = uriString.removePrefix("file://")
             val file = File(path)
             if (!file.exists() || !file.isFile) {
+                // Without the permission or the storage every file looks gone.
+                if (!canReadDownloads(context)) return FileCheckResult(STATUS_UNKNOWN)
                 FileCheckResult(STATUS_MISSING)
             } else {
                 FileCheckResult(
@@ -341,6 +347,17 @@ object MediaStoreHelper {
         } catch (_: Exception) {
             FileCheckResult(STATUS_UNKNOWN)
         }
+    }
+
+    /** Whether Android 7-9 lets the app see the files in Downloads now. */
+    private fun canReadDownloads(context: Context): Boolean {
+        val state = Environment.getExternalStorageState()
+        val mounted = state == Environment.MEDIA_MOUNTED ||
+            state == Environment.MEDIA_MOUNTED_READ_ONLY
+        return mounted && ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun resolveUri(context: Context, uriString: String): Uri? {

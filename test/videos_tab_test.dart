@@ -22,8 +22,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/fake_browser.dart';
 import 'support/in_process_download_queue.dart';
 
+typedef _Transition = ({
+  String jobId,
+  DownloadState from,
+  DownloadState to,
+  String? fileName,
+  int? sizeBytes,
+});
+
 class _FakeDownloadStore implements IDownloadStore {
   final List<DownloadRecord> rows = <DownloadRecord>[];
+  bool failDeletes = false;
 
   @override
   Future<bool> addWaiting(
@@ -40,6 +49,7 @@ class _FakeDownloadStore implements IDownloadStore {
     required String jobId,
     required DownloadState expectedState,
   }) async {
+    if (failDeletes) throw StateError('database is busy');
     final int before = rows.length;
     rows.removeWhere(
       (DownloadRecord r) => r.id == jobId && r.state == expectedState,
@@ -83,12 +93,17 @@ class _FakeDownloadStore implements IDownloadStore {
     int? sizeBytes,
     int? finishedAtMs,
   }) async {
-    transitions.add((jobId: jobId, fileName: fileName, sizeBytes: sizeBytes));
+    transitions.add((
+      jobId: jobId,
+      from: from,
+      to: to,
+      fileName: fileName,
+      sizeBytes: sizeBytes,
+    ));
     return true;
   }
 
-  final List<({String jobId, String? fileName, int? sizeBytes})> transitions =
-      <({String jobId, String? fileName, int? sizeBytes})>[];
+  final List<_Transition> transitions = <_Transition>[];
 
   @override
   Future<bool> updateProgress({
@@ -178,6 +193,7 @@ DownloadRecord _savedRow(
   String? qualityLabel,
   int? sizeBytes,
   String? thumbnailPath,
+  String? pageUrl,
 }) => DownloadRecord(
   id: id,
   state: DownloadState.saved,
@@ -191,6 +207,7 @@ DownloadRecord _savedRow(
       detectedAt: DateTime(2026),
     ),
   ),
+  pageUrl: pageUrl,
   fileUri: fileUri ?? 'content://media/external/downloads/$id',
   fileName: fileName ?? '$id.mp4',
   durationMs: durationMs,
@@ -270,6 +287,200 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 20));
   }
+
+  /// Pumps the whole page over one store shared with the download queue, as on
+  /// the phone, holding the single saved [row].
+  Future<({InProcessDownloadQueue queue, _FakeSavedFiles files})> pumpSaved(
+    WidgetTester tester,
+    DownloadRecord row, {
+    List<DownloadRecord> unseenFailures = const <DownloadRecord>[],
+    Map<String, SavedFileCheck> checks = const <String, SavedFileCheck>{},
+  }) async {
+    final MemoryDownloadStore store = MemoryDownloadStore()..rows[row.id] = row;
+    final _FakeSavedFiles files = _FakeSavedFiles()..checks = checks;
+    final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
+    final _UnusedStorage storage = _UnusedStorage();
+    final InProcessDownloadQueue queue = InProcessDownloadQueue(
+      direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
+      storage: storage,
+      store: store,
+    )..unseenFailures = List<DownloadRecord>.of(unseenFailures);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: MatineeTheme.dark(),
+        home: BrowserPage(
+          detector: sniffer,
+          detectUseCase: DetectVideoUseCase(sniffer),
+          downloadQueue: queue,
+          receiveShareGateway: FakeShareGateway(),
+          downloadStore: store,
+          savedFiles: files,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return (queue: queue, files: files);
+  }
+
+  DownloadRecord missingRow({String? pageUrl}) => _savedRow(
+    'gone',
+    title: 'Gone clip',
+    position: 1,
+    finishedAtMs: 1000,
+    pageUrl: pageUrl,
+  );
+
+  const Map<String, SavedFileCheck> goneIsMissing = <String, SavedFileCheck>{
+    'content://media/external/downloads/gone': SavedFileCheck.missing,
+  };
+
+  testWidgets(
+    'an action result shows at once and a Retry offer comes back after it',
+    (WidgetTester tester) async {
+      // A snack bar with a button stays until it is answered, so without this
+      // every later message would wait behind it.
+      final ({InProcessDownloadQueue queue, _FakeSavedFiles files}) page =
+          await pumpSaved(
+            tester,
+            _savedRow(
+              's1',
+              title: 'Saved clip',
+              position: 1,
+              finishedAtMs: 1000,
+            ),
+            unseenFailures: <DownloadRecord>[
+              _savedRow(
+                'failed',
+                title: 'Failed clip',
+                position: 2,
+                finishedAtMs: 2000,
+              ),
+            ],
+          );
+      expect(find.text('failed.mp4 did not finish'), findsOneWidget);
+
+      page.files.result = OpenFileResult.noApp;
+      for (int i = 0; i < 2; i++) {
+        await tester.tap(find.text('Play'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('No app on this phone can play this file.'),
+          findsOneWidget,
+        );
+
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(find.text('failed.mp4 did not finish'), findsOneWidget);
+      }
+
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(page.queue.enqueued.single.id, 'failed');
+      // An offer that was taken does not come back.
+      page.files.result = OpenFileResult.noApp;
+      await tester.tap(find.text('Play'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('failed.mp4 did not finish'), findsNothing);
+
+      await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
+    'Download again without a page address downloads the file address anew',
+    (WidgetTester tester) async {
+      final ({InProcessDownloadQueue queue, _FakeSavedFiles files}) page =
+          await pumpSaved(tester, missingRow(), checks: goneIsMissing);
+
+      await tester.tap(find.text('File missing'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download again'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      // Under the old id the queue refuses it: that row is already saved.
+      final DirectDownloadJob job =
+          page.queue.enqueued.single as DirectDownloadJob;
+      expect(job.id, isNot('gone'));
+      expect(job.request.url, 'https://example.com/gone.mp4');
+      // The queue took it, next to the missing row that stays listed.
+      expect((await page.queue.store.get(job.id))?.job, same(job));
+      expect((await page.queue.store.get('gone'))?.state, DownloadState.saved);
+      expect(find.text('File missing'), findsOneWidget);
+
+      await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
+    'Download again with a page address opens that page again',
+    (WidgetTester tester) async {
+      final FakeWebViewPlatform platform = FakeWebViewPlatform();
+      InAppWebViewPlatform.instance = platform;
+      final ({InProcessDownloadQueue queue, _FakeSavedFiles files}) page =
+          await pumpSaved(
+            tester,
+            missingRow(pageUrl: 'https://videos.example.com/watch/1'),
+            checks: goneIsMissing,
+          );
+
+      await tester.tap(find.text('File missing'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download again'));
+      await tester.pump();
+      platform.completeCreation();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(platform.loadedUrls, <String>[
+        'https://videos.example.com/watch/1',
+      ]);
+      expect(page.queue.enqueued, isEmpty);
+
+      await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
+    'a deleted video whose row cannot be removed stays listed as missing',
+    (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore()..failDeletes = true;
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      final List<String> messages = <String>[];
+      store.rows.add(
+        _savedRow('k1', title: 'Stuck clip', position: 1, finishedAtMs: 1000),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              onMessage: messages.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      // The check that follows has not answered yet.
+      savedFiles.pendingCheck = Completer<Map<String, SavedFileCheck>>();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('File missing'), findsOneWidget);
+      expect(messages, isEmpty);
+      expect(store.rows, hasLength(1));
+
+      await tearDownVideos(tester);
+    },
+  );
 
   testWidgets(
     'shows running card with spec statuses, no Pause, and hides Cancel while saving',
@@ -893,6 +1104,9 @@ void main() {
 
       expect(store.transitions, hasLength(1));
       expect(store.transitions.single.jobId, 'r1');
+      // The row stays saved; only what Android reports is written.
+      expect(store.transitions.single.from, DownloadState.saved);
+      expect(store.transitions.single.to, DownloadState.saved);
       expect(store.transitions.single.fileName, 'new_name.mp4');
       expect(store.transitions.single.sizeBytes, 9876);
     },

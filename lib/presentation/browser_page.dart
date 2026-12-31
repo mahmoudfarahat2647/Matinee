@@ -89,6 +89,13 @@ class BrowserPage extends StatefulWidget {
   State<BrowserPage> createState() => _BrowserPageState();
 }
 
+class _RetryOffer {
+  _RetryOffer(this.message, this.job);
+
+  final String message;
+  final DownloadJob job;
+}
+
 class _BrowserPageState extends State<BrowserPage> {
   final BrowserTabController _browserCtrl = BrowserTabController();
   final PageVideos _pageVideos = PageVideos();
@@ -112,6 +119,9 @@ class _BrowserPageState extends State<BrowserPage> {
   bool _optionsOpen = false;
 
   Timer? _pasteScanTimeout;
+
+  /// Retry offers that were neither taken nor swiped away.
+  final List<_RetryOffer> _retryOffers = <_RetryOffer>[];
 
   @override
   void initState() {
@@ -424,32 +434,65 @@ class _BrowserPageState extends State<BrowserPage> {
     _pasteScanTimeout = null;
   }
 
+  /// Shows [message] at once. A snack bar with a button stays until it is
+  /// answered, so whatever is on screen is removed instead of waited for; a
+  /// Retry offer comes back after the message.
   void _showMessage(String message) {
     ScaffoldMessenger.of(context)
+      ..clearSnackBars()
       ..removeCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
+    _retryOffers.toList().forEach(_showOffer);
   }
 
   void _showWithRetry(String message, DownloadJob? job) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        action: job == null
-            ? null
-            : SnackBarAction(
-                label: 'Retry',
-                onPressed: () => unawaited(_downloads.enqueue(job)),
-              ),
-      ),
-    );
+    if (job == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+      return;
+    }
+    final _RetryOffer offer = _RetryOffer(message, job);
+    _retryOffers.add(offer);
+    _showOffer(offer);
+  }
+
+  void _showOffer(_RetryOffer offer) {
+    // A new object for each showing, so that the end of an earlier one does
+    // not forget the offer.
+    final _RetryOffer shown = _RetryOffer(offer.message, offer.job);
+    _retryOffers[_retryOffers.indexOf(offer)] = shown;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(
+          SnackBar(
+            content: Text(shown.message),
+            action: SnackBarAction(
+              label: 'Retry',
+              onPressed: () => unawaited(_downloads.enqueue(shown.job)),
+            ),
+          ),
+        )
+        .closed
+        .then((SnackBarClosedReason reason) {
+          if (reason != SnackBarClosedReason.remove) {
+            _retryOffers.remove(shown);
+          }
+        });
   }
 
   void _downloadAgain(DownloadRecord record) {
     final String? pageUrl = record.pageUrl;
     if (pageUrl != null && pageUrl.isNotEmpty) {
       _openLink(pageUrl);
-    } else {
-      unawaited(_downloads.enqueue(record.job));
+      return;
+    }
+    final DownloadJob job = record.job;
+    switch (job) {
+      // A new id: the old one belongs to the saved row, which stays listed.
+      case DirectDownloadJob():
+        unawaited(_downloads.startDownload(job.request));
+      case MediaDownloadJob():
+        _openLink(job.pageUrl);
     }
   }
 

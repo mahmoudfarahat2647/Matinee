@@ -414,8 +414,11 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     if (!mounted) return;
     switch (result) {
       case DeleteFileResult.deleted:
-        await _removeRow(record);
-        if (mounted) _showMessage('Video deleted');
+        // A row that could not be removed must not look like a playable video.
+        _markMissing(record);
+        if (await _removeRow(record) && mounted) {
+          _showMessage('Video deleted');
+        }
       case DeleteFileResult.notDeleted:
         if (uri.isNotEmpty) {
           final Map<String, SavedFileCheck> checks =
@@ -476,20 +479,28 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _removeRow(DownloadRecord record) async {
+  /// Removes the row of [record] and says whether that worked. A row that
+  /// stays is still listed.
+  Future<bool> _removeRow(DownloadRecord record) async {
+    bool removed = false;
     try {
-      await widget.store?.deleteIfState(
-        jobId: record.id,
-        expectedState: DownloadState.saved,
-      );
+      removed =
+          await widget.store?.deleteIfState(
+            jobId: record.id,
+            expectedState: DownloadState.saved,
+          ) ??
+          false;
     } catch (_) {}
-    if (!mounted) return;
-    setState(() {
-      _saved = _saved
-          .where((DownloadRecord r) => r.id != record.id)
-          .toList(growable: false);
-    });
+    if (!mounted) return removed;
+    if (removed) {
+      setState(() {
+        _saved = _saved
+            .where((DownloadRecord r) => r.id != record.id)
+            .toList(growable: false);
+      });
+    }
     unawaited(_reload());
+    return removed;
   }
 
   static DownloadRecord _withUpdatedMeta(

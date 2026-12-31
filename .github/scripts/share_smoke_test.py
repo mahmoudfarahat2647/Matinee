@@ -1785,18 +1785,20 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
         "Matinee did not survive Share"
     )
 
-    # 2. Rename the newest file through MediaStore on the same storage (as a
-    # file manager does); Android 11+ keeps the URI and Matinee reads the new
-    # display name back from MediaStore.
+    # 2. Rename and move the newest file through MediaStore on the same storage
+    # (as a file manager does); Android 11+ keeps the URI, so Matinee must still
+    # find the file and read the new display name back.
     new_name = "renamed_smoke.mp4"
-    new_path = f"{DOWNLOADS}/{new_name}"
+    new_path = f"/sdcard/Movies/{new_name}"
+    row_id = renamed_row["file_uri"].rsplit("/", 1)[-1]
     adb(
         "shell",
-        f"content update --uri {shlex.quote(renamed_row['file_uri'])} "
-        f"--bind _display_name:s:{shlex.quote(new_name)}",
+        f"content update --uri content://media/external/file/{row_id} "
+        f"--bind _display_name:s:{shlex.quote(new_name)} "
+        "--bind relative_path:s:Movies/",
     )
     wait_for(
-        "renamed file exists on disk",
+        "renamed file is moved on disk",
         lambda: adb(
             "shell", f"test -f {shlex.quote(new_path)} && echo yes", check=False
         ).strip()
@@ -1811,7 +1813,9 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
         lambda r: r["id"] == renamed_row["id"] and r["file_name"] == new_name,
         timeout=25,
     )
-    print(f"ok: renamed file synced as {new_name}", flush=True)
+    wait_for("moved file is still playable", lambda: on_screen("Play"))
+    assert not on_screen("File missing"), "a moved file is shown as missing"
+    print(f"ok: moved file synced as {new_name}", flush=True)
 
     # 3. Delete newest file outside the app -> shows File missing, never leaves
     # list by itself, and promotes first_row to the hero card.
@@ -1874,15 +1878,11 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
     )
     delete_buttons = [n for n in nodes() if n[0] == "Delete"]
     tap(delete_buttons[-1])
+    # The message lasts four seconds, so look again without a pause.
     deadline = time.monotonic() + 20
-    saw_deleted = False
-    while time.monotonic() < deadline:
-        if on_screen("Video deleted"):
-            saw_deleted = True
-            print("ok: Video deleted message is shown", flush=True)
-            break
-    if not saw_deleted:
-        print(f"note: Video deleted toast expired before dump; screen={nodes()}", flush=True)
+    while not on_screen("Video deleted"):
+        assert time.monotonic() < deadline, f"no Video deleted: {nodes()}"
+    print("ok: Video deleted message is shown", flush=True)
     wait_for(
         "Delete removes row from database",
         lambda: not query_rows(
