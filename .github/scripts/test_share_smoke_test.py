@@ -554,5 +554,19 @@ class OpeningScreenTest(unittest.TestCase):
             self.assertFalse(smoke.on_opening_screen())
 
 
+class FindEditTextTest(unittest.TestCase):
+    def test_finds_visible_edit_text_without_hint(self):
+        xml = smoke.ET.fromstring(
+            '<hierarchy><node class="android.widget.EditText" '
+            'text="" content-desc="" hint="" bounds="[12,580][222,628]" '
+            'clickable="true" /></hierarchy>'
+        )
+        with mock.patch.object(smoke, "_dump_ui_root", return_value=xml):
+            self.assertEqual(
+                smoke.find_edit_text(),
+                ("EditText", (12, 580, 222, 628), True),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

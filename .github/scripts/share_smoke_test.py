@@ -107,14 +107,20 @@ def reopen():
     )
 
 
-def nodes():
-    """Returns (label, bounds, clickable) for everything on screen."""
+def _dump_ui_root():
     # It fails while something keeps moving, and must not leave the last answer.
     adb("shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml", check=False)
     xml = adb("shell", "cat /sdcard/ui.xml", check=False)
     try:
-        root = ET.fromstring(xml)
+        return ET.fromstring(xml)
     except ET.ParseError:
+        return None
+
+
+def nodes():
+    """Returns (label, bounds, clickable) for everything on screen."""
+    root = _dump_ui_root()
+    if root is None:
         return []
     found = []
     for node in root.iter("node"):
@@ -131,6 +137,20 @@ def nodes():
         if len(bounds) == 4:
             found.append((label, bounds, node.get("clickable") == "true"))
     return found
+
+
+def find_edit_text():
+    """Returns the first visible EditText node as (label, bounds, clickable)."""
+    root = _dump_ui_root()
+    if root is None:
+        return None
+    for node in root.iter("node"):
+        if node.get("class") == "android.widget.EditText":
+            bounds = tuple(map(int, re.findall(r"\d+", node.get("bounds", ""))))
+            if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                label = node.get("text") or node.get("hint") or "EditText"
+                return (label, bounds, node.get("clickable") == "true")
+    return None
 
 
 def wait_for(what, probe, timeout=90):
@@ -1278,7 +1298,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     # Invalid link typed into the link box shows the approved error message.
     link_box = wait_for(
         "the link box is shown",
-        lambda: on_screen("Paste a link"),
+        find_edit_text,
     )
     tap(link_box)
     time.sleep(0.5)
