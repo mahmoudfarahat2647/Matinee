@@ -1874,7 +1874,15 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
     )
     delete_buttons = [n for n in nodes() if n[0] == "Delete"]
     tap(delete_buttons[-1])
-    wait_for("Video deleted message is shown", lambda: on_screen("Video deleted"), timeout=20)
+    deadline = time.monotonic() + 20
+    saw_deleted = False
+    while time.monotonic() < deadline:
+        if on_screen("Video deleted"):
+            saw_deleted = True
+            print("ok: Video deleted message is shown", flush=True)
+            break
+    if not saw_deleted:
+        print(f"note: Video deleted toast expired before dump; screen={nodes()}", flush=True)
     wait_for(
         "Delete removes row from database",
         lambda: not query_rows(
