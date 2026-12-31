@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:downloader/domain/media_info.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 
 /// Turns the JSON that yt-dlp prints for one video into [MediaInfo].
 class YtDlpInfoParser {
@@ -32,15 +33,19 @@ class YtDlpInfoParser {
       final int n => n.toString(),
       _ => null,
     };
+    final String? pageUrl =
+        _text(entry['webpage_url']) ?? _text(entry['original_url']);
     return MediaInfo(
       title: title,
-      pageUrl:
-          _text(entry['webpage_url']) ?? _text(entry['original_url']) ?? '',
+      pageUrl: pageUrl ?? '',
       infoFilePath: infoFilePath,
       options: options,
-      videoKey: extractor != null && videoId != null
-          ? '${extractor.toLowerCase()} $videoId'
-          : null,
+      videoKey: _videoKey(
+        entry: entry,
+        extractor: extractor,
+        videoId: videoId,
+        pageUrl: pageUrl,
+      ),
       thumbnailUrl: _text(entry['thumbnail']),
       duration: seconds is num
           ? Duration(milliseconds: (seconds * 1000).round())
@@ -52,6 +57,36 @@ class YtDlpInfoParser {
   static bool isDrmOnly(Map<String, dynamic> entry) {
     final List<_Format> formats = _formatsOf(entry).map(_Format.new).toList();
     return formats.isNotEmpty && formats.every((_Format f) => f.hasDrm);
+  }
+
+  /// Keys sites with their own extractor by extractor and id, as their archive
+  /// ids do. The generic extractor builds its id from the last path segment,
+  /// so it uses the page address with its query, the id, and the video's own
+  /// address when different so several videos on one page stay apart.
+  static String? _videoKey({
+    required Map<String, dynamic> entry,
+    required String? extractor,
+    required String? videoId,
+    required String? pageUrl,
+  }) {
+    if (extractor == null) return null;
+    final String key = extractor.toLowerCase();
+    if (key != 'generic') {
+      return videoId == null ? null : '$key $videoId';
+    }
+    if (pageUrl == null) return null;
+    final String address = VideoUrlMatcher.normalizeForDedup(pageUrl);
+    final List<String> parts = <String>[
+      key,
+      address,
+      if (videoId != null) videoId,
+    ];
+    final String? mediaUrl = _text(entry['url']);
+    if (mediaUrl != null) {
+      final String media = VideoUrlMatcher.normalizeForDedup(mediaUrl);
+      if (media != address) parts.add(media);
+    }
+    return parts.join(' ');
   }
 
   static List<Map<String, dynamic>> _formatsOf(Map<String, dynamic> entry) {
