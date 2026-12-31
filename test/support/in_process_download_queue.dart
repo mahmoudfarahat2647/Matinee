@@ -298,6 +298,9 @@ class InProcessDownloadQueue implements IDownloadQueue {
   /// Thrown by [enqueue] when set.
   Object? refusal;
 
+  /// Keeps [enqueue] from reaching the worker, as before the service starts.
+  bool holdEnqueue = false;
+
   void publish(DownloadSnapshot snapshot) {
     _latest = snapshot.phase.isFinal ? null : snapshot;
     _snapshots.add(snapshot);
@@ -318,6 +321,7 @@ class InProcessDownloadQueue implements IDownloadQueue {
     final Object? error = refusal;
     if (error != null) throw error;
     enqueued.add(job);
+    if (holdEnqueue) return;
     await _worker.add(job);
   }
 

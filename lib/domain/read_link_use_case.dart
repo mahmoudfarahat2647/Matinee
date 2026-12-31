@@ -98,6 +98,9 @@ class ReadLinkUseCase {
   /// Whether an extraction started by [read] has not yet settled.
   bool _reading = false;
 
+  /// A use case on the same extractor whose engine updates no link supersedes.
+  ReadLinkUseCase forEngineUpdates() => ReadLinkUseCase(_extractor);
+
   /// Drops any in-flight link read or engine update result.
   void cancel() {
     _linkCount++;

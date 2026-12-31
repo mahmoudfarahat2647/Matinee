@@ -770,6 +770,39 @@ void main() {
     expect(seen.last.message, 'Your phone is out of space.');
   });
 
+  test('direct and stream errors give their approved sentence', () async {
+    // As the download services and the use case word them.
+    const Map<String, String> texts = <String, String>{
+      'Download failed (HTTP 403) — bad response':
+          'This link has expired. Open the page again.',
+      'Download failed (HTTP 410) — bad response':
+          'This link has expired. Open the page again.',
+      'Download failed (HTTP 429) — bad response':
+          'This site is limiting downloads. Try again later.',
+      'Download failed — the connection was lost':
+          'No connection. Check your internet.',
+      'Protected stream — encrypted streams cannot be downloaded':
+          'This video is protected and can’t be saved.',
+      'Live stream — only completed videos can be downloaded':
+          'This is live. Share it again when it ends.',
+    };
+    for (final (int index, MapEntry<String, String> entry)
+        in texts.entries.indexed) {
+      await worker.add(file('d$index'));
+      await pumpEventQueue();
+      direct.fail(entry.key);
+      await pumpEventQueue();
+      expect(seen.last.message, entry.value, reason: entry.key);
+    }
+
+    storage.error = Exception('denied');
+    await worker.add(file('s'));
+    await pumpEventQueue();
+    direct.complete('/tmp/s');
+    await pumpEventQueue();
+    expect(seen.last.message, 'Couldn’t save the file. Try again.');
+  });
+
   test('a failure nobody saw is kept unseen for the next open', () async {
     bool watched = false;
     worker = DownloadWorker(

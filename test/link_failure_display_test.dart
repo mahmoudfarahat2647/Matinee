@@ -1,4 +1,5 @@
 import 'package:downloader/domain/download_record.dart';
+import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/link_failure_display.dart';
 import 'package:downloader/infrastructure/ytdlp_error_classifier.dart';
@@ -114,6 +115,20 @@ void main() {
       expect(restored.message, row.sentence);
       expect(restored.button, row.button);
     }
+  });
+
+  test('failures stored by earlier versions keep their reason', () {
+    FailureCardDisplay of(String reason) =>
+        FailureCardDisplay.fromReason(reason, isLink: false);
+    expect(
+      of('Not enough free space on this phone.'),
+      FailureCardDisplay.noSpace,
+    );
+    expect(
+      of('The site refused the download. Updating yt-dlp usually fixes it.'),
+      FailureCardDisplay.engineOutdated,
+    );
+    expect(of(kWebPageInsteadOfVideo), FailureCardDisplay.unsupported);
   });
 
   test('YouTube rate-limited error skips JavaScript retry', () {

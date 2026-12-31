@@ -1,4 +1,5 @@
 import 'download_record.dart';
+import 'i_file_downloader.dart';
 import 'i_media_extractor.dart';
 
 /// Action button shown on a failed link or failed download card.
@@ -176,8 +177,13 @@ class FailureCardDisplay {
     final FailureCardDisplay? exact = _byMessage[trimmed];
     if (exact != null) return exact;
 
+    if (trimmed == kWebPageInsteadOfVideo) return unsupported;
+
     final String lower = trimmed.toLowerCase();
+    // Earlier versions stored these sentences.
+    if (lower.contains('updating yt-dlp')) return engineOutdated;
     if (lower.contains('no space') ||
+        lower.contains('free space') ||
         lower.contains('out of space') ||
         lower.contains('disk is full')) {
       return noSpace;

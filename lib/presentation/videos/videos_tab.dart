@@ -214,12 +214,10 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
         rows.where((DownloadRecord r) => r.state.isUnfinished).toList(),
       );
     });
-    if (!_resumedReading && _reading.isNotEmpty) {
+    // Only the first answer can hold rows that an earlier run left.
+    if (!_resumedReading && rows != null) {
       _resumedReading = true;
-      final LinkCardsController? linkCards = widget.linkCards;
-      if (linkCards != null && !linkCards.isReading) {
-        unawaited(linkCards.resumeReadingRows(_reading));
-      }
+      unawaited(widget.linkCards?.resumeReadingRows(_reading));
     }
     _maybeScheduleThumbnailRetry();
   }
@@ -298,7 +296,10 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
             .where((DownloadRecord r) => r.id != activeJobId)
             .toList(growable: false);
     final List<DownloadRecord> reading = _visibleReading();
-    final List<DownloadRecord> failed = _visibleFailed();
+    // A retried download keeps its failed row until the service stores it.
+    final List<DownloadRecord> failed = _visibleFailed()
+        .where((DownloadRecord r) => r.id != activeJobId)
+        .toList(growable: false);
     final int fallbackWaiting = snapshot?.waiting ?? 0;
     final bool hasRunning = snapshot != null || _runningRecord != null;
     final bool hasWaiting = visibleWaiting.isNotEmpty || fallbackWaiting > 0;

@@ -278,13 +278,17 @@ class _BrowserPageState extends State<BrowserPage> {
     _optionsOpen = false;
   }
 
-  bool _handleWebPageDownloadFailure(String url) {
+  bool _handleWebPageDownloadFailure(String jobId, String url) {
     // The background probe may already have opened the page.
-    if (_pageVideos.isWebPage(url)) return true;
+    if (_pageVideos.isWebPage(url)) {
+      unawaited(_linkCards.removeFailed(jobId));
+      return true;
+    }
     if (!_pageVideos.shouldOpenFailedDirectDownloadAsWebPage(url)) {
       return false;
     }
     _pageVideos.markAsWebPage(url);
+    unawaited(_linkCards.removeFailed(jobId));
     setState(() {});
     _openPage(url);
     return true;

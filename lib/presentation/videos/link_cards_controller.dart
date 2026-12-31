@@ -24,7 +24,11 @@ class LinkCardsController extends ChangeNotifier {
     required this.onVideos,
     required this.onRetryDownload,
     required this.onOpenBrowser,
+    this.busyRetryDelay = const Duration(seconds: 2),
   });
+
+  /// Pause before asking a busy engine again while no download is running.
+  final Duration busyRetryDelay;
 
   /// Persistent store shared with the download service, or null in tests.
   final IDownloadStore? store;
@@ -49,6 +53,13 @@ class LinkCardsController extends ChangeNotifier {
 
   /// In-memory cards shown even before a store reload or when [store] is null.
   final Map<String, DownloadRecord> _localCards = <String, DownloadRecord>{};
+
+  /// Stored `reading` rows that wait for the current read to end.
+  final List<DownloadRecord> _toResume = <DownloadRecord>[];
+
+  /// Never cancelled, so that a link opened while the engine updates does not
+  /// drop the answer the failed card is waiting for.
+  late final ReadLinkUseCase? _engineUpdates = readLink?.forEngineUpdates();
 
   String? _activeReadId;
   int _readCounter = 0;
@@ -87,6 +98,8 @@ class LinkCardsController extends ChangeNotifier {
     }
     final String id =
         'link_${DateTime.now().microsecondsSinceEpoch}_${_readCounter++}';
+    // Claimed before any wait, so that a newer link or a resume sees it.
+    _claim(id);
     final IDownloadStore? s = store;
     if (s != null) {
       try {
@@ -94,19 +107,48 @@ class LinkCardsController extends ChangeNotifier {
       } catch (_) {}
     }
     await _runRead(useCase, id: id, url: url);
+    await _resumeNext();
   }
 
-  /// Resumes any `reading` rows left behind after the app was restarted.
+  /// Reads again the `reading` rows left behind when the app was closed, one
+  /// after another.
   Future<void> resumeReadingRows(List<DownloadRecord> rows) async {
+    _toResume.addAll(
+      rows.where(
+        (DownloadRecord r) =>
+            r.state == DownloadState.reading && r.id != _activeReadId,
+      ),
+    );
+    await _resumeNext();
+  }
+
+  Future<void> _resumeNext() async {
     final ReadLinkUseCase? useCase = readLink;
-    if (useCase == null || _activeReadId != null) return;
-    for (final DownloadRecord row in rows) {
-      if (row.state != DownloadState.reading) continue;
-      final String? url = row.pageUrl ?? (row.title.isEmpty ? null : row.title);
-      if (url == null) continue;
-      await _runRead(useCase, id: row.id, url: url);
-      break;
+    if (useCase == null) return;
+    while (!_disposed && _activeReadId == null && _toResume.isNotEmpty) {
+      final DownloadRecord row = _toResume.removeAt(0);
+      _claim(row.id);
+      // It may have been removed, or replaced by a newer link, meanwhile.
+      DownloadRecord? stored;
+      try {
+        stored = await store?.get(row.id);
+      } catch (_) {}
+      if (stored?.state != DownloadState.reading) {
+        if (_activeReadId == row.id) _activeReadId = null;
+        continue;
+      }
+      await _runRead(useCase, id: row.id, url: row.pageUrl ?? row.title);
     }
+  }
+
+  /// Makes [id] the link being read and drops the one read before it.
+  void _claim(String id) {
+    final String? previousId = _activeReadId;
+    _activeReadId = id;
+    if (previousId == null || previousId == id) return;
+    readLink?.cancel();
+    _localCards.remove(previousId);
+    unawaited(_deleteRow(previousId, DownloadState.reading));
   }
 
   /// Cancels any active link read and removes its `reading` row.
@@ -136,15 +178,24 @@ class LinkCardsController extends ChangeNotifier {
       case FailureCardButton.retry:
         unawaited(retryCard(record));
       case FailureCardButton.open:
-        onOpenBrowser(record.pageUrl ?? record.title);
       case FailureCardButton.openPage:
-        onOpenBrowser(record.pageUrl ?? record.title);
+        onOpenBrowser(_addressOf(record));
       case FailureCardButton.update:
         unawaited(updateForCard(record));
       case FailureCardButton.none:
         break;
     }
   }
+
+  /// The page of [record], or its file when the page is not known; the title
+  /// of a download is a file name, not an address.
+  static String _addressOf(DownloadRecord record) =>
+      record.pageUrl ??
+      switch (record.job) {
+        DirectDownloadJob(:final request) => request.url,
+        MediaDownloadJob(:final String pageUrl) => pageUrl,
+        null => record.title,
+      };
 
   /// Retries a failed download or re-reads a failed link.
   Future<void> retryCard(DownloadRecord record) async {
@@ -163,6 +214,7 @@ class LinkCardsController extends ChangeNotifier {
       return;
     }
     if (_updatingCardId == record.id) _clearUpdate();
+    _claim(record.id);
     final IDownloadStore? s = store;
     if (s != null) {
       try {
@@ -177,6 +229,13 @@ class LinkCardsController extends ChangeNotifier {
       } catch (_) {}
     }
     await _runRead(useCase, id: record.id, url: url);
+    await _resumeNext();
+  }
+
+  /// Removes the failed card of a download that needs none after all.
+  Future<void> removeFailed(String id) async {
+    await _deleteRow(id, DownloadState.failed);
+    _bump();
   }
 
   /// Removes a reading or failed card from the store and cancels any active work.
@@ -203,12 +262,12 @@ class LinkCardsController extends ChangeNotifier {
     _cancelPendingUpdate();
     _updatingCardId = record.id;
     _updateBusy = true;
-    _updateMessage = 'Updating…';
+    _updateMessage = 'Checking…';
     _bump();
 
     while (!_disposed && _updatingCardId == record.id) {
       final EngineUpdateOutcome outcome =
-          await useCase.updateEngine(engineUpdater);
+          await _engineUpdates!.updateEngine(engineUpdater);
       if (_disposed || _updatingCardId != record.id) return;
 
       switch (outcome) {
@@ -218,7 +277,11 @@ class LinkCardsController extends ChangeNotifier {
           return;
         case EngineUpdateOutcome.updated:
           _clearUpdate();
-          await retryCard(record);
+          if (record.job == null && _activeReadId != null) {
+            await _retryAfterActiveRead(record);
+          } else {
+            await retryCard(record);
+          }
           return;
         case EngineUpdateOutcome.alreadyLatest:
           _updateBusy = false;
@@ -231,15 +294,42 @@ class LinkCardsController extends ChangeNotifier {
           _bump();
           return;
         case EngineUpdateOutcome.busy:
-          _updateBusy = true;
-          _updateMessage = 'Waiting for download to finish…';
-          _bump();
-          await _waitForDownloadToFinish();
+          // The engine can also be busy reading a link, and a download may
+          // have ended while it was asked: nothing would wake that wait.
+          if (!isDownloadRunning()) {
+            await Future<void>.delayed(busyRetryDelay);
+          } else {
+            _updateMessage = 'Waiting for its turn.';
+            _bump();
+            await _waitForDownloadToFinish();
+          }
           if (_disposed || _updatingCardId != record.id) return;
-          _updateMessage = 'Updating…';
+          _updateMessage = 'Checking…';
           _bump();
       }
     }
+  }
+
+  /// Reads [record] again without cutting off the link being read now.
+  Future<void> _retryAfterActiveRead(DownloadRecord record) async {
+    try {
+      await store?.transition(
+        jobId: record.id,
+        from: DownloadState.failed,
+        to: DownloadState.reading,
+      );
+    } catch (_) {}
+    _toResume.add(
+      DownloadRecord(
+        id: record.id,
+        state: DownloadState.reading,
+        position: record.position,
+        title: record.title,
+        pageUrl: record.pageUrl,
+      ),
+    );
+    _bump();
+    await _resumeNext();
   }
 
   Future<void> _runRead(
@@ -247,12 +337,13 @@ class LinkCardsController extends ChangeNotifier {
     required String id,
     required String url,
   }) async {
-    final String? previousId = _activeReadId;
-    if (previousId != null && previousId != id) {
-      _localCards.remove(previousId);
-      unawaited(_deleteRow(previousId, DownloadState.reading));
+    if (_disposed) return;
+    if (_activeReadId != id) {
+      // Cancelled or replaced while its row was being stored.
+      await _deleteRow(id, DownloadState.reading);
+      _bump();
+      return;
     }
-    _activeReadId = id;
     _localCards[id] = DownloadRecord(
       id: id,
       state: DownloadState.reading,

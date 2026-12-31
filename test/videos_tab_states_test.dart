@@ -126,7 +126,7 @@ void main() {
       queue,
       onMessage: (_) {},
       onRetryOffer: (_, _) {},
-      onWebPageDetected: (_) => false,
+      onWebPageDetected: (_, _) => false,
     )..start();
     addTearDown(controller.dispose);
     await tester.pumpWidget(

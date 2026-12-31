@@ -49,6 +49,21 @@ class _FakeServer implements HttpClientAdapter {
   }
 }
 
+/// Fails every request the way Dio does without a connection.
+class _OfflineServer implements HttpClientAdapter {
+  DioExceptionType type = DioExceptionType.connectionError;
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async => throw DioException(requestOptions: options, type: type);
+}
+
 class _Reply {
   _Reply(this.body, this.type) : redirectedTo = null;
   _Reply.text(String text, this.type, {this.redirectedTo})
@@ -208,6 +223,41 @@ void main() {
     expect(error, 'Download failed — the connection was lost');
     expect(temp.listSync(), isEmpty);
     expect(Directory('${files.path}/downloads').listSync(), isEmpty);
+  });
+
+  test('a lost connection is told apart from other failures', () async {
+    final _OfflineServer offline = _OfflineServer();
+    for (final DioExceptionType type in <DioExceptionType>[
+      DioExceptionType.connectionError,
+      DioExceptionType.connectionTimeout,
+      DioExceptionType.receiveTimeout,
+    ]) {
+      offline.type = type;
+      final List<String> errors = <String>[];
+      await DioDownloadService(dio: Dio()..httpClientAdapter = offline)
+          .download(
+            DownloadRequest(
+              url: 'https://cdn.example.com/a.mp4',
+              suggestedFileName: 'a.mp4',
+              detectedAt: DateTime(2026),
+            ),
+            onProgress: (_) {},
+            onComplete: (_) {},
+            onError: errors.add,
+          );
+      await HlsDownloadService(dio: Dio()..httpClientAdapter = offline)
+          .download(
+            playlistUrl: 'https://cdn.example.com/a.m3u8',
+            headers: <String, String>{},
+            onProgress: (_) {},
+            onComplete: (_) {},
+            onError: errors.add,
+          );
+      expect(errors, <String>[
+        'Download failed — the connection was lost',
+        'Download failed — the connection was lost',
+      ], reason: type.name);
+    }
   });
 
   group('HlsDownloadService', () {
