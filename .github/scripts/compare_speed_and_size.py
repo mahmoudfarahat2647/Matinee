@@ -903,6 +903,13 @@ def time_share(build: PreparedBuild, number: int) -> tuple[float, float]:
     return elapsed_ms, err_ms
 
 
+def engine_is_unpacked(package: str) -> bool:
+    """Whether FFmpeg, the last part of the video engine, is unpacked. Needs root."""
+    prefs = shlex.quote(f"/data/data/{package}/shared_prefs/youtubedl-android.xml")
+    count = adb("shell", f"grep -c ffmpegLibVersion {prefs} 2>/dev/null", check=False).strip()
+    return count not in ("", "0")
+
+
 def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
     """Resets app data, keeps the app open for a fixed time, then times the first share."""
     adb("shell", "input keyevent KEYCODE_HOME")
@@ -921,6 +928,8 @@ def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
         timeout=120.0,
     )
     time.sleep(FIRST_LINK_OPEN_WAIT_SECONDS)
+    # Shows in the log what was timed: only a build that prepares the engine has it by now.
+    unpacked = "yes" if engine_is_unpacked(build.package) else "no"
     adb("shell", "input keyevent KEYCODE_HOME")
     time.sleep(0.8)
     pid = adb("shell", f"pidof {shlex.quote(build.package)}", check=False).strip()
@@ -939,7 +948,8 @@ def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
         timeout=15.0,
     )
     print(
-        f"[{build.label}] first link {number}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
+        f"[{build.label}] first link {number}: {elapsed_ms / 1000:.2f} s "
+        f"(±{err_ms / 1000:.2f} s, diff={score:.1f}, engine unpacked before the share: {unpacked})",
         flush=True,
     )
     adb("shell", "input keyevent KEYCODE_BACK")
@@ -968,6 +978,10 @@ def measure_builds(
     }
     if rounds * min(per_round[m] for m in metrics) < MIN_RUNS:
         raise ValueError(f"{rounds} round(s) give fewer than {MIN_RUNS} runs")
+
+    if "first_link" in metrics:
+        adb("root", check=False)
+        adb("wait-for-device")
 
     builds = {"current": current}
     if baseline is not None:
@@ -1402,7 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--arm64-apk", required=True, help="Path to this build's arm64 APK")
     p_cmp.add_argument("--baseline-meta", help="Path to release.json produced by fetch-latest")
     p_cmp.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
-    p_cmp.add_argument("--metric", choices=METRICS, help="Measure one speed only; both by default")
+    p_cmp.add_argument("--metric", choices=METRICS, help="Measure one speed only; all by default")
     p_cmp.add_argument("--summary-out", help="Optional path to write Markdown summary")
     p_cmp.add_argument("--json-out", help="Optional path to write JSON report")
 

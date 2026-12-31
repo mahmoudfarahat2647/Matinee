@@ -386,6 +386,7 @@ class AlternatingRunsTest(unittest.TestCase):
             mock.patch.object(cmp_tool, "time_launch", side_effect=fake_launch),
             mock.patch.object(cmp_tool, "time_share", side_effect=fake_share),
             mock.patch.object(cmp_tool, "time_first_link", side_effect=fake_first_link),
+            mock.patch.object(cmp_tool, "adb", return_value=""),
         ):
             results = cmp_tool.measure_builds(
                 baseline,
@@ -555,11 +556,14 @@ class AlternatingRunsTest(unittest.TestCase):
     def test_time_first_link_clears_data_waits_fixed_time_then_shares(self):
         adb_calls = []
         sleeps = []
+        unpacked = "1\n"
 
         def fake_adb(*args, check=True, timeout=120):
             adb_calls.append(args)
             if args[-1].startswith("pidof "):
                 return "12345\n"
+            if args[-1].startswith("grep -c ffmpegLibVersion "):
+                return unpacked
             return ""
 
         prepared = cmp_tool.PreparedBuild(
@@ -580,7 +584,7 @@ class AlternatingRunsTest(unittest.TestCase):
             mock.patch.object(
                 cmp_tool, "_measure_event_on_device", return_value=(6500.0, 150.0, 0.0)
             ) as measure_mock,
-            mock.patch("builtins.print"),
+            mock.patch("builtins.print") as print_mock,
         ):
             elapsed, err = cmp_tool.time_first_link(prepared, 1)
 
@@ -592,6 +596,13 @@ class AlternatingRunsTest(unittest.TestCase):
         self.assertTrue(any("POST_NOTIFICATIONS" in cmd for cmd in shell_cmds))
         self.assertIn(cmp_tool.FIRST_LINK_OPEN_WAIT_SECONDS, sleeps)
         self.assertIn("watch.html", measure_mock.call_args.args[0])
+        self.assertIn("unpacked before the share: yes", print_mock.call_args.args[0])
+
+    def test_engine_is_unpacked_reads_the_mark_of_its_last_part(self):
+        # grep prints a count, or nothing when the file does not exist yet.
+        for reply, expected in (("1\n", True), ("0\n", False), ("", False)):
+            with mock.patch.object(cmp_tool, "adb", return_value=reply):
+                self.assertIs(cmp_tool.engine_is_unpacked("com.example"), expected)
 
     def test_the_workflow_measures_every_metric(self):
         path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")

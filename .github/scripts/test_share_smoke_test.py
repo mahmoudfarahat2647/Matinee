@@ -562,46 +562,52 @@ class EnginePrepareHelpersTest(unittest.TestCase):
         ):
             self.assertFalse(smoke.engine_is_prepared())
 
-    def test_share_while_engine_prepares_succeeds_when_in_progress(self):
+    def _run(self, function, state, *args):
+        """Runs [function] on a device whose engine is in [state]; returns the commands."""
         commands = []
 
         def fake_adb(*args, check=True):
-            commands.append(args)
+            commands.append(args[-1])
             if "IN_PROGRESS" in args[-1]:
-                return "IN_PROGRESS\nStarting: Intent { ... }\n"
-            return ""
+                return f"{state}\n"
+            return "1767174858.123\n" if args[-1].startswith("date ") else ""
 
         with (
             mock.patch.object(smoke, "adb", fake_adb),
             mock.patch.object(smoke, "ensure_root"),
             mock.patch.object(smoke, "list_dir", return_value=[]),
-            mock.patch.object(smoke, "reopen") as reopen_mock,
             mock.patch.object(smoke.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")
+            function(*args)
+        return commands
 
-        reopen_mock.assert_called_once()
-        shell_cmds = [c[-1] for c in commands]
-        force_stop_idx = next(i for i, cmd in enumerate(shell_cmds) if "am force-stop" in cmd)
-        clear_idx = next(i for i, cmd in enumerate(shell_cmds) if "pm clear" in cmd)
-        self.assertLess(force_stop_idx, clear_idx)
-        self.assertTrue(any("action.SEND" in cmd for cmd in shell_cmds))
+    def test_freeze_needs_a_screen_drawn_since_this_opening(self):
+        commands = self._run(smoke.freeze_while_engine_prepares, "IN_PROGRESS 4321")
+        date, opened, poll = commands
+        self.assertTrue(date.startswith("date "))
+        self.assertIn("category.LAUNCHER", opened)
+        self.assertIn("-T 1767174858.123", poll)
+        self.assertIn("wm_activity_launch_time", poll)
+        # The state is read only once nothing can change it any more.
+        self.assertLess(poll.index("kill -STOP"), poll.index("ffmpegLibVersion"))
 
-    def test_share_while_engine_prepares_fails_if_already_done_or_not_started(self):
-        for status in ("ALREADY_DONE", "NOT_STARTED"):
-            def fake_adb(*args, check=True, reply=status):
-                return f"{reply}\n" if "IN_PROGRESS" in args[-1] else ""
+    def test_the_link_arrives_while_the_engine_cannot_finish(self):
+        commands = self._run(
+            smoke.share_while_engine_prepares,
+            "IN_PROGRESS 4321",
+            "http://10.0.2.2:1234/watch.html",
+        )
+        order = [
+            next(i for i, command in enumerate(commands) if part in command)
+            for part in ("am force-stop", "pm clear", "kill -STOP", "action.SEND", "kill -CONT 4321")
+        ]
+        self.assertEqual(order, sorted(order))
 
-            with (
-                mock.patch.object(smoke, "adb", fake_adb),
-                mock.patch.object(smoke, "ensure_root"),
-                mock.patch.object(smoke, "list_dir", return_value=[]),
-                mock.patch.object(smoke, "reopen"),
-                mock.patch.object(smoke.time, "sleep"),
-                self.assertRaisesRegex(AssertionError, status),
-            ):
-                smoke.share_while_engine_prepares("http://10.0.2.2:1234/watch.html")
+    def test_freeze_fails_if_already_done_or_not_started(self):
+        for state in ("ALREADY_DONE", "NOT_STARTED", "IN_PROGRESS"):
+            with self.assertRaisesRegex(AssertionError, state):
+                self._run(smoke.freeze_while_engine_prepares, state)
 
 
 if __name__ == "__main__":

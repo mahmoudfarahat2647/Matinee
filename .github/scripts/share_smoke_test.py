@@ -1238,6 +1238,42 @@ def engine_is_prepared():
     return adb("shell", script, check=False).strip() == "ready"
 
 
+def freeze_while_engine_prepares():
+    """Opens the app and stops its process halfway through preparing the engine.
+
+    Returns the process id. While it is stopped the engine cannot finish, so what
+    follows does not race with it; the caller ends the process or lets it go on.
+    """
+    ensure_root()
+    opened_at = adb("shell", "date +%s.%3N").strip()
+    reopen()
+    # Android writes this event once the first screen is drawn. A screen that
+    # waited for the engine would be drawn only after the engine is done.
+    drawn = (
+        f"logcat -d -b events -T {opened_at} "
+        f"| grep wm_activity_launch_time | grep -qF {shlex.quote(ACTIVITY)}"
+    )
+    poll = (
+        "i=0; "
+        f"until [ -d {shlex.quote(NO_BACKUP_ENGINE)} ] && {drawn}; do "
+        "[ $i -lt 300 ] || { echo NOT_STARTED; exit 0; }; "
+        "sleep 0.1; i=$((i + 1)); "
+        "done; "
+        f"pid=$(pidof {PACKAGE}); kill -STOP $pid; "
+        f"if grep -q ffmpegLibVersion {shlex.quote(ENGINE_PREFS)} 2>/dev/null; then "
+        "kill -CONT $pid; echo ALREADY_DONE; "
+        "else "
+        "echo IN_PROGRESS $pid; "
+        "fi"
+    )
+    state, _, pid = adb("shell", poll).strip().partition(" ")
+    assert state == "IN_PROGRESS" and pid.isdigit(), (
+        f"expected a drawn screen with the engine still preparing, got {state!r} {pid!r}"
+    )
+    print("ok: first screen is drawn while the video engine is still preparing", flush=True)
+    return pid
+
+
 def share_while_engine_prepares(url):
     """Opens a freshly cleared app and shares [url] while the engine is still unpacking."""
     ensure_root()
@@ -1249,46 +1285,32 @@ def share_while_engine_prepares(url):
         f"engine files survived pm clear: {list_dir(NO_BACKUP_ENGINE)}"
     )
     time.sleep(1.5)
-    reopen()
-    # Catch background preparation on-device as soon as it starts so the share
-    # arrives before unpacking finishes.
-    share_cmd = (
+    pid = freeze_while_engine_prepares()
+    adb(
+        "shell",
         "am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
-        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {ACTIVITY}"
+        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {ACTIVITY}",
     )
-    poll = (
-        "i=0; "
-        f"while [ ! -d {shlex.quote(NO_BACKUP_ENGINE)} ] && [ $i -lt 300 ]; do "
-        "sleep 0.1; i=$((i + 1)); "
-        "done; "
-        f"if [ ! -d {shlex.quote(NO_BACKUP_ENGINE)} ]; then echo NOT_STARTED; exit 0; fi; "
-        f"if grep -q ffmpegLibVersion {shlex.quote(ENGINE_PREFS)} 2>/dev/null; then "
-        "echo ALREADY_DONE; "
-        "else "
-        "echo IN_PROGRESS; "
-        "fi; "
-        f"{share_cmd}"
-    )
-    out = adb("shell", poll)
-    first_line = (out.splitlines() or [""])[0].strip()
-    assert first_line == "IN_PROGRESS", (
-        f"expected share to arrive while engine was preparing, got {first_line!r} ({out!r})"
-    )
+    adb("shell", f"kill -CONT {pid}")
     print("ok: shared link while video engine was still preparing", flush=True)
 
 
 def check_engine_prepare(server):
-    """Checks background engine preparation on open and sharing mid-prepare."""
+    """Checks that the engine is prepared on open, also after a kill, and sharing mid-prepare."""
     base = f"http://10.0.2.2:{server.server_port}"
     ensure_root()
     assert not list_dir(NO_BACKUP_ENGINE), (
         f"engine already unpacked before first launch: {list_dir(NO_BACKUP_ENGINE)}"
     )
-    reopen()
+    adb("shell", f"kill -9 {freeze_while_engine_prepares()}")
     wait_for(
-        "first screen opens without waiting for engine",
-        lambda: on_screen("Paste video URL"),
+        "app is killed while the video engine is preparing",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
     )
+    assert not engine_is_prepared(), "engine was complete before the app was killed"
+    reopen()
+    wait_for("first screen opens after the kill", lambda: on_screen("Paste video URL"))
     wait_for(
         "video engine finishes preparing in background",
         engine_is_prepared,
