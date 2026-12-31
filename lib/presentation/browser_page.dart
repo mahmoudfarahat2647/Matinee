@@ -127,11 +127,11 @@ class _BrowserPageState extends State<BrowserPage> {
   /// State of the last opened page link, shown as a banner.
   LinkNotice? _linkNotice;
 
-  /// Whether the qualities of a link are on screen.
+  /// Whether the qualities of a link, or `Already downloaded`, are on screen.
   bool _optionsOpen = false;
 
-  /// Incremented whenever a new link is opened or left, so async settings
-  /// reads for an earlier link do not open a stale screen or download.
+  /// Incremented whenever a link is opened or left, so that a late answer about
+  /// an earlier one does not cover the screen.
   int _linkGeneration = 0;
 
   Timer? _pasteScanTimeout;
@@ -255,7 +255,7 @@ class _BrowserPageState extends State<BrowserPage> {
     _browserCtrl.clearFallbacks();
     _cancelPasteScanTimeout();
     if (_pageVideos.openDirectLink(url)) {
-      unawaited(_openDirectLink(url, _linkGeneration));
+      unawaited(_openDirectLink(url));
       return;
     }
     unawaited(_linkCards.openPageLink(url));
@@ -285,29 +285,41 @@ class _BrowserPageState extends State<BrowserPage> {
     }
   }
 
-  Future<void> _openDirectLink(String url, int generation) async {
+  Future<void> _openDirectLink(String url) async {
+    final int generation = _linkGeneration;
     widget.detector.addManualUrl(url);
     _reofferIfKnown(url);
     final PreferredQuality preferred = await _readPreferredQuality();
     if (!mounted || generation != _linkGeneration) return;
+    // The background probe may have opened it as a page meanwhile.
+    if (_pageVideos.isWebPage(url)) return;
     final DownloadRequest req = _directRequestFor(url);
-    if (!shouldAskForDirectLink(preferred)) {
-      await _handleDirectDownload(req);
-      return;
+    if (shouldAskForDirectLink(preferred)) {
+      _optionsOpen = true;
+      final bool? confirmed = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) => QualityScreen.direct(
+            title: req.title ?? req.suggestedFileName,
+            url: req.url,
+            sizeBytes: req.contentLength,
+          ),
+        ),
+      );
+      _optionsOpen = false;
+      if (!mounted || confirmed != true) return;
     }
-    _optionsOpen = true;
-    final bool? confirmed = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        builder: (_) => QualityScreen.direct(
-          title: req.title ?? req.suggestedFileName,
-          url: req.url,
-          sizeBytes: req.contentLength,
+    await _downloadUnlessExisting(
+      generation: generation,
+      videoKey: VideoUrlMatcher.normalizeForDedup(req.url),
+      option: null,
+      title: req.title ?? req.suggestedFileName,
+      download: () => unawaited(
+        _downloads.startDownload(
+          req,
+          pageUrl: _pageVideos.pageUrlFor(req.url),
         ),
       ),
     );
-    _optionsOpen = false;
-    if (!mounted || confirmed != true || generation != _linkGeneration) return;
-    await _handleDirectDownload(req);
   }
 
   DownloadRequest _directRequestFor(String url) {
@@ -322,35 +334,6 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  Future<void> _handleDirectDownload(DownloadRequest req) async {
-    final String videoKey = VideoUrlMatcher.normalizeForDedup(req.url);
-    final ExistingDownloadMatch match = await _checkExisting(
-      videoKey: videoKey,
-      option: null,
-    );
-    if (!mounted) return;
-    switch (match.kind) {
-      case ExistingDownloadKind.none:
-        await _downloads.startDownload(
-          req,
-          pageUrl: _pageVideos.pageUrlFor(req.url),
-        );
-      case ExistingDownloadKind.alreadyDownloading:
-        _showMessage('Already downloading');
-      case ExistingDownloadKind.alreadyDownloaded:
-        await _showAlreadyDownloaded(
-          match.record!,
-          title: req.title ?? req.suggestedFileName,
-          onDownloadAgain: () => unawaited(
-            _downloads.startDownload(
-              req,
-              pageUrl: _pageVideos.pageUrlFor(req.url),
-            ),
-          ),
-        );
-    }
-  }
-
   Future<void> _showOptions(List<MediaInfo> videos) async {
     if (videos.isEmpty || !mounted) return;
     final int generation = _linkGeneration;
@@ -358,52 +341,74 @@ class _BrowserPageState extends State<BrowserPage> {
     final PreferredQuality preferred = await _readPreferredQuality();
     if (!mounted || generation != _linkGeneration) return;
 
-    final MediaOption? preferredOption =
-        pickPreferredOption(video.options, preferred);
-    if (preferredOption != null) {
-      await _handleSelectedMedia(video, preferredOption);
-      return;
-    }
-
-    _optionsOpen = true;
-    final QualitySelection? selection =
-        await Navigator.of(context).push<QualitySelection>(
-      MaterialPageRoute<QualitySelection>(
-        builder: (_) => QualityScreen(video: video),
-      ),
-    );
-    _optionsOpen = false;
-    if (!mounted || selection == null || generation != _linkGeneration) return;
-
-    final PreferredQuality? toSave = selection.savePreferred;
-    if (toSave != null) {
-      try {
-        await widget.settingsStore?.setPreferredQuality(toSave);
-      } catch (_) {}
-      if (!mounted) return;
-      _showMessage(
-        '${preferredQualityName(toSave)} from now on. Change it in Settings.',
+    MediaOption? option = pickPreferredOption(video.options, preferred);
+    if (option == null) {
+      _optionsOpen = true;
+      final QualitySelection? selection =
+          await Navigator.of(context).push<QualitySelection>(
+        MaterialPageRoute<QualitySelection>(
+          builder: (_) => QualityScreen(video: video),
+        ),
       );
+      _optionsOpen = false;
+      if (!mounted || selection == null) return;
+      option = selection.option;
+
+      final QualityChoice? remembered = selection.remembered;
+      if (remembered != null) {
+        final bool saved = await _savePreferredQuality(remembered.preferred);
+        if (!mounted) return;
+        if (saved) _showMessage(remembered.confirmationMessage);
+      }
     }
-    await _handleSelectedMedia(video, selection.option);
+    final MediaOption chosen = option;
+    await _downloadUnlessExisting(
+      generation: generation,
+      videoKey: video.videoKey,
+      option: chosen,
+      title: video.title,
+      download: () => _enqueueMedia(video, chosen),
+    );
   }
 
-  Future<void> _handleSelectedMedia(MediaInfo video, MediaOption option) async {
+  /// Returns whether [quality] was stored.
+  Future<bool> _savePreferredQuality(PreferredQuality quality) async {
+    final ISettingsStore? store = widget.settingsStore;
+    if (store == null) return false;
+    try {
+      await store.setPreferredQuality(quality);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Runs [download], unless the same video is saved or on its way already.
+  ///
+  /// [generation] is the [_linkGeneration] of the link the video came from.
+  Future<void> _downloadUnlessExisting({
+    required int generation,
+    required String? videoKey,
+    required MediaOption? option,
+    required String title,
+    required VoidCallback download,
+  }) async {
     final ExistingDownloadMatch match = await _checkExisting(
-      videoKey: video.videoKey,
+      videoKey: videoKey,
       option: option,
     );
     if (!mounted) return;
     switch (match.kind) {
       case ExistingDownloadKind.none:
-        _enqueueMedia(video, option);
+        download();
       case ExistingDownloadKind.alreadyDownloading:
         _showMessage('Already downloading');
       case ExistingDownloadKind.alreadyDownloaded:
+        if (generation != _linkGeneration) return;
         await _showAlreadyDownloaded(
           match.record!,
-          title: video.title,
-          onDownloadAgain: () => _enqueueMedia(video, option),
+          title: title,
+          onDownloadAgain: download,
         );
     }
   }
@@ -483,6 +488,7 @@ class _BrowserPageState extends State<BrowserPage> {
   }) async {
     if (!mounted) return;
     final TextTheme texts = Theme.of(context).textTheme;
+    _optionsOpen = true;
     await showModalBottomSheet<void>(
       context: context,
       builder: (BuildContext sheetContext) => SafeArea(
@@ -520,6 +526,7 @@ class _BrowserPageState extends State<BrowserPage> {
         ),
       ),
     );
+    _optionsOpen = false;
   }
 
   Future<void> _playRecord(DownloadRecord record) async {
@@ -534,6 +541,8 @@ class _BrowserPageState extends State<BrowserPage> {
       case OpenFileResult.noApp:
         _showMessage('No app on this phone can play this file.');
       case OpenFileResult.missing:
+        // Marks its card too.
+        _linkCards.refresh();
         _showMessage('File missing');
       case OpenFileResult.failed:
         _showMessage('Couldn’t open this file.');

@@ -27,17 +27,6 @@ class QualityChoice {
   String get confirmationMessage => '$name from now on. Change it in Settings.';
 }
 
-final RegExp _qualityParts = RegExp(r'^(\d+)p(\d*)$');
-
-/// Approved display name for [quality].
-String preferredQualityName(PreferredQuality quality) => switch (quality) {
-  PreferredQuality.ask => 'Ask',
-  PreferredQuality.great => 'Great',
-  PreferredQuality.good => 'Good',
-  PreferredQuality.small => 'Small',
-  PreferredQuality.sound => 'Sound',
-};
-
 /// Whether a direct file link should open the quality screen with `Original`
 /// instead of downloading as it is.
 ///
@@ -49,92 +38,34 @@ bool shouldAskForDirectLink(PreferredQuality preferred) =>
 /// Builds the named choices (`Great`, `Good`, `Small`, `Sound`) that actually
 /// exist in [options], in that order.
 ///
-/// Unlike [pickPreferredOption], missing heights are omitted rather than
-/// falling back to a nearby quality. Frame-rate variants such as `1080p60`
-/// count as their base height (`1080p`); when both normal and high-frame-rate
-/// variants exist, the normal (lower frame rate) option wins.
+/// Each is what [pickPreferredOption] downloads for that name. Where it falls
+/// back to a nearby quality, the video has no such choice and it is left out.
 List<QualityChoice> buildQualityChoices(List<MediaOption> options) {
-  final List<QualityChoice> choices = <QualityChoice>[];
-
-  final MediaOption? great = _findHeightOption(options, 1080);
-  if (great != null) {
-    choices.add(
-      QualityChoice(
-        preferred: PreferredQuality.great,
-        name: 'Great',
-        description: '1080p. Looks sharp on a phone.',
-        option: great,
-      ),
-    );
-  }
-
-  final MediaOption? good = _findHeightOption(options, 720);
-  if (good != null) {
-    choices.add(
-      QualityChoice(
-        preferred: PreferredQuality.good,
-        name: 'Good',
-        description: '720p. Fine for most videos.',
-        option: good,
-      ),
-    );
-  }
-
-  final MediaOption? small = _findHeightOption(options, 480);
-  if (small != null) {
-    choices.add(
-      QualityChoice(
-        preferred: PreferredQuality.small,
-        name: 'Small',
-        description: '480p. Saves space and data.',
-        option: small,
-      ),
-    );
-  }
-
-  final MediaOption? sound = _findAudioOption(options);
-  if (sound != null) {
-    choices.add(
-      QualityChoice(
-        preferred: PreferredQuality.sound,
-        name: 'Sound',
-        description: 'M4A. No picture.',
-        option: sound,
-      ),
-    );
-  }
-
-  return choices;
-}
-
-MediaOption? _findHeightOption(List<MediaOption> options, int targetHeight) {
-  MediaOption? best;
-  int bestFps = 0;
-
-  for (final MediaOption option in options) {
-    if (option.kind != MediaOptionKind.video) continue;
+  QualityChoice? choice(
+    PreferredQuality preferred,
+    String name,
+    String description,
+  ) {
+    final MediaOption? option = pickPreferredOption(options, preferred);
+    if (option == null) return null;
+    final int? height = preferred.targetHeight;
     final String? quality = option.quality;
-    final RegExpMatch? match =
-        quality == null ? null : _qualityParts.firstMatch(quality);
-    if (match == null) continue;
-    final int height = int.parse(match.group(1)!);
-    if (height != targetHeight) continue;
-    final String rawFps = match.group(2)!;
-    final int fps = rawFps.isEmpty ? 0 : int.parse(rawFps);
-    if (best == null || fps < bestFps) {
-      best = option;
-      bestFps = fps;
+    if (height != null &&
+        (quality == null || !quality.startsWith('${height}p'))) {
+      return null;
     }
+    return QualityChoice(
+      preferred: preferred,
+      name: name,
+      description: description,
+      option: option,
+    );
   }
-  return best;
-}
 
-MediaOption? _findAudioOption(List<MediaOption> options) {
-  MediaOption? firstAudio;
-  for (final MediaOption option in options) {
-    if (option.kind != MediaOptionKind.audio) continue;
-    if (option.container.toUpperCase() == 'M4A') return option;
-    firstAudio ??= option;
-  }
-  return firstAudio;
+  return <QualityChoice>[
+    ?choice(PreferredQuality.great, 'Great', '1080p. Looks sharp on a phone.'),
+    ?choice(PreferredQuality.good, 'Good', '720p. Fine for most videos.'),
+    ?choice(PreferredQuality.small, 'Small', '480p. Saves space and data.'),
+    ?choice(PreferredQuality.sound, 'Sound', 'M4A. No picture.'),
+  ];
 }

@@ -11,15 +11,15 @@ class QualitySelection {
   /// Creates a selection for [option].
   const QualitySelection({
     required this.option,
-    this.savePreferred,
+    this.remembered,
   });
 
   /// Chosen download option.
   final MediaOption option;
 
-  /// Preferred quality to persist when "Always use what I pick" was turned on,
-  /// or null when it was off or the user picked from `All qualities`.
-  final PreferredQuality? savePreferred;
+  /// The named choice to use from now on, when "Always use what I pick" was on;
+  /// null when it was off or the user picked from `All qualities`.
+  final QualityChoice? remembered;
 }
 
 /// Full-screen quality picker for a shared or pasted video link.
@@ -123,7 +123,7 @@ class _QualityScreenState extends State<QualityScreen> {
                     onTap: () => Navigator.of(context).pop(
                       QualitySelection(
                         option: choice.option,
-                        savePreferred: _alwaysUse ? choice.preferred : null,
+                        remembered: _alwaysUse ? choice : null,
                       ),
                     ),
                   ),
