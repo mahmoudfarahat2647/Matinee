@@ -79,7 +79,7 @@ class YtDlpInfoParser {
     final List<String> parts = <String>[
       key,
       address,
-      if (videoId != null) videoId,
+      ?videoId,
     ];
     final String? mediaUrl = _text(entry['url']);
     if (mediaUrl != null) {
