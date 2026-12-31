@@ -1210,6 +1210,55 @@ void main() {
       await tearDownPage(tester);
     });
 
+    testWidgets('the video button on Videos checks for an earlier download', (
+      WidgetTester tester,
+    ) async {
+      const String url = 'https://cdn.example.com/direct.mp4';
+      final MemoryDownloadStore store = MemoryDownloadStore();
+      await pumpPage(
+        tester,
+        store: store,
+        settingsStore: _MemorySettingsStore()..preferred = PreferredQuality.good,
+        savedFiles: _FakeSavedFiles(),
+      );
+      await store.addWaiting(
+        DirectDownloadJob(
+          id: 'old',
+          request: DownloadRequest(
+            url: url,
+            suggestedFileName: 'direct.mp4',
+            detectedAt: DateTime(2026),
+          ),
+        ),
+        pageUrl: url,
+        videoKey: url,
+      );
+      await store.transition(
+        jobId: 'old',
+        from: DownloadState.waiting,
+        to: DownloadState.saved,
+        fileUri: 'content://media/2',
+        fileName: 'direct.mp4',
+      );
+      await shareLink(tester, url);
+      // Closed without an answer; the button stays.
+      await tester.tapAt(const Offset(10, 10));
+      await settle(tester);
+      expect(find.text('Already downloaded'), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.download));
+      await settle(tester);
+      await tester.tap(find.text('Save'));
+      await settle(tester);
+      expect(find.text('Already downloaded'), findsOneWidget);
+      expect(queue.enqueued, isEmpty);
+
+      await tester.tap(find.text('Download again'));
+      await settle(tester);
+      expect(queue.enqueued, hasLength(1));
+      await tearDownPage(tester);
+    });
+
     testWidgets('a video in the browser asks whatever is preferred', (
       WidgetTester tester,
     ) async {
