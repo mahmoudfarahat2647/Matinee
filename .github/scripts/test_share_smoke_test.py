@@ -555,10 +555,80 @@ class OpeningScreenTest(unittest.TestCase):
         with mock.patch.object(smoke, "nodes", return_value=screen):
             self.assertTrue(smoke.on_opening_screen())
 
+    def test_accepts_videos_tab_with_saved_or_running_videos(self):
+        for shown in ("Play", "Cancel download"):
+            screen = [
+                ("Videos", (0, 0, 10, 10), True),
+                ("Browser", (0, 0, 10, 10), True),
+                (shown, (0, 0, 10, 10), True),
+                ("Paste", (0, 0, 10, 10), True),
+            ]
+            with mock.patch.object(smoke, "nodes", return_value=screen):
+                self.assertTrue(smoke.on_opening_screen(), shown)
+
+    def test_rejects_videos_tab_before_its_content(self):
+        screen = [
+            ("Videos", (0, 0, 10, 10), True),
+            ("Browser", (0, 0, 10, 10), True),
+            ("Paste", (0, 0, 10, 10), True),
+        ]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertFalse(smoke.on_opening_screen())
+
     def test_rejects_unrelated_screen(self):
         screen = [("Launcher", (0, 0, 10, 10), False)]
         with mock.patch.object(smoke, "nodes", return_value=screen):
             self.assertFalse(smoke.on_opening_screen())
+
+
+class PlayTest(unittest.TestCase):
+    GALLERY = "com.android.gallery3d"
+
+    @staticmethod
+    def dump(app, window=None):
+        return (
+            f"  mCurrentFocus=Window{{1a2b u0 {window or app}}}\n"
+            f"  mFocusedApp=ActivityRecord{{3c4d u0 {app} t12}}\n"
+        )
+
+    def test_reads_the_apps_android_would_offer(self):
+        output = (
+            "com.android.gallery3d/com.android.gallery3d.app.MovieActivity\n"
+            "org.player/.Main$Alias\nNo activities found\n"
+        )
+        with mock.patch.object(smoke, "adb", return_value=output):
+            self.assertEqual(
+                smoke.video_app_packages("content://media/external/downloads/1"),
+                {self.GALLERY, "org.player"},
+            )
+
+    def test_accepts_the_video_app(self):
+        windows = self.dump(f"{self.GALLERY}/.app.MovieActivity")
+        self.assertEqual(
+            smoke.opened_video_app(windows, {self.GALLERY}), self.GALLERY
+        )
+
+    def test_accepts_the_question_which_app_only_when_there_is_a_choice(self):
+        windows = self.dump("com.android.intentresolver/.ResolverActivity")
+        self.assertIsNone(smoke.opened_video_app(windows, {self.GALLERY}))
+        self.assertEqual(
+            smoke.opened_video_app(windows, {self.GALLERY, "org.player"}),
+            "com.android.intentresolver",
+        )
+
+    def test_rejects_a_crash_the_home_screen_and_no_focus(self):
+        movie = f"{self.GALLERY}/.app.MovieActivity"
+        for windows in (
+            self.dump(smoke.ACTIVITY),
+            self.dump("com.android.launcher3/.uioverrides.QuickstepLauncher"),
+            self.dump(movie, window=f"Application Error: {self.GALLERY}"),
+            self.dump(movie, window=f"Application Not Responding: {self.GALLERY}"),
+            "  mCurrentFocus=null\n  mFocusedApp=null\n",
+            "",
+        ):
+            self.assertIsNone(
+                smoke.opened_video_app(windows, {self.GALLERY}), windows
+            )
 
 
 class FindEditTextTest(unittest.TestCase):

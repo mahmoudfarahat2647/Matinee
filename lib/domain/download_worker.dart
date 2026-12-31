@@ -191,10 +191,16 @@ class DownloadWorker {
       return;
     }
     final DownloadJob job = _jobs.removeAt(index);
-    unawaited(_inOrder(() => _deleteUnfinished(jobId)));
-    if (job is MediaDownloadJob) unawaited(_media.discard(job));
-    _reportEnd(job, DownloadPhase.cancelled);
     _report();
+    unawaited(
+      _inOrder(() async {
+        await _deleteUnfinished(jobId);
+        // After its row is gone, because the screen reads the rows again now.
+        _reportEnd(job, DownloadPhase.cancelled);
+        _report();
+      }),
+    );
+    if (job is MediaDownloadJob) unawaited(_media.discard(job));
   }
 
   void _startLoop() {

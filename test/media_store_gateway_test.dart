@@ -1,3 +1,4 @@
+import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/saved_file.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:flutter/foundation.dart';
@@ -175,6 +176,68 @@ void main() {
         (calls.single.arguments as Map<Object?, Object?>)['thumbnailUrl'],
         'https://cdn.example.com/cover.jpg?u=http://a',
       );
+    });
+  });
+
+  group('MediaStoreGateway.open', () {
+    test('sends openFile and maps opened, no_app, and failed outcomes',
+        () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'openFile');
+        expect(call.arguments, <String, Object?>{
+          'uri': 'content://media/external/downloads/42',
+          'fileName': 'clip.mp4',
+          'mimeType': 'video/mp4',
+        });
+        return 'opened';
+      };
+
+      final OpenFileResult opened = await MediaStoreGateway().open(
+        'content://media/external/downloads/42',
+        fileName: 'clip.mp4',
+        mimeType: 'video/mp4',
+      );
+      expect(opened, OpenFileResult.opened);
+
+      handler = (MethodCall call) => 'no_app';
+      final OpenFileResult noApp = await MediaStoreGateway().open(
+        '/storage/emulated/0/Download/Matinee/clip.mp4',
+        fileName: 'clip.mp4',
+      );
+      expect(noApp, OpenFileResult.noApp);
+
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'ERR', message: 'boom');
+      final OpenFileResult failed = await MediaStoreGateway().open(
+        'content://media/external/downloads/42',
+      );
+      expect(failed, OpenFileResult.failed);
+    });
+
+    test('names the type of a file saved by path, as the save did', () async {
+      final Map<String, String?> sent = <String, String?>{};
+      handler = (MethodCall call) {
+        final Map<Object?, Object?> args =
+            call.arguments as Map<Object?, Object?>;
+        sent[args['uri']! as String] = args['mimeType'] as String?;
+        return 'opened';
+      };
+      const String folder = '/storage/emulated/0/Download/Matinee';
+      for (final String name in <String>['a.ts', 'فيديو 50% #1.webm', 'b.m4a', 'c']) {
+        await MediaStoreGateway().open('$folder/$name', fileName: name);
+      }
+      await MediaStoreGateway().open(
+        'content://media/external/downloads/1',
+        fileName: 'a.ts',
+      );
+      expect(sent, <String, String?>{
+        '$folder/a.ts': 'video/mp2t',
+        '$folder/فيديو 50% #1.webm': 'video/webm',
+        '$folder/b.m4a': 'audio/mp4',
+        // Left to Android, which knows the type of its own rows.
+        '$folder/c': null,
+        'content://media/external/downloads/1': null,
+      });
     });
   });
 }
