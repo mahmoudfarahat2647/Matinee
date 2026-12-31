@@ -791,6 +791,7 @@ def check_ytdlp(server, folder):
     )
     clear_cache()
     close_app()
+    assert is_downloading(), "yt-dlp was not running after the app was closed"
     found = saved_streams("Smoke*.mp4", folder)
     assert found == video, f"wrong streams: {found}"
     duration = media_duration(os.path.join(folder, "pulled"))
