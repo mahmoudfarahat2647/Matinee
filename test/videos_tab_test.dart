@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
@@ -138,7 +136,11 @@ DownloadRecord _savedRow(
   title: title,
   job: DirectDownloadJob(
     id: id,
-    request: DownloadRequest(url: 'https://example.com/$id.mp4'),
+    request: DownloadRequest(
+      url: 'https://example.com/$id.mp4',
+      suggestedFileName: '$id.mp4',
+      detectedAt: DateTime(2026),
+    ),
   ),
   fileUri: fileUri ?? 'content://media/external/downloads/$id',
   fileName: fileName ?? '$id.mp4',
@@ -160,7 +162,11 @@ DownloadRecord _waitingRow(
   title: title,
   job: DirectDownloadJob(
     id: id,
-    request: DownloadRequest(url: 'https://example.com/$id.mp4'),
+    request: DownloadRequest(
+      url: 'https://example.com/$id.mp4',
+      suggestedFileName: '$id.mp4',
+      detectedAt: DateTime(2026),
+    ),
   ),
 );
 

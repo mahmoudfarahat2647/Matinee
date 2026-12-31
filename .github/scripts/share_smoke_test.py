@@ -1520,7 +1520,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     outcome = wait_for("Play opens another app or shows no-app message", play_handled, timeout=20)
     print(f"ok: Play handled on Android 14 ({outcome})", flush=True)
     if outcome == "opened":
-        adb("shell", "input keyevent KEYCODE_BACK")
+        reopen()
         wait_for("returned to Matinee Videos tab", lambda: on_screen("Play"), timeout=20)
 
     remove_saved_row(renamed_row)

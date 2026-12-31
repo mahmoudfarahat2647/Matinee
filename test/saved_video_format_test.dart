@@ -20,7 +20,11 @@ DownloadRecord _record(
   title: 'Video $id',
   job: DirectDownloadJob(
     id: id,
-    request: DownloadRequest(url: 'https://example.com/$id.mp4'),
+    request: DownloadRequest(
+      url: 'https://example.com/$id.mp4',
+      suggestedFileName: '$id.mp4',
+      detectedAt: DateTime(2026),
+    ),
   ),
   finishedAtMs: finishedAtMs,
   durationMs: durationMs,
