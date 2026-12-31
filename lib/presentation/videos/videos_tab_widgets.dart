@@ -507,7 +507,7 @@ class FailedCard extends StatelessWidget {
   }
 }
 
-/// Large picture card for the newest saved video, with a Play button.
+/// Large picture card for the newest saved video, with Play, Share, and More.
 class LatestVideoCard extends StatelessWidget {
   /// Creates the hero card for [record].
   const LatestVideoCard({
@@ -515,6 +515,8 @@ class LatestVideoCard extends StatelessWidget {
     required this.record,
     required this.isJustSaved,
     required this.onPlay,
+    this.onShare,
+    this.onMore,
   });
 
   /// Newest saved video record.
@@ -525,6 +527,12 @@ class LatestVideoCard extends StatelessWidget {
 
   /// Called when the card or Play button is tapped.
   final VoidCallback onPlay;
+
+  /// Called when Share is tapped.
+  final VoidCallback? onShare;
+
+  /// Called when More is tapped.
+  final VoidCallback? onMore;
 
   @override
   Widget build(BuildContext context) {
@@ -617,28 +625,83 @@ class LatestVideoCard extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: FilledButton.icon(
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(88, MatineeTheme.minTapTarget),
-              padding: const EdgeInsets.symmetric(
-                horizontal: 18,
-                vertical: 10,
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(88, MatineeTheme.minTapTarget),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 10,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
               ),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
+              onPressed: onPlay,
+              icon: const Icon(Icons.play_arrow_rounded, size: 22),
+              label: const Text('Play'),
             ),
-            onPressed: onPlay,
-            icon: const Icon(Icons.play_arrow_rounded, size: 22),
-            label: const Text('Play'),
-          ),
+            if (onShare != null)
+              _HeroIconButton(
+                icon: Icons.share_rounded,
+                tooltip: 'Share',
+                onPressed: onShare!,
+              ),
+            if (onMore != null)
+              _HeroIconButton(
+                icon: Icons.more_horiz_rounded,
+                tooltip: 'More',
+                onPressed: onMore!,
+              ),
+          ],
         ),
       ],
     );
   }
 }
+
+class _HeroIconButton extends StatelessWidget {
+  const _HeroIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xB31B1719),
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: IconButton(
+        icon: Icon(icon, size: 22),
+        color: const Color(0xFFFBF3F1),
+        tooltip: tooltip,
+        constraints: const BoxConstraints(
+          minWidth: MatineeTheme.minTapTarget,
+          minHeight: MatineeTheme.minTapTarget,
+        ),
+        onPressed: onPressed,
+      ),
+    );
+  }
+}
+
+/// Luminance-weighted greyscale matrix used when a saved file is missing.
+const List<double> _greyscaleMatrix = <double>[
+  0.2126, 0.7152, 0.0722, 0, 0, //
+  0.2126, 0.7152, 0.0722, 0, 0, //
+  0.2126, 0.7152, 0.0722, 0, 0, //
+  0, 0, 0, 1, 0, //
+];
 
 /// Compact wall card for older saved videos in the two-column grid.
 class SavedVideoTile extends StatelessWidget {
@@ -647,6 +710,9 @@ class SavedVideoTile extends StatelessWidget {
     super.key,
     required this.record,
     required this.onPlay,
+    this.isMissing = false,
+    this.onMore,
+    this.onMissingTap,
   });
 
   /// Saved video record.
@@ -655,28 +721,45 @@ class SavedVideoTile extends StatelessWidget {
   /// Called when the tile is tapped.
   final VoidCallback onPlay;
 
+  /// Whether the file was removed outside the app.
+  final bool isMissing;
+
+  /// Called when the dots menu button is tapped.
+  final VoidCallback? onMore;
+
+  /// Called when a missing tile is tapped.
+  final VoidCallback? onMissingTap;
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme texts = Theme.of(context).textTheme;
     final String? duration = SavedVideoFormat.formatDuration(record.durationMs);
     final String? quality = SavedVideoFormat.qualityName(record);
+    final Widget background = _ThumbnailBackground(
+      record: record,
+      iconSize: 34,
+    );
     return Material(
       color: colors.surfaceContainer,
       borderRadius: BorderRadius.circular(MatineeTheme.cardRadius),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: onPlay,
+        onTap: isMissing ? (onMissingTap ?? onPlay) : onPlay,
         child: Stack(
           fit: StackFit.expand,
           children: <Widget>[
-            _ThumbnailBackground(
-              record: record,
-              iconSize: 34,
-            ),
-            const DecoratedBox(
+            if (isMissing)
+              ColorFiltered(
+                colorFilter: const ColorFilter.matrix(_greyscaleMatrix),
+                child: background,
+              )
+            else
+              background,
+            DecoratedBox(
               decoration: BoxDecoration(
-                gradient: LinearGradient(
+                color: isMissing ? const Color(0x731B1719) : null,
+                gradient: const LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                   stops: <double>[0.0, 0.45, 1.0],
@@ -688,23 +771,62 @@ class SavedVideoTile extends StatelessWidget {
                 ),
               ),
             ),
-            // Side by side, or under each other when they do not fit.
-            Positioned(
-              top: 8,
-              left: 8,
-              right: 8,
-              child: Wrap(
-                alignment: quality == null
-                    ? WrapAlignment.end
-                    : WrapAlignment.spaceBetween,
-                spacing: 4,
-                runSpacing: 4,
-                children: <Widget>[
-                  if (quality != null) _OverlayPill(label: quality),
-                  if (duration != null) _OverlayPill(label: duration),
-                ],
+            if (isMissing)
+              const Positioned(
+                top: 8,
+                left: 8,
+                right: 8,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: _OverlayPill(label: 'File missing'),
+                ),
+              )
+            else
+              Positioned(
+                top: 4,
+                left: 8,
+                right: 2,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: <Widget>[
+                            if (quality != null) _OverlayPill(label: quality),
+                            if (duration != null) _OverlayPill(label: duration),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (onMore != null)
+                      Material(
+                        color: Colors.transparent,
+                        child: IconButton(
+                          icon: const Icon(Icons.more_vert_rounded, size: 20),
+                          color: const Color(0xFFFBF3F1),
+                          tooltip: 'More',
+                          constraints: const BoxConstraints(
+                            minWidth: MatineeTheme.minTapTarget,
+                            minHeight: MatineeTheme.minTapTarget,
+                          ),
+                          padding: EdgeInsets.zero,
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0x661B1719),
+                            minimumSize: const Size(
+                              MatineeTheme.minTapTarget,
+                              MatineeTheme.minTapTarget,
+                            ),
+                          ),
+                          onPressed: onMore,
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
             Positioned(
               left: 10,
               right: 10,
@@ -715,7 +837,9 @@ class SavedVideoTile extends StatelessWidget {
                 style: texts.titleSmall?.copyWith(
                   fontSize: 14,
                   height: 1.2,
-                  color: const Color(0xFFFBF3F1),
+                  color: isMissing
+                      ? const Color(0xFFD6CCCC)
+                      : const Color(0xFFFBF3F1),
                   shadows: _pictureTextShadow,
                 ),
               ),

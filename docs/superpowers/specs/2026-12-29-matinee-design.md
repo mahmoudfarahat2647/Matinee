@@ -338,6 +338,7 @@
 | المستنيين | 2 more waiting |
 | الإلغاء | Download cancelled، والزرار Undo |
 | المسح | Delete this video? “…” will be deleted from your phone. This can’t be undone. Keep it, Delete. وبعدها Video deleted |
+| ملف ما اتفتحش أو ما اتشاركش أو ما اتمسحش | Couldn’t open this file. Couldn’t share this file. Couldn’t delete this file. |
 | الملف ضايع | File missing. Download again, Remove from list |
 | مفيش تطبيق يفتحه (قبل 1.5) | No app on this phone can play this file. |
 | نسخة جديدة | Matinee 1.3.0 is ready، Download. وبعدها Downloading 1.3.0, 38%. وبعدها Install |

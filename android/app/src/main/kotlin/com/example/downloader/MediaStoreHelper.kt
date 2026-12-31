@@ -1,11 +1,14 @@
 package com.example.downloader
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -18,10 +21,12 @@ import android.provider.OpenableColumns
 import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -34,7 +39,17 @@ object MediaStoreHelper {
     const val DOWNLOAD_SUBFOLDER = "Matinee"
     const val OPEN_OPENED = "opened"
     const val OPEN_NO_APP = "no_app"
+    const val OPEN_MISSING = "missing"
     const val OPEN_FAILED = "failed"
+    const val SHARE_SHARED = "shared"
+    const val SHARE_MISSING = "missing"
+    const val SHARE_FAILED = "failed"
+    const val DELETE_DELETED = "deleted"
+    const val DELETE_NOT_DELETED = "not_deleted"
+    const val DELETE_FAILED = "failed"
+    const val STATUS_EXISTS = "exists"
+    const val STATUS_MISSING = "missing"
+    const val STATUS_UNKNOWN = "unknown"
     private const val THUMBNAIL_DIR = "thumbnails"
     private const val MAX_THUMBNAIL_PX = 480
     private const val THUMBNAIL_QUALITY = 80
@@ -47,6 +62,12 @@ object MediaStoreHelper {
         val fileName: String?,
         val sizeBytes: Long?,
         val mimeType: String?
+    )
+
+    data class FileCheckResult(
+        val status: String,
+        val fileName: String? = null,
+        val sizeBytes: Long? = null
     )
 
     fun saveToDownloads(
@@ -128,29 +149,8 @@ object MediaStoreHelper {
         mimeType: String?
     ): Intent? {
         return try {
-            val uri = if (uriString.startsWith("content://")) {
-                Uri.parse(uriString)
-            } else {
-                val path = uriString.removePrefix("file://")
-                val file = File(path)
-                if (!file.exists()) return null
-                FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file
-                )
-            }
-            val mime = mimeType?.takeIf { it.isNotBlank() }
-                ?: if (uriString.startsWith("content://")) {
-                    try {
-                        context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else {
-                    null
-                }
-                ?: mimeFromName(fileName?.takeIf { it.isNotBlank() } ?: uriString)
+            val uri = resolveUri(context, uriString) ?: return null
+            val mime = resolveMimeType(context, uriString, uri, fileName, mimeType)
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -179,6 +179,220 @@ object MediaStoreHelper {
         } catch (_: Exception) {
             OPEN_FAILED
         }
+    }
+
+    /**
+     * Builds an ACTION_SEND chooser intent carrying the saved file itself.
+     *
+     * Attaches ClipData and FLAG_GRANT_READ_URI_PERMISSION explicitly so
+     * Android 10-18+ grants read access to whichever app the user picks.
+     */
+    fun prepareShareIntent(
+        context: Context,
+        uriString: String,
+        fileName: String?,
+        mimeType: String?
+    ): Intent? {
+        return try {
+            val uri = resolveUri(context, uriString) ?: return null
+            val mime = resolveMimeType(context, uriString, uri, fileName, mimeType)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(fileName ?: uri.lastPathSegment, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            Intent.createChooser(send, null).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Launches a share chooser prepared by [prepareShareIntent]. */
+    fun startShareIntent(context: Context, intent: Intent?): String {
+        if (intent == null) return SHARE_FAILED
+        return try {
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            SHARE_SHARED
+        } catch (_: Exception) {
+            SHARE_FAILED
+        }
+    }
+
+    /**
+     * Deletes a saved file from Downloads.
+     *
+     * On Android 10+ MediaStore returns 0 without throwing when a URI is gone
+     * or no longer owned by this app; treat 0 as [DELETE_NOT_DELETED], never
+     * as success. On Android 7-9 rescans the deleted path for gallery apps.
+     */
+    fun deleteFile(context: Context, uriString: String): String {
+        if (uriString.isBlank()) return DELETE_NOT_DELETED
+        return try {
+            if (uriString.startsWith("content://")) {
+                val uri = Uri.parse(uriString)
+                val deleted = context.contentResolver.delete(uri, null, null)
+                if (deleted > 0) DELETE_DELETED else DELETE_NOT_DELETED
+            } else {
+                val path = uriString.removePrefix("file://")
+                val file = File(path)
+                if (!file.exists()) return DELETE_NOT_DELETED
+                if (!file.delete()) return DELETE_NOT_DELETED
+                try {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(path),
+                        null,
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+                DELETE_DELETED
+            }
+        } catch (_: Exception) {
+            DELETE_FAILED
+        }
+    }
+
+    /**
+     * Checks whether [uriString] still exists and reads its current display
+     * name and size from Android.
+     *
+     * On Android 11+ also checks `IS_TRASHED`. Any unexpected query/open error
+     * returns [STATUS_UNKNOWN], never [STATUS_MISSING].
+     */
+    fun checkFile(context: Context, uriString: String): FileCheckResult {
+        if (uriString.isBlank()) return FileCheckResult(STATUS_MISSING)
+        return if (uriString.startsWith("content://")) {
+            checkContentUri(context, uriString)
+        } else {
+            checkLegacyPath(context, uriString)
+        }
+    }
+
+    private fun checkContentUri(context: Context, uriString: String): FileCheckResult {
+        return try {
+            val uri = Uri.parse(uriString)
+            val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME,
+                    OpenableColumns.SIZE,
+                    MediaStore.MediaColumns.IS_TRASHED
+                )
+            } else {
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            }
+            val cursor = context.contentResolver.query(uri, projection, null, null, null)
+                ?: return FileCheckResult(STATUS_UNKNOWN)
+            val meta = cursor.use { c ->
+                if (!c.moveToFirst()) return FileCheckResult(STATUS_MISSING)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val trashedIdx = c.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
+                    if (trashedIdx >= 0 && !c.isNull(trashedIdx) && c.getInt(trashedIdx) == 1) {
+                        return FileCheckResult(STATUS_MISSING)
+                    }
+                }
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) {
+                    c.getString(nameIdx)?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                    c.getLong(sizeIdx)
+                } else {
+                    null
+                }
+                name to size
+            }
+            // On Android 10 a deleted file's MediaStore row can remain until a
+            // scan; opening its descriptor confirms the underlying file exists.
+            // A null descriptor means the provider failed, not that the file did.
+            try {
+                val fd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+                    ?: return FileCheckResult(STATUS_UNKNOWN)
+                fd.close()
+            } catch (_: FileNotFoundException) {
+                return FileCheckResult(STATUS_MISSING)
+            } catch (_: Exception) {
+                return FileCheckResult(STATUS_UNKNOWN)
+            }
+            FileCheckResult(STATUS_EXISTS, meta.first, meta.second)
+        } catch (_: Exception) {
+            FileCheckResult(STATUS_UNKNOWN)
+        }
+    }
+
+    private fun checkLegacyPath(context: Context, uriString: String): FileCheckResult {
+        return try {
+            val path = uriString.removePrefix("file://")
+            val file = File(path)
+            if (!file.exists() || !file.isFile) {
+                // Without the permission or the storage every file looks gone.
+                if (!canReadDownloads(context)) return FileCheckResult(STATUS_UNKNOWN)
+                FileCheckResult(STATUS_MISSING)
+            } else {
+                FileCheckResult(
+                    status = STATUS_EXISTS,
+                    fileName = file.name.takeIf { it.isNotEmpty() },
+                    sizeBytes = file.length()
+                )
+            }
+        } catch (_: Exception) {
+            FileCheckResult(STATUS_UNKNOWN)
+        }
+    }
+
+    /** Whether Android 7-9 lets the app see the files in Downloads now. */
+    private fun canReadDownloads(context: Context): Boolean {
+        val state = Environment.getExternalStorageState()
+        val mounted = state == Environment.MEDIA_MOUNTED ||
+            state == Environment.MEDIA_MOUNTED_READ_ONLY
+        return mounted && ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun resolveUri(context: Context, uriString: String): Uri? {
+        return if (uriString.startsWith("content://")) {
+            Uri.parse(uriString)
+        } else {
+            val path = uriString.removePrefix("file://")
+            val file = File(path)
+            if (!file.exists()) return null
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+        }
+    }
+
+    private fun resolveMimeType(
+        context: Context,
+        uriString: String,
+        uri: Uri,
+        fileName: String?,
+        mimeType: String?
+    ): String {
+        return mimeType?.takeIf { it.isNotBlank() }
+            ?: if (uriString.startsWith("content://")) {
+                try {
+                    context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            ?: mimeFromName(fileName?.takeIf { it.isNotBlank() } ?: uriString)
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
