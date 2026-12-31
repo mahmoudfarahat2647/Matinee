@@ -84,6 +84,7 @@ flutter:
     # Licenses for bundled non-pub parts shown on Third-party licenses.
     - assets/licenses/GPL-3.0.txt
     - assets/licenses/astring-MIT.txt
+    - assets/licenses/ffmpeg-GPL-3.0.txt
     - assets/licenses/meriyah-ISC.txt
     - assets/licenses/python-PSF-2.0.txt
     - assets/licenses/quickjs-MIT.txt

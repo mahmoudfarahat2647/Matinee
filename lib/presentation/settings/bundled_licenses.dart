@@ -16,7 +16,11 @@ class BundledLicense {
   final String assetPath;
 }
 
-/// Licenses for every non-pub component shipped inside the APK.
+/// Licenses of the fonts, the bundled yt-dlp with the code it carries, and
+/// youtubedl-android with its Python, FFmpeg and QuickJS.
+///
+/// The libraries inside its Python and FFmpeg packages are not listed. Names
+/// carry the version the app ships, so raise them together with the part.
 const List<BundledLicense> bundledLicenses = <BundledLicense>[
   BundledLicense(
     packages: <String>['Barlow and Barlow Condensed'],
@@ -48,7 +52,7 @@ const List<BundledLicense> bundledLicenses = <BundledLicense>[
   ),
   BundledLicense(
     packages: <String>['FFmpeg 7.1.1'],
-    assetPath: 'assets/licenses/GPL-3.0.txt',
+    assetPath: 'assets/licenses/ffmpeg-GPL-3.0.txt',
   ),
   BundledLicense(
     packages: <String>['QuickJS 2025-04-26'],
@@ -58,14 +62,10 @@ const List<BundledLicense> bundledLicenses = <BundledLicense>[
 
 bool _registered = false;
 
-/// Loads every entry in [bundledLicenses] from [bundle] without caching
-/// globally.
+/// Reads the text of every entry in [bundledLicenses] from [bundle].
 Stream<LicenseEntry> loadBundledLicenses(AssetBundle bundle) async* {
-  final Map<String, String> texts = <String, String>{};
   for (final BundledLicense spec in bundledLicenses) {
-    final String text = texts[spec.assetPath] ??= await bundle.loadString(
-      spec.assetPath,
-    );
+    final String text = await bundle.loadString(spec.assetPath);
     yield LicenseEntryWithLineBreaks(spec.packages, text);
   }
 }
