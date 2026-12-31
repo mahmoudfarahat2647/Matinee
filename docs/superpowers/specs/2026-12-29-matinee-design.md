@@ -368,7 +368,7 @@
 
 | الإعداد | الجمل |
 |---|---|
-| Preferred quality | Matinee shows the choices for every video. ولو فيه مفضلة: 1080p. If a video doesn’t have it, you get the next one down. |
+| Preferred quality | Matinee shows the choices for every video. ولو فيه مفضلة: 1080p. If a video doesn’t have it, you get the next one down. ومع Sound: Sound. If a video doesn’t have it, Matinee shows the choices. |
 | Wi-Fi only | Reading a link can still use mobile data |
 | Notifications | Progress, and questions that need you. ولو مقفولة: You won’t see progress or questions |
 | Unfinished files | 84 MB from downloads that failed، أو Nothing to clear. وبعدها 84 MB cleared |

@@ -331,7 +331,11 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
     final int? height = quality.targetHeight;
     final String label = height == null ? 'Sound' : '${height}p';
-    return '$label. If a video doesn’t have it, you get the next one down.';
+    // Sound has nothing below it, so a video without it asks.
+    final String otherwise = height == null
+        ? 'Matinee shows the choices'
+        : 'you get the next one down';
+    return '$label. If a video doesn’t have it, $otherwise.';
   }
 
   String get _unfinishedSubtitle {
