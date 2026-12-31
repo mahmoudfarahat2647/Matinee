@@ -420,12 +420,16 @@ PLAYERS_JS = r"""
   frame.onload = () => frame.contentWindow.postMessage({ clip }, '*');
   document.body.appendChild(frame);
   window.smokePositions = () => new Promise((resolve) => {
+    // A frame that is still loading loses the question, so ask until it answers.
+    const ask = () => frame.contentWindow.postMessage({ ask: true }, '*');
+    const again = setInterval(ask, 200);
     onmessage = (e) => {
+      clearInterval(again);
       const positions = e.data;
       for (const name in players) positions[name] = players[name].currentTime;
       resolve(positions);
     };
-    frame.contentWindow.postMessage({ ask: true }, '*');
+    ask();
   });
   window.smokePlayLate = () => {
     smokePlay('late', new Audio());
