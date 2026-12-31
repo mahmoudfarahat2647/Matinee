@@ -78,17 +78,34 @@ class VideoDownloaderApp extends StatefulWidget {
 }
 
 class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
+  /// How long the first frame waits for the stored theme.
+  static const Duration _themeWait = Duration(milliseconds: 500);
+
   ThemeMode _themeMode = ThemeMode.dark;
+
+  /// Shows the first frame without the stored theme; null once it is shown.
+  Timer? _firstFrameTimer;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_loadTheme());
-  }
-
-  Future<void> _loadTheme() async {
     final ISettingsStore? store = widget.settingsStore;
     if (store == null) return;
+    // The app is built meanwhile, but not shown in a theme that may be wrong.
+    WidgetsBinding.instance.deferFirstFrame();
+    _firstFrameTimer = Timer(_themeWait, _showFirstFrame);
+    unawaited(_loadTheme(store).whenComplete(_showFirstFrame));
+  }
+
+  void _showFirstFrame() {
+    final Timer? timer = _firstFrameTimer;
+    if (timer == null) return;
+    timer.cancel();
+    _firstFrameTimer = null;
+    WidgetsBinding.instance.allowFirstFrame();
+  }
+
+  Future<void> _loadTheme(ISettingsStore store) async {
     try {
       final AppTheme theme = await store.getTheme();
       final ThemeMode mode = MatineeTheme.themeModeFor(theme);
@@ -100,6 +117,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
 
   @override
   void dispose() {
+    _showFirstFrame();
     widget.receiveShareGateway.dispose();
     super.dispose();
   }
@@ -111,6 +129,8 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
       theme: MatineeTheme.light(),
       darkTheme: MatineeTheme.dark(),
       themeMode: _themeMode,
+      // Fading from dark would show the wrong theme at launch.
+      themeAnimationStyle: AnimationStyle.noAnimation,
       home: BrowserPage(
         detector: widget.detector,
         detectUseCase: widget.detectUseCase,

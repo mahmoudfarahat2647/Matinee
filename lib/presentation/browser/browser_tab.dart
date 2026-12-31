@@ -98,7 +98,6 @@ class BrowserTab extends StatefulWidget {
     required this.onPageStarted,
     required this.onFragmentNavigation,
     this.onPageUrlChanged,
-    this.onSettings,
     this.noticeBanner,
   });
 
@@ -125,9 +124,6 @@ class BrowserTab extends StatefulWidget {
 
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
-
-  /// Opens downloader settings when non-null.
-  final VoidCallback? onSettings;
 
   /// Optional banner rendered under the address bar and load progress bar.
   final Widget? noticeBanner;
@@ -393,7 +389,6 @@ class _BrowserTabState extends State<BrowserTab> {
           onSubmitted: _onAddressSubmitted,
           canGoBack: _canGoBack,
           canGoForward: _canGoForward,
-          onSettings: widget.onSettings,
         ),
         if (_pageProgress < 1) LinearProgressIndicator(value: _pageProgress),
         ?noticeBanner,

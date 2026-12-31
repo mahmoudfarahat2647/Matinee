@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MatineeTheme.darkBackground: the app starts dark whatever the phone's own theme is. -->
+    <color name="launch_background">#1b1719</color>
+</resources>

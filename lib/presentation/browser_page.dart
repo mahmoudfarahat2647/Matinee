@@ -177,6 +177,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _onSharedUrlReceived(String url) {
     if (!mounted) return;
+    _selectTab(0);
     _openLink(url);
   }
 
@@ -631,11 +632,15 @@ class _BrowserPageState extends State<BrowserPage> {
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 downloadBar,
-                if (_tabIndex == 0)
-                  LinkInputBar(
+                Visibility(
+                  visible: _tabIndex == 0,
+                  // Keeps a half-typed link while the Browser tab is open.
+                  maintainState: true,
+                  child: LinkInputBar(
                     onSubmitted: _openLink,
                     readClipboard: widget.readClipboard,
                   ),
+                ),
               ],
             ),
           ),

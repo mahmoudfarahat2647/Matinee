@@ -78,6 +78,10 @@ flutter:
   # For details regarding adding assets from package dependencies, see
   # https://flutter.dev/to/asset-from-package
 
+  assets:
+    # The license must reach everyone who gets the fonts in the APK.
+    - assets/fonts/OFL.txt
+
   fonts:
     - family: Barlow
       fonts:

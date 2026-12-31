@@ -60,7 +60,10 @@ class _LinkInputBarState extends State<LinkInputBar> {
 
   void _acceptOrFail(String raw) {
     final String trimmed = raw.trim();
-    final String? candidate = VideoUrlMatcher.isPageUrl(trimmed)
+    // Uri.parse encodes spaces, so text after a link would pass as part of it.
+    final bool isWholeLink =
+        !trimmed.contains(RegExp(r'\s')) && VideoUrlMatcher.isPageUrl(trimmed);
+    final String? candidate = isWholeLink
         ? trimmed
         : VideoUrlMatcher.extractFirstUrl(trimmed);
     if (candidate == null || !VideoUrlMatcher.isPageUrl(candidate)) {

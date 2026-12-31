@@ -47,7 +47,6 @@ class ReceiveShareGateway implements IReceiveShareGateway {
   static String? extractFirstUrl(String text) =>
       VideoUrlMatcher.extractFirstUrl(text);
 
-
   @override
   Stream<String> get incomingUrls => _ctrl.stream;
 
