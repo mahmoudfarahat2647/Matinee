@@ -6,7 +6,15 @@ import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
 import 'package:flutter/material.dart';
 
-/// Displays a video title, falling back to the phone font and RTL for Arabic.
+/// Android's name for the font of the phone.
+const String _phoneFont = 'sans-serif';
+
+/// Keeps text on a bright picture readable without darkening the picture.
+const List<Shadow> _pictureTextShadow = <Shadow>[
+  Shadow(color: Color(0xCC1B1719), blurRadius: 6),
+];
+
+/// Displays a video title, with the phone font and RTL for an Arabic one.
 ///
 /// The bundled `Barlow` and `BarlowCondensed` fonts contain no Arabic glyphs.
 class VideoTitleText extends StatelessWidget {
@@ -22,7 +30,7 @@ class VideoTitleText extends StatelessWidget {
   /// Title text to render.
   final String text;
 
-  /// Style used for non-Arabic text (size, weight, and color also carry over).
+  /// Style of the text; an Arabic title changes its font.
   final TextStyle? style;
 
   /// Maximum number of lines before ellipsizing.
@@ -33,22 +41,21 @@ class VideoTitleText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bool isArabic = SavedVideoFormat.containsArabic(text);
-    final TextStyle? effectiveStyle = isArabic
-        ? TextStyle(
-            fontSize: style?.fontSize,
-            fontWeight: style?.fontWeight,
-            color: style?.color,
-            height: style?.height,
-          )
-        : style;
+    final bool isArabic = SavedVideoFormat.isRightToLeft(text);
     return Text(
       text,
       maxLines: maxLines,
       overflow: overflow,
       textDirection: isArabic ? TextDirection.rtl : TextDirection.ltr,
       textAlign: isArabic ? TextAlign.right : TextAlign.left,
-      style: effectiveStyle,
+      style: isArabic
+          // Naming no font would take the bundled one from the theme, and
+          // space between the letters would take Arabic words apart.
+          ? (style ?? const TextStyle()).copyWith(
+              fontFamily: _phoneFont,
+              letterSpacing: 0,
+            )
+          : style,
     );
   }
 }
@@ -83,13 +90,11 @@ class ActiveDownloadCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme texts = Theme.of(context).textTheme;
-    final double? clamped = progress?.clamp(0.0, 1.0);
+    final double fraction = (progress ?? 0).clamp(0.0, 1.0);
     final String status = switch (phase) {
       DownloadPhase.merging => 'Putting it together…',
       DownloadPhase.saving => 'Saving to your phone…',
-      _ => clamped == null
-          ? 'Downloading…'
-          : '${(clamped * 100).toStringAsFixed(0)}%',
+      _ => '${(fraction * 100).toStringAsFixed(0)}%',
     };
     return Container(
       decoration: BoxDecoration(
@@ -150,7 +155,7 @@ class ActiveDownloadCard extends StatelessWidget {
               borderRadius: BorderRadius.circular(4),
               child: LinearProgressIndicator(
                 minHeight: 4,
-                value: phase == DownloadPhase.downloading ? clamped : null,
+                value: phase == DownloadPhase.downloading ? fraction : null,
                 backgroundColor: colors.outlineVariant,
                 color: colors.primary,
               ),
@@ -307,7 +312,6 @@ class LatestVideoCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
-    final TextTheme texts = Theme.of(context).textTheme;
     final String? meta = SavedVideoFormat.formatMetadata(record);
     return Material(
       color: colors.surfaceContainer,
@@ -315,107 +319,106 @@ class LatestVideoCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onPlay,
-        child: AspectRatio(
-          aspectRatio: 16 / 10,
-          child: Stack(
-            fit: StackFit.expand,
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) => Stack(
             children: <Widget>[
-              _ThumbnailBackground(
-                record: record,
-                iconSize: 48,
+              Positioned.fill(
+                child: _ThumbnailBackground(record: record, iconSize: 48),
               ),
-              const DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    stops: <double>[0.0, 0.42, 1.0],
-                    colors: <Color>[
-                      Color(0x401B1719),
-                      Color(0x101B1719),
-                      Color(0xE61B1719),
-                    ],
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 12,
-                left: 12,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
+              const Positioned.fill(
+                child: DecoratedBox(
                   decoration: BoxDecoration(
-                    color: const Color(0xB31B1719),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    isJustSaved ? 'Just saved' : 'Latest',
-                    style: texts.labelSmall?.copyWith(
-                      color: const Color(0xFFFBF3F1),
-                      fontWeight: FontWeight.w600,
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: <double>[0.0, 0.42, 1.0],
+                      colors: <Color>[
+                        Color(0x401B1719),
+                        Color(0x101B1719),
+                        Color(0xE61B1719),
+                      ],
                     ),
                   ),
                 ),
               ),
-              Positioned(
-                left: 14,
-                right: 14,
-                bottom: 14,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (meta != null) ...<Widget>[
-                      Text(
-                        meta,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: texts.labelMedium?.copyWith(
-                          color: const Color(0xFFE8DCDA),
+              // A large font makes the card taller than the picture's shape.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: constraints.maxWidth,
+                  minHeight: constraints.maxWidth * 10 / 16,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: _OverlayPill(
+                          label: isJustSaved ? 'Just saved' : 'Latest',
                         ),
                       ),
-                      const SizedBox(height: 4),
+                      _buildDetails(context, meta),
                     ],
-                    VideoTitleText(
-                      record.title,
-                      maxLines: 2,
-                      style: texts.titleLarge?.copyWith(
-                        fontSize: 22,
-                        height: 1.15,
-                        color: const Color(0xFFFBF3F1),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(
-                            88,
-                            MatineeTheme.minTapTarget,
-                          ),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 10,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                        ),
-                        onPressed: onPlay,
-                        icon: const Icon(Icons.play_arrow_rounded, size: 22),
-                        label: const Text('Play'),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildDetails(BuildContext context, String? meta) {
+    final TextTheme texts = Theme.of(context).textTheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (meta != null) ...<Widget>[
+          Text(
+            meta,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: texts.labelMedium?.copyWith(
+              color: const Color(0xFFE8DCDA),
+              shadows: _pictureTextShadow,
+            ),
+          ),
+          const SizedBox(height: 4),
+        ],
+        VideoTitleText(
+          record.title,
+          maxLines: 2,
+          style: texts.titleLarge?.copyWith(
+            fontSize: 22,
+            height: 1.15,
+            color: const Color(0xFFFBF3F1),
+            shadows: _pictureTextShadow,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.icon(
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(88, MatineeTheme.minTapTarget),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 18,
+                vertical: 10,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            onPressed: onPlay,
+            icon: const Icon(Icons.play_arrow_rounded, size: 22),
+            label: const Text('Play'),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -440,8 +443,7 @@ class SavedVideoTile extends StatelessWidget {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme texts = Theme.of(context).textTheme;
     final String? duration = SavedVideoFormat.formatDuration(record.durationMs);
-    final String? quality = record.qualityLabel?.trim();
-    final bool hasQuality = quality != null && quality.isNotEmpty;
+    final String? quality = SavedVideoFormat.qualityName(record);
     return Material(
       color: colors.surfaceContainer,
       borderRadius: BorderRadius.circular(MatineeTheme.cardRadius),
@@ -469,18 +471,23 @@ class SavedVideoTile extends StatelessWidget {
                 ),
               ),
             ),
-            if (hasQuality)
-              Positioned(
-                top: 8,
-                left: 8,
-                child: _OverlayPill(label: quality),
+            // Side by side, or under each other when they do not fit.
+            Positioned(
+              top: 8,
+              left: 8,
+              right: 8,
+              child: Wrap(
+                alignment: quality == null
+                    ? WrapAlignment.end
+                    : WrapAlignment.spaceBetween,
+                spacing: 4,
+                runSpacing: 4,
+                children: <Widget>[
+                  if (quality != null) _OverlayPill(label: quality),
+                  if (duration != null) _OverlayPill(label: duration),
+                ],
               ),
-            if (duration != null)
-              Positioned(
-                top: 8,
-                right: 8,
-                child: _OverlayPill(label: duration),
-              ),
+            ),
             Positioned(
               left: 10,
               right: 10,
@@ -492,6 +499,7 @@ class SavedVideoTile extends StatelessWidget {
                   fontSize: 14,
                   height: 1.2,
                   color: const Color(0xFFFBF3F1),
+                  shadows: _pictureTextShadow,
                 ),
               ),
             ),
@@ -518,6 +526,8 @@ class _OverlayPill extends StatelessWidget {
       ),
       child: Text(
         label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: texts.labelSmall?.copyWith(
           color: const Color(0xFFFBF3F1),
           fontWeight: FontWeight.w600,

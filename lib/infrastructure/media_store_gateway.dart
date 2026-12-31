@@ -14,6 +14,8 @@ class MediaStoreGateway implements IStorageGateway, ISavedFiles {
   static const MethodChannel _channel =
       MethodChannel('com.example.downloader/mediastore');
 
+  static const String _unknownType = 'application/octet-stream';
+
   static final RegExp _httpScheme = RegExp('^http://', caseSensitive: false);
 
   @override
@@ -97,7 +99,7 @@ class MediaStoreGateway implements IStorageGateway, ISavedFiles {
         <String, Object?>{
           'uri': uri,
           'fileName': fileName,
-          'mimeType': mimeType,
+          'mimeType': mimeType ?? _typeOfSavedPath(uri, fileName),
         },
       );
       return switch (outcome) {
@@ -108,6 +110,16 @@ class MediaStoreGateway implements IStorageGateway, ISavedFiles {
     } catch (_) {
       return OpenFileResult.failed;
     }
+  }
+
+  /// Type of a file that Android 7–9 saved by path, or null when unknown.
+  ///
+  /// The type lists of those versions miss some of the files saved here.
+  /// Android 10 and newer know the type of a `content://` address themselves.
+  static String? _typeOfSavedPath(String uri, String? fileName) {
+    if (uri.startsWith('content://')) return null;
+    final String type = _mimeTypeFor(fileName ?? uri);
+    return type == _unknownType ? null : type;
   }
 
   /// Whether files may be saved, asking the user if Android needs it.
@@ -156,7 +168,7 @@ class MediaStoreGateway implements IStorageGateway, ISavedFiles {
     if (lower.endsWith('.opus') || lower.endsWith('.ogg')) {
       return 'audio/ogg';
     }
-    return 'application/octet-stream';
+    return _unknownType;
   }
 
   static String _sanitizeFileName(String fileName) {

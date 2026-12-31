@@ -321,6 +321,31 @@ void main() {
     expect(idles, 1);
   });
 
+  test('a cancelled waiting job is reported once its row is gone', () async {
+    final List<bool> rowGone = <bool>[];
+    worker = DownloadWorker(
+      direct: DownloadVideoUseCase(direct, storage),
+      media: media,
+      storage: storage,
+      store: store,
+      onSnapshot: (DownloadSnapshot snapshot) {
+        seen.add(snapshot);
+        if (snapshot.phase != DownloadPhase.cancelled) return;
+        rowGone.add(!store.rows.containsKey(snapshot.jobId));
+      },
+      onIdle: () => idles++,
+    );
+    await worker.add(file('a'));
+    await worker.add(file('b'));
+    await pumpEventQueue();
+    worker.cancel('b');
+    await pumpEventQueue();
+    expect(rowGone, <bool>[true]);
+    // The notification shows the last report.
+    expect(seen.last.jobId, 'a');
+    expect(seen.last.phase, DownloadPhase.downloading);
+  });
+
   test('cancelling a waiting media job discards its files', () async {
     await worker.add(file('first'));
     await worker.add(video('second'));

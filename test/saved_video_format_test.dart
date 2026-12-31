@@ -1,6 +1,7 @@
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -78,17 +79,65 @@ void main() {
             sizeBytes: 402 * 1024 * 1024,
           ),
         ),
-        '12:40 · 720p · 402 MB',
+        '12:40 · Good · 402 MB',
       );
       expect(
         SavedVideoFormat.formatMetadata(_record('2', qualityLabel: '1080p')),
-        '1080p',
+        'Great',
       );
       expect(
         SavedVideoFormat.formatMetadata(_record('3', durationMs: 252000)),
         '4:12',
       );
       expect(SavedVideoFormat.formatMetadata(_record('4')), isNull);
+    });
+  });
+
+  group('SavedVideoFormat.qualityName', () {
+    test('uses the names of the choices, and the quality for the others', () {
+      String? name(String? label) =>
+          SavedVideoFormat.qualityName(_record('1', qualityLabel: label));
+      expect(name('1080p'), 'Great');
+      expect(name('1080p60'), 'Great');
+      expect(name('720p'), 'Good');
+      expect(name('480p'), 'Small');
+      expect(name('2160p'), '2160p');
+      expect(name('1440p60'), '1440p60');
+      expect(name('360p'), '360p');
+      expect(name(' HD '), 'HD');
+      expect(name('  '), isNull);
+      expect(name(null), isNull);
+    });
+
+    test('a download of the sound only is Sound', () {
+      const DownloadRecord sound = DownloadRecord(
+        id: 's',
+        state: DownloadState.saved,
+        position: 1,
+        title: 'Song',
+        job: MediaDownloadJob(
+          id: 's',
+          title: 'Song',
+          pageUrl: 'https://example.com/s',
+          infoFilePath: '',
+          formatSelector: 'ba',
+          kind: MediaOptionKind.audio,
+        ),
+        fileName: 'song.webm',
+      );
+      expect(SavedVideoFormat.qualityName(sound), 'Sound');
+      expect(SavedVideoFormat.isAudio(sound), isTrue);
+    });
+  });
+
+  group('SavedVideoFormat.isRightToLeft', () {
+    test('follows the language of most words', () {
+      expect(SavedVideoFormat.isRightToLeft('فيديو تجربة 2026'), isTrue);
+      expect(SavedVideoFormat.isRightToLeft('Flutter شرح'), isTrue);
+      expect(SavedVideoFormat.isRightToLeft('How to say مرحبا in Arabic'), isFalse);
+      expect(SavedVideoFormat.isRightToLeft('Smoke clip 1080p'), isFalse);
+      expect(SavedVideoFormat.isRightToLeft('123 !'), isFalse);
+      expect(SavedVideoFormat.isRightToLeft(''), isFalse);
     });
   });
 

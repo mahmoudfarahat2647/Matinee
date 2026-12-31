@@ -11,6 +11,7 @@ import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser_page.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
+import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -363,10 +364,10 @@ void main() {
       expect(find.byType(LatestVideoCard), findsOneWidget);
       expect(find.text('Latest'), findsOneWidget);
       expect(find.text('Second clip'), findsOneWidget);
-      expect(find.text('12:40 · 720p · 402 MB'), findsOneWidget);
+      expect(find.text('12:40 · Good · 402 MB'), findsOneWidget);
       expect(find.byType(SavedVideoTile), findsOneWidget);
       expect(find.text('Oldest clip'), findsOneWidget);
-      expect(find.text('480p'), findsOneWidget);
+      expect(find.text('Small'), findsOneWidget);
       expect(find.text('1:05'), findsOneWidget);
 
       // Out of scope for #49.
@@ -466,7 +467,7 @@ void main() {
       final Text arabicText = tester.widget<Text>(find.text('فيديو عربي جديد'));
       expect(arabicText.textDirection, TextDirection.rtl);
       expect(arabicText.textAlign, TextAlign.right);
-      expect(arabicText.style?.fontFamily, isNull);
+      expect(arabicText.style?.fontFamily, 'sans-serif');
 
       expect(find.byIcon(Icons.movie_outlined), findsOneWidget);
       expect(find.byIcon(Icons.music_note_rounded), findsOneWidget);
@@ -525,6 +526,19 @@ void main() {
         findsOneWidget,
       );
 
+      // A missing file, for example, is not for lack of an app.
+      ScaffoldMessenger.of(
+        tester.element(find.byType(VideosTab)),
+      ).removeCurrentSnackBar();
+      savedFiles.result = OpenFileResult.failed;
+      await tester.tap(find.text('Play'));
+      await tester.pumpAndSettle();
+      expect(savedFiles.openedUris, hasLength(3));
+      expect(
+        find.text('No app on this phone can play this file.'),
+        findsNothing,
+      );
+
       await tearDownVideos(tester);
     },
   );
@@ -551,7 +565,7 @@ void main() {
       expect(find.text('Save your first video.'), findsNothing);
       expect(find.text('Finished while closed'), findsOneWidget);
       expect(find.text('Latest'), findsOneWidget);
-      expect(find.text('2:00 · 720p'), findsOneWidget);
+      expect(find.text('2:00 · Good'), findsOneWidget);
 
       await tearDownVideos(tester);
     },

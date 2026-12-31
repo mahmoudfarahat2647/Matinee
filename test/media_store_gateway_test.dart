@@ -213,5 +213,31 @@ void main() {
       );
       expect(failed, OpenFileResult.failed);
     });
+
+    test('names the type of a file saved by path, as the save did', () async {
+      final Map<String, String?> sent = <String, String?>{};
+      handler = (MethodCall call) {
+        final Map<Object?, Object?> args =
+            call.arguments as Map<Object?, Object?>;
+        sent[args['uri']! as String] = args['mimeType'] as String?;
+        return 'opened';
+      };
+      const String folder = '/storage/emulated/0/Download/Matinee';
+      for (final String name in <String>['a.ts', 'فيديو 50% #1.webm', 'b.m4a', 'c']) {
+        await MediaStoreGateway().open('$folder/$name', fileName: name);
+      }
+      await MediaStoreGateway().open(
+        'content://media/external/downloads/1',
+        fileName: 'a.ts',
+      );
+      expect(sent, <String, String?>{
+        '$folder/a.ts': 'video/mp2t',
+        '$folder/فيديو 50% #1.webm': 'video/webm',
+        '$folder/b.m4a': 'audio/mp4',
+        // Left to Android, which knows the type of its own rows.
+        '$folder/c': null,
+        'content://media/external/downloads/1': null,
+      });
+    });
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_snapshot.dart';
@@ -11,8 +12,8 @@ import 'package:flutter/material.dart';
 
 /// Videos tab shown when the app opens.
 ///
-/// Displays active and waiting downloads, the newest saved video as a large
-/// picture, and older saved videos in a two-column wall. Before the first
+/// Displays the newest saved video as a large picture, then active and waiting
+/// downloads, then older saved videos in a two-column wall. Before the first
 /// video or download, shows the Matinee ticket poster.
 class VideosTab extends StatefulWidget {
   /// Creates the Videos tab.
@@ -43,19 +44,31 @@ class VideosTab extends StatefulWidget {
 class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   /// Delays for re-reading a just-saved row whose picture is still being made.
   ///
-  /// The download service writes `saved` before generating the thumbnail (which
-  /// has a 10s network cap), so a few bounded retries catch it automatically.
+  /// The download service writes `saved` before generating the thumbnail (10 s
+  /// for the site's picture, then a frame of the video) and does not report it.
   static const List<Duration> _thumbnailRetryDelays = <Duration>[
     Duration(seconds: 1),
     Duration(seconds: 2),
     Duration(seconds: 3),
     Duration(seconds: 4),
-    Duration(seconds: 3),
+    Duration(seconds: 5),
+    Duration(seconds: 10),
+    Duration(seconds: 15),
   ];
+
+  /// How long after its end a download may still get its picture.
+  static const Duration _thumbnailTime = Duration(minutes: 1);
 
   List<DownloadRecord> _saved = const <DownloadRecord>[];
   List<DownloadRecord> _waiting = const <DownloadRecord>[];
   DownloadRecord? _runningRecord;
+
+  /// The running download; one that ended stays until the rows are read again,
+  /// so that nothing else shows in between.
+  DownloadSnapshot? _active;
+
+  /// Whether the rows were read, so that the poster is not shown too early.
+  bool _loaded = false;
   String? _justSavedId;
   bool _waitingExpanded = false;
   int _lastSavedRevision = 0;
@@ -69,7 +82,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _attachDownloads(widget.downloads);
-    unawaited(_reloadAll());
+    unawaited(_reload());
   }
 
   @override
@@ -80,7 +93,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
       _attachDownloads(widget.downloads);
     }
     if (oldWidget.store != widget.store) {
-      unawaited(_reloadAll());
+      unawaited(_reload());
     }
   }
 
@@ -95,11 +108,13 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_reloadAll());
+      _cancelThumbnailRetry();
+      unawaited(_reload());
     }
   }
 
   void _attachDownloads(DownloadController? controller) {
+    _active = controller?.current;
     if (controller == null) return;
     _lastSavedRevision = controller.savedRevision;
     _lastQueueRevision = controller.queueRevision;
@@ -107,62 +122,54 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   }
 
   void _onDownloadsChanged() {
-    if (!mounted) return;
     final DownloadController? controller = widget.downloads;
-    if (controller == null) return;
-    final bool savedChanged = controller.savedRevision != _lastSavedRevision;
-    final bool queueChanged = controller.queueRevision != _lastQueueRevision;
-    if (savedChanged) {
+    if (!mounted || controller == null) return;
+    final DownloadSnapshot? current = controller.current;
+    if (current != null) {
+      // Progress alone is drawn by the card itself.
+      if (current.jobId != _active?.jobId ||
+          current.waiting != _active?.waiting) {
+        setState(() {});
+      }
+      _active = current;
+    }
+    if (controller.savedRevision != _lastSavedRevision) {
       _lastSavedRevision = controller.savedRevision;
       _justSavedId = controller.lastSavedJobId;
       _cancelThumbnailRetry();
-      _lastQueueRevision = controller.queueRevision;
-      setState(() {});
-      unawaited(_reloadAll(checkThumbnail: true));
-      return;
     }
-    if (queueChanged) {
+    if (controller.queueRevision != _lastQueueRevision) {
       _lastQueueRevision = controller.queueRevision;
-      setState(() {});
-      unawaited(_reloadUnfinished());
-      return;
+      unawaited(_reload());
     }
-    setState(() {});
   }
 
-  Future<void> _reloadAll({bool checkThumbnail = false}) async {
-    final IDownloadStore? store = widget.store;
-    if (store == null) return;
+  /// Reads all rows at once; only the answer to the last call counts.
+  Future<void> _reload() async {
     final int token = ++_loadToken;
+    List<DownloadRecord>? rows;
     try {
-      final List<DownloadRecord> savedRows = await store.listByState(
-        const <DownloadState>{DownloadState.saved},
-      );
-      final List<DownloadRecord> activeRows = await store.listByState(
-        const <DownloadState>{DownloadState.running, DownloadState.waiting},
-      );
-      if (!mounted || token != _loadToken) return;
-      final List<DownloadRecord> sorted = SavedVideoFormat.sortNewestFirst(
-        savedRows,
-      );
-      setState(() {
-        _saved = sorted;
-        _applyActiveRows(activeRows);
+      rows = await widget.store?.listByState(const <DownloadState>{
+        DownloadState.saved,
+        DownloadState.running,
+        DownloadState.waiting,
       });
-      if (checkThumbnail) _maybeScheduleThumbnailRetry();
     } catch (_) {}
-  }
-
-  Future<void> _reloadUnfinished() async {
-    final IDownloadStore? store = widget.store;
-    if (store == null) return;
-    try {
-      final List<DownloadRecord> activeRows = await store.listByState(
-        const <DownloadState>{DownloadState.running, DownloadState.waiting},
+    if (!mounted || token != _loadToken) return;
+    setState(() {
+      _loaded = true;
+      _active = widget.downloads?.current;
+      if (rows == null) return;
+      _saved = SavedVideoFormat.sortNewestFirst(
+        rows
+            .where((DownloadRecord r) => r.state == DownloadState.saved)
+            .toList(),
       );
-      if (!mounted) return;
-      setState(() => _applyActiveRows(activeRows));
-    } catch (_) {}
+      _applyActiveRows(
+        rows.where((DownloadRecord r) => r.state.isUnfinished).toList(),
+      );
+    });
+    _maybeScheduleThumbnailRetry();
   }
 
   void _applyActiveRows(List<DownloadRecord> activeRows) {
@@ -181,23 +188,27 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   }
 
   void _maybeScheduleThumbnailRetry() {
-    final String? id = _justSavedId;
-    if (id == null) return;
-    final DownloadRecord? record = _saved
-        .where((DownloadRecord r) => r.id == id)
-        .firstOrNull;
-    if (record == null ||
-        (record.thumbnailPath != null && record.thumbnailPath!.isNotEmpty)) {
+    if (!_saved.any(_mayGetThumbnail)) {
       _cancelThumbnailRetry();
       return;
     }
-    if (_thumbAttempt >= _thumbnailRetryDelays.length) return;
-    final Duration delay = _thumbnailRetryDelays[_thumbAttempt++];
-    _thumbTimer?.cancel();
-    _thumbTimer = Timer(delay, () {
-      if (!mounted) return;
-      unawaited(_reloadAll(checkThumbnail: true));
-    });
+    if (_thumbAttempt >= _thumbnailRetryDelays.length ||
+        (_thumbTimer?.isActive ?? false)) {
+      return;
+    }
+    _thumbTimer = Timer(
+      _thumbnailRetryDelays[_thumbAttempt++],
+      () => unawaited(_reload()),
+    );
+  }
+
+  /// Whether the picture of [record] may still be on its way.
+  bool _mayGetThumbnail(DownloadRecord record) {
+    if (record.thumbnailPath?.isNotEmpty ?? false) return false;
+    if (record.id == _justSavedId) return true;
+    final int age =
+        DateTime.now().millisecondsSinceEpoch - (record.finishedAtMs ?? 0);
+    return age < _thumbnailTime.inMilliseconds;
   }
 
   void _cancelThumbnailRetry() {
@@ -209,7 +220,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final Widget? notice = widget.noticeBanner;
-    final DownloadSnapshot? snapshot = widget.downloads?.current;
+    final DownloadSnapshot? snapshot = _active;
     final String? activeJobId = snapshot?.jobId ?? _runningRecord?.id;
     final List<DownloadRecord> visibleWaiting = activeJobId == null
         ? _waiting
@@ -227,7 +238,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
         ?notice,
         Expanded(
           child: !hasDownloads && !hasSaved
-              ? _buildEmptyPoster(context)
+              ? (_loaded ? _buildEmptyPoster(context) : const SizedBox.expand())
               : _buildContent(
                   context,
                   snapshot: snapshot,
@@ -296,6 +307,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
         ? _saved.sublist(1)
         : const <DownloadRecord>[];
     final DownloadRecord? runningRecord = _runningRecord;
+    final bool hasRunning = snapshot != null || runningRecord != null;
+    final bool hasWaiting = visibleWaiting.isNotEmpty || fallbackWaiting > 0;
 
     return CustomScrollView(
       slivers: <Widget>[
@@ -303,13 +316,16 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
           sliver: SliverList.list(
             children: <Widget>[
+              if (latest != null)
+                LatestVideoCard(
+                  record: latest,
+                  isJustSaved: latest.id == _justSavedId,
+                  onPlay: () => widget.onPlay?.call(latest),
+                ),
+              if (latest != null && (hasRunning || hasWaiting))
+                const SizedBox(height: 16),
               if (snapshot != null)
-                ActiveDownloadCard(
-                  name: snapshot.name,
-                  phase: snapshot.phase,
-                  progress: snapshot.progress,
-                  onCancel: () => widget.downloads?.cancel(),
-                )
+                _buildActiveCard()
               else if (runningRecord != null)
                 ActiveDownloadCard(
                   name: runningRecord.title,
@@ -317,10 +333,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   progress: runningRecord.progress,
                   onCancel: () => widget.downloads?.cancelJob(runningRecord.id),
                 ),
-              if ((snapshot != null || runningRecord != null) &&
-                  (visibleWaiting.isNotEmpty || fallbackWaiting > 0))
-                const SizedBox(height: 10),
-              if (visibleWaiting.isNotEmpty || fallbackWaiting > 0)
+              if (hasRunning && hasWaiting) const SizedBox(height: 10),
+              if (hasWaiting)
                 WaitingDownloadsSection(
                   records: visibleWaiting,
                   fallbackCount: fallbackWaiting,
@@ -329,18 +343,6 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                       setState(() => _waitingExpanded = !_waitingExpanded),
                   onCancel: (String id) => widget.downloads?.cancelJob(id),
                 ),
-              if ((snapshot != null ||
-                      runningRecord != null ||
-                      visibleWaiting.isNotEmpty ||
-                      fallbackWaiting > 0) &&
-                  latest != null)
-                const SizedBox(height: 16),
-              if (latest != null)
-                LatestVideoCard(
-                  record: latest,
-                  isJustSaved: latest.id == _justSavedId,
-                  onPlay: () => widget.onPlay?.call(latest),
-                ),
             ],
           ),
         ),
@@ -348,11 +350,11 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
             sliver: SliverGrid.builder(
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 2,
                 crossAxisSpacing: 12,
                 mainAxisSpacing: 12,
-                childAspectRatio: 0.85,
+                mainAxisExtent: _tileHeight(context),
               ),
               itemCount: older.length,
               itemBuilder: (BuildContext context, int index) {
@@ -366,5 +368,30 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
           ),
       ],
     );
+  }
+
+  /// Follows the progress by itself, so that the pictures are not rebuilt.
+  Widget _buildActiveCard() {
+    final DownloadController downloads = widget.downloads!;
+    return ListenableBuilder(
+      listenable: downloads,
+      builder: (BuildContext context, Widget? _) {
+        final DownloadSnapshot? snapshot = downloads.current ?? _active;
+        if (snapshot == null) return const SizedBox.shrink();
+        return ActiveDownloadCard(
+          name: snapshot.name,
+          phase: snapshot.phase,
+          progress: snapshot.progress,
+          onCancel: () => downloads.cancelJob(snapshot.jobId),
+        );
+      },
+    );
+  }
+
+  /// Height of a wall picture: its shape, or more when a large font needs it.
+  static double _tileHeight(BuildContext context) {
+    final double width = (MediaQuery.sizeOf(context).width - 2 * 16 - 12) / 2;
+    final double text = MediaQuery.textScalerOf(context).scale(80) + 30;
+    return max(width / 0.85, text);
   }
 }

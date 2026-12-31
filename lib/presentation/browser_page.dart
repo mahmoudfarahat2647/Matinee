@@ -436,23 +436,14 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  static const String _noPlayerMessage = 'No app on this phone can play this file.';
-
   Future<void> _playVideo(DownloadRecord record) async {
-    final String? uri = record.fileUri;
-    final ISavedFiles? savedFiles = widget.savedFiles;
-    if (uri == null || uri.isEmpty || savedFiles == null) {
-      _showMessage(_noPlayerMessage);
-      return;
-    }
-    final OpenFileResult result = await savedFiles.open(
-      uri,
+    final OpenFileResult? result = await widget.savedFiles?.open(
+      record.fileUri ?? '',
       fileName: record.fileName,
     );
-    if (!mounted) return;
-    if (result != OpenFileResult.opened) {
-      _showMessage(_noPlayerMessage);
-    }
+    // Other failures, such as a missing file, are not for lack of an app.
+    if (!mounted || result != OpenFileResult.noApp) return;
+    _showMessage('No app on this phone can play this file.');
   }
 
   // ---------------------------------------------------------------------------
