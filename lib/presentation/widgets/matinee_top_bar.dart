@@ -30,18 +30,27 @@ class MatineeTopBar extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(8, 4, 4, 0),
         child: Row(
           children: <Widget>[
-            _TabButton(
-              label: 'Videos',
-              selected: selectedIndex == 0,
-              onTap: () => onSelect(0),
+            Expanded(
+              child: Row(
+                children: <Widget>[
+                  Flexible(
+                    child: _TabButton(
+                      label: 'Videos',
+                      selected: selectedIndex == 0,
+                      onTap: () => onSelect(0),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: _TabButton(
+                      label: 'Browser',
+                      selected: selectedIndex == 1,
+                      onTap: () => onSelect(1),
+                    ),
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(width: 4),
-            _TabButton(
-              label: 'Browser',
-              selected: selectedIndex == 1,
-              onTap: () => onSelect(1),
-            ),
-            const Spacer(),
             if (openSettings != null)
               IconButton(
                 icon: const Icon(Icons.settings_outlined),
@@ -87,12 +96,16 @@ class _TabButton extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Text(
-                  label,
-                  style: texts.titleLarge?.copyWith(
-                    fontSize: 22,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                    color: selected ? colors.onSurface : colors.onSurfaceVariant,
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    style: texts.titleLarge?.copyWith(
+                      fontSize: 22,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                      color:
+                          selected ? colors.onSurface : colors.onSurfaceVariant,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 4),

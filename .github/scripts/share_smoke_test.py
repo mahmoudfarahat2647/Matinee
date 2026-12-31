@@ -1830,14 +1830,6 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     tap(wait_for("Browser tab is shown again", lambda: on_screen("Browser")))
     check_leaving_browser_stops_media(folder)
 
-    # Proves that Python and yt-dlp really run on Android.
-    tap(wait_for("Settings button is shown", lambda: on_screen("Settings")))
-    wait_for(
-        "yt-dlp runs on the device",
-        lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
-    )
-    adb("shell", "input keyevent KEYCODE_BACK")
-
     # 10.0.2.2 is the host machine as seen from the emulator.
     direct_url = f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4"
     share(direct_url)
@@ -2021,6 +2013,202 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
     print("ok: Delete removed file from phone and row from list", flush=True)
 
 
+def focused_app():
+    """Returns Android's description of the app in front."""
+    return adb("shell", "dumpsys window | grep mFocusedApp", check=False)
+
+
+def browser_page_says(script):
+    """Returns what [script] gives in the example.com page of the Browser tab."""
+    pid = adb("shell", f"pidof {PACKAGE}").split()[0]
+    port = int(
+        adb("forward", "tcp:0", f"localabstract:webview_devtools_remote_{pid}")
+    )
+    try:
+        return webview_devtools.evaluate(port, "example.com", script)
+    finally:
+        adb("forward", "--remove", f"tcp:{port}", check=False)
+
+
+def settings_row(text):
+    """Returns the row of Settings with [text].
+
+    Scrolls it to the upper part of the screen, as far as the list goes: a
+    message may lie over the lower part.
+    """
+    last_bounds = None
+
+    def reached():
+        nonlocal last_bounds
+        screen = nodes()
+        if not screen:
+            return None
+        left, top, right, bottom = screen[0][1]
+        row = next((n for n in screen if text in n[0]), None)
+        if row:
+            middle = (row[1][1] + row[1][3]) / 2
+            if middle < top + (bottom - top) * 0.6 or row[1] == last_bounds:
+                return row
+            last_bounds = row[1]
+        # Slow, so that the list does not run on past the row.
+        x, height = (left + right) // 2, bottom - top
+        adb(
+            "shell",
+            f"input swipe {x} {top + height * 13 // 20} {x} {top + height * 8 // 20} 700",
+        )
+        return None
+
+    return wait_for(f"Settings shows '{text}'", reached)
+
+
+def tap_clear_of(text):
+    """Taps the Clear button in the row of Settings with [text]."""
+    row = settings_row(text)
+    buttons = [n for n in nodes() if n[0] == "Clear"]
+    assert buttons, f"no Clear button: {nodes()}"
+    tap(min(buttons, key=lambda n: abs(n[1][1] + n[1][3] - row[1][1] - row[1][3])))
+
+
+def open_settings():
+    tap(wait_for("Settings button is shown", lambda: on_screen("Settings")))
+    wait_for(
+        "the Settings screen shows the 1.2 settings",
+        lambda: on_screen("Preferred quality") and on_screen("Theme"),
+    )
+
+
+def check_settings(folder):
+    """Uses the settings that only a real phone can prove."""
+    stored = "document.cookie + '|' + localStorage.getItem('smoke')"
+    browser_page_says(
+        "document.cookie = 'smoke=1; max-age=3600; path=/';"
+        "localStorage.setItem('smoke', '1')"
+    )
+    before = browser_page_says(stored)
+    assert "smoke=1" in before and before.endswith("|1"), f"nothing stored: {before}"
+    assert query_rows(folder, "SELECT host FROM sites"), "no recent site to clear"
+
+    open_settings()
+    for later in ("Downloads at once", "Wi-Fi only", "Playback speed"):
+        assert not on_screen(later), f"a later version setting is shown: {later}"
+
+    for name in ("Light", "Dark"):
+        tap(
+            wait_for(
+                f"the theme {name} is offered",
+                lambda: next((n for n in nodes() if n[0] == name), None),
+            )
+        )
+        wait_for(
+            f"the theme {name} is stored",
+            lambda: query_rows(
+                folder, "SELECT value FROM settings WHERE name = 'theme'"
+            )
+            == [{"value": name.lower()}],
+        )
+
+    # The permission was granted before the first start.
+    tap(settings_row("Progress, and questions that need you."))
+    wait_for(
+        "Notifications opens Android's settings",
+        lambda: "com.android.settings" in focused_app(),
+        timeout=20,
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for("Matinee is back in front", lambda: PACKAGE in focused_app(), timeout=20)
+
+    tap_clear_of("Browser data")
+    wait_for("clearing asks first", lambda: on_screen("Clear browser data?"))
+    tap(next(n for n in nodes() if n[0] == "Clear"))
+    wait_for(
+        "the recent sites are gone",
+        lambda: not query_rows(folder, "SELECT host FROM sites"),
+        timeout=20,
+    )
+    wait_for(
+        "the cookies and stored data of sites are gone",
+        lambda: browser_page_says(stored) == "|null",
+        timeout=20,
+    )
+
+    # Proves that Python and yt-dlp really run on Android.
+    settings_row(f"yt-dlp {YTDLP_VERSION}")
+
+    tap(settings_row("Licenses and source code"))
+    tap_text("Source code")
+
+    def source_is_open():
+        return "InAppBrowserActivity" in focused_app()
+
+    wait_for("the link to the source code opens", source_is_open, timeout=20)
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for("the source code is closed", lambda: not source_is_open(), timeout=20)
+    adb("shell", "input keyevent KEYCODE_BACK")
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for("Settings is closed", lambda: on_screen("Paste"))
+
+
+def check_unfinished_files(server, folder):
+    """Clears what a failed download left; its Retry then starts over."""
+    url = f"http://10.0.2.2:{server.server_port}/watch.html"
+    away = os.path.join(folder, "away")
+    os.mkdir(away)
+    # Stream 2 is the sound, which yt-dlp gets after the picture.
+    sound = [
+        name for name in os.listdir(folder) if re.fullmatch(r".*-stream2.*\.m4s", name)
+    ]
+    assert sound, f"no sound to take away: {os.listdir(folder)}"
+    for name in sound:
+        os.rename(os.path.join(folder, name), os.path.join(away, name))
+
+    share(url)
+    tap_text("Good")
+    failed = wait_for(
+        "a download without its sound fails",
+        lambda: next(
+            (r for r in all_rows(folder) if r["state"] == "failed" and r["job_json"]),
+            None,
+        ),
+        timeout=120,
+    )
+    for name in sound:
+        os.rename(os.path.join(away, name), os.path.join(folder, name))
+    info_file = json.loads(failed["job_json"])["infoFilePath"]
+
+    def left():
+        return [
+            path
+            for path in list_dir(FILES_MEDIA)
+            if f"/{failed['id']}" in path or path.endswith(os.path.basename(info_file))
+        ]
+
+    assert len(left()) > 2, f"the failed download left too little: {left()}"
+
+    open_settings()
+    tap_clear_of("from downloads that failed")
+    wait_for("the failed download's files are gone", lambda: not left(), timeout=20)
+    settings_row("Nothing to clear.")
+    adb("shell", "input keyevent KEYCODE_BACK")
+
+    wait_for("Settings is closed", lambda: on_screen("Paste"))
+    # The highest one is on the card; a message may offer Retry too.
+    retries = wait_for(
+        "the failed card stays",
+        lambda: [n for n in nodes() if n[0] == "Retry"],
+    )
+    tap(min(retries, key=lambda n: n[1][1]))
+    found = saved_streams("Smoke*.mp4", folder)
+    assert found == [("audio", "aac", None), ("video", "h264", 720)], (
+        f"wrong streams after Retry: {found}"
+    )
+    row = wait_for_saved_row(
+        folder,
+        "Retry after Clear saves the same download",
+        lambda r: r["id"] == failed["id"] and r["thumbnail_path"],
+    )
+    remove_saved_row(row)
+
+
 def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
     """Runs every check, or one of PARTS. CI runs the parts side by side."""
     if update_apk:
@@ -2057,6 +2245,8 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
         if part in (None, "sharing"):
             check_engine_prepare(server)
             check_sharing_and_saving(server, folder, len(clip), expected)
+            check_settings(folder)
+            check_unfinished_files(server, folder)
 
         if part in (None, "downloads"):
             kept_thumb = check_ytdlp(server, folder)

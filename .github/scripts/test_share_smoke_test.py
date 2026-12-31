@@ -465,6 +465,8 @@ class PartsTest(unittest.TestCase):
         "assert_launcher_activity",
         "check_engine_prepare",
         "check_sharing_and_saving",
+        "check_settings",
+        "check_unfinished_files",
         "check_ytdlp",
         "check_cache_clear",
         "check_background_downloads",
