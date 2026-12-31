@@ -1785,12 +1785,24 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
         "Matinee did not survive Share"
     )
 
-    # 2. Rename the newest file on the same storage; Android 11+ keeps the URI
-    # and Matinee reads the new display name back from MediaStore.
-    old_path = f"{DOWNLOADS}/{renamed_row['file_name']}"
+    # 2. Rename the newest file through MediaStore on the same storage (as a
+    # file manager does); Android 11+ keeps the URI and Matinee reads the new
+    # display name back from MediaStore.
     new_name = "renamed_smoke.mp4"
     new_path = f"{DOWNLOADS}/{new_name}"
-    adb("shell", f"mv {shlex.quote(old_path)} {shlex.quote(new_path)}")
+    adb(
+        "shell",
+        f"content update --uri {shlex.quote(renamed_row['file_uri'])} "
+        f"--bind _display_name:s:{shlex.quote(new_name)}",
+    )
+    wait_for(
+        "renamed file exists on disk",
+        lambda: adb(
+            "shell", f"test -f {shlex.quote(new_path)} && echo yes", check=False
+        ).strip()
+        == "yes",
+        timeout=15,
+    )
     adb("shell", "input keyevent KEYCODE_HOME")
     reopen()
     wait_for_saved_row(

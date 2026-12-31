@@ -39,7 +39,13 @@ class _FakeDownloadStore implements IDownloadStore {
   Future<bool> deleteIfState({
     required String jobId,
     required DownloadState expectedState,
-  }) async => true;
+  }) async {
+    final int before = rows.length;
+    rows.removeWhere(
+      (DownloadRecord r) => r.id == jobId && r.state == expectedState,
+    );
+    return rows.length == before - 1;
+  }
 
   @override
   Future<DownloadRecord?> get(String jobId) async =>
