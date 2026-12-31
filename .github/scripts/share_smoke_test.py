@@ -173,9 +173,13 @@ def on_screen(text):
 def on_opening_screen():
     """Matches either the new Videos tab (1.2+) or the legacy v1.1.0 screen."""
     screen = nodes()
-    if all(
+    has_chrome = all(
         any(target in n[0] for n in screen)
-        for target in ("Videos", "Browser", "Save your first video", "Paste")
+        for target in ("Videos", "Browser", "Paste")
+    )
+    if has_chrome and any(
+        any(marker in n[0] for marker in ("Save your first video", "Play", "Cancel download"))
+        for n in screen
     ):
         return True
     return any("Paste video URL" in n[0] for n in screen)
