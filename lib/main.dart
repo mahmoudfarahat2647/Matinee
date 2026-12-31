@@ -7,12 +7,14 @@ import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/infrastructure/downloads_database.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
+import 'package:downloader/infrastructure/sqflite_recent_sites.dart';
 import 'package:downloader/infrastructure/sqflite_settings_store.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
@@ -38,6 +40,9 @@ void main() {
   final SqfliteSettingsStore settingsStore = SqfliteSettingsStore(
     database: database,
   );
+  final SqfliteRecentSites recentSites = SqfliteRecentSites(
+    database: database,
+  );
 
   runApp(VideoDownloaderApp(
     detector: sniffer,
@@ -45,6 +50,7 @@ void main() {
     downloadQueue: ServiceDownloadQueue(downloadStore),
     receiveShareGateway: receiveShareGateway,
     settingsStore: settingsStore,
+    recentSites: recentSites,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
     mediaExtractor: YtDlpMediaExtractor(
       ChannelYtDlpProcess(),
@@ -61,6 +67,7 @@ class VideoDownloaderApp extends StatefulWidget {
     required this.downloadQueue,
     required this.receiveShareGateway,
     this.settingsStore,
+    this.recentSites,
     this.engineUpdater,
     this.mediaExtractor,
   });
@@ -70,6 +77,7 @@ class VideoDownloaderApp extends StatefulWidget {
   final IDownloadQueue downloadQueue;
   final IReceiveShareGateway receiveShareGateway;
   final ISettingsStore? settingsStore;
+  final IRecentSites? recentSites;
   final IEngineUpdater? engineUpdater;
   final IMediaExtractor? mediaExtractor;
 

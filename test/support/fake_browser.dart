@@ -60,7 +60,8 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   Future<void> finishPage(String url, {String? title}) async {
     currentUrl = url;
     currentTitle = title;
-    await params.onLoadStop?.call(controller, WebUri(url));
+    params.onLoadStop?.call(controller, WebUri(url));
+    await Future<void>.delayed(Duration.zero);
   }
 
   /// Simulates a main-frame navigation attempt and returns the app's verdict.
