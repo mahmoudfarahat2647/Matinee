@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/i_download_store.dart';
+import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
@@ -12,9 +13,9 @@ import 'package:flutter/material.dart';
 
 /// Videos tab shown when the app opens.
 ///
-/// Displays the newest saved video as a large picture, then active and waiting
-/// downloads, then older saved videos in a two-column wall. Before the first
-/// video or download, shows the Matinee ticket poster.
+/// Displays the newest existing saved video as a large picture, then active and
+/// waiting downloads, then older (and any missing) saved videos in a two-column
+/// wall. Before the first video or download, shows the Matinee ticket poster.
 class VideosTab extends StatefulWidget {
   /// Creates the Videos tab.
   const VideosTab({
@@ -22,7 +23,10 @@ class VideosTab extends StatefulWidget {
     this.noticeBanner,
     this.downloads,
     this.store,
+    this.savedFiles,
     this.onPlay,
+    this.onDownloadAgain,
+    this.onMessage,
   });
 
   /// Optional link-reading or failure banner shown at the top.
@@ -34,8 +38,17 @@ class VideosTab extends StatefulWidget {
   /// Persistent store backing saved and queued downloads.
   final IDownloadStore? store;
 
-  /// Called when the user taps Play or a saved video card.
+  /// Opens, shares, deletes, and checks saved files on the phone.
+  final ISavedFiles? savedFiles;
+
+  /// Optional override when the user taps Play or a saved video card.
   final ValueChanged<DownloadRecord>? onPlay;
+
+  /// Called when the user taps Download again on a missing file.
+  final ValueChanged<DownloadRecord>? onDownloadAgain;
+
+  /// Shows a brief status message (for example after deleting or failing to play).
+  final ValueChanged<String>? onMessage;
 
   @override
   State<VideosTab> createState() => _VideosTabState();
@@ -61,6 +74,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
 
   List<DownloadRecord> _saved = const <DownloadRecord>[];
   List<DownloadRecord> _waiting = const <DownloadRecord>[];
+  Map<String, SavedFileCheck> _fileChecks = const <String, SavedFileCheck>{};
   DownloadRecord? _runningRecord;
 
   /// The running download; one that ended stays until the rows are read again,
@@ -92,7 +106,8 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
       oldWidget.downloads?.removeListener(_onDownloadsChanged);
       _attachDownloads(widget.downloads);
     }
-    if (oldWidget.store != widget.store) {
+    if (oldWidget.store != widget.store ||
+        oldWidget.savedFiles != widget.savedFiles) {
       unawaited(_reload());
     }
   }
@@ -156,21 +171,352 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
       });
     } catch (_) {}
     if (!mounted || token != _loadToken) return;
+    List<DownloadRecord>? saved;
     setState(() {
       _loaded = true;
       _active = widget.downloads?.current;
       if (rows == null) return;
-      _saved = SavedVideoFormat.sortNewestFirst(
+      saved = SavedVideoFormat.sortNewestFirst(
         rows
             .where((DownloadRecord r) => r.state == DownloadState.saved)
             .toList(),
       );
+      _saved = saved!;
       _applyActiveRows(
         rows.where((DownloadRecord r) => r.state.isUnfinished).toList(),
       );
     });
     _maybeScheduleThumbnailRetry();
+    if (saved != null) {
+      unawaited(_checkSavedFiles(token, saved!));
+    }
   }
+
+  /// Checks saved files off the initial frame so many files never delay Home.
+  Future<void> _checkSavedFiles(int token, List<DownloadRecord> saved) async {
+    final ISavedFiles? savedFiles = widget.savedFiles;
+    if (savedFiles == null || saved.isEmpty) return;
+    final List<String> uris = saved
+        .map((DownloadRecord r) => r.fileUri)
+        .whereType<String>()
+        .where((String uri) => uri.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    if (uris.isEmpty) return;
+    Map<String, SavedFileCheck> checks;
+    try {
+      checks = await savedFiles.checkAll(uris);
+    } catch (_) {
+      return;
+    }
+    if (!mounted || token != _loadToken) return;
+    final List<DownloadRecord> updatedRecords = <DownloadRecord>[];
+    final List<DownloadRecord> renamedRecords = <DownloadRecord>[];
+    bool changed = false;
+    for (final DownloadRecord record in saved) {
+      final String? uri = record.fileUri;
+      if (uri == null) {
+        updatedRecords.add(record);
+        continue;
+      }
+      final SavedFileCheck? check = checks[uri];
+      if (check == null) {
+        updatedRecords.add(record);
+        continue;
+      }
+      final SavedFileCheck? previous = _fileChecks[uri];
+      if (previous?.status != check.status ||
+          previous?.fileName != check.fileName ||
+          previous?.sizeBytes != check.sizeBytes) {
+        changed = true;
+      }
+      if (check.status == SavedFileStatus.exists) {
+        final String? newName = check.fileName;
+        final int? newSize = check.sizeBytes;
+        final bool nameChanged = newName != null && newName != record.fileName;
+        final bool sizeChanged = newSize != null && newSize != record.sizeBytes;
+        if (nameChanged || sizeChanged) {
+          final DownloadRecord updated = _withUpdatedMeta(
+            record,
+            fileName: newName ?? record.fileName,
+            sizeBytes: newSize ?? record.sizeBytes,
+          );
+          updatedRecords.add(updated);
+          renamedRecords.add(updated);
+          changed = true;
+          continue;
+        }
+      }
+      updatedRecords.add(record);
+    }
+    if (changed) {
+      setState(() {
+        _fileChecks = Map<String, SavedFileCheck>.of(_fileChecks)
+          ..addAll(checks);
+        _saved = updatedRecords;
+      });
+    }
+    final IDownloadStore? store = widget.store;
+    if (store != null) {
+      for (final DownloadRecord record in renamedRecords) {
+        try {
+          await store.transition(
+            jobId: record.id,
+            from: DownloadState.saved,
+            to: DownloadState.saved,
+            fileName: record.fileName,
+            sizeBytes: record.sizeBytes,
+          );
+        } catch (_) {}
+      }
+    }
+  }
+
+  bool _isMissing(DownloadRecord record) {
+    final String? uri = record.fileUri;
+    if (uri == null || uri.isEmpty) return true;
+    return _fileChecks[uri]?.status == SavedFileStatus.missing;
+  }
+
+  void _markMissing(DownloadRecord record) {
+    final String? uri = record.fileUri;
+    if (uri == null || uri.isEmpty || !mounted) return;
+    if (_fileChecks[uri]?.status == SavedFileStatus.missing) return;
+    setState(() {
+      _fileChecks = Map<String, SavedFileCheck>.of(_fileChecks)
+        ..[uri] = SavedFileCheck.missing;
+    });
+  }
+
+  void _showMessage(String message) {
+    widget.onMessage?.call(message);
+  }
+
+  Future<void> _playRecord(DownloadRecord record) async {
+    final ValueChanged<DownloadRecord>? override = widget.onPlay;
+    if (override != null) {
+      override(record);
+      return;
+    }
+    final OpenFileResult? result = await widget.savedFiles?.open(
+      record.fileUri ?? '',
+      fileName: record.fileName,
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case OpenFileResult.opened:
+        return;
+      case OpenFileResult.noApp:
+        _showMessage('No app on this phone can play this file.');
+      case OpenFileResult.missing:
+        _markMissing(record);
+        _showMessage('File missing');
+      case OpenFileResult.failed:
+        _showMessage('Couldn’t open this file.');
+    }
+  }
+
+  Future<void> _shareRecord(DownloadRecord record) async {
+    final ShareFileResult? result = await widget.savedFiles?.share(
+      record.fileUri ?? '',
+      fileName: record.fileName,
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case ShareFileResult.shared:
+        return;
+      case ShareFileResult.missing:
+        _markMissing(record);
+        _showMessage('File missing');
+      case ShareFileResult.failed:
+        _showMessage('Couldn’t share this file.');
+    }
+  }
+
+  Future<void> _showVideoMenu(DownloadRecord record) async {
+    final String? action = await showModalBottomSheet<String>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (BuildContext sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ListTile(
+                leading: const Icon(Icons.play_arrow_rounded),
+                title: const Text('Play'),
+                onTap: () => Navigator.of(sheetContext).pop('play'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.share_rounded),
+                title: const Text('Share'),
+                onTap: () => Navigator.of(sheetContext).pop('share'),
+              ),
+              ListTile(
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: Theme.of(sheetContext).colorScheme.error,
+                ),
+                title: Text(
+                  'Delete',
+                  style: TextStyle(
+                    color: Theme.of(sheetContext).colorScheme.error,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('delete'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'play':
+        await _playRecord(record);
+      case 'share':
+        await _shareRecord(record);
+      case 'delete':
+        await _confirmDelete(record);
+    }
+  }
+
+  Future<void> _confirmDelete(DownloadRecord record) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: const Text('Delete this video?'),
+          content: Text(
+            '“${record.title}” will be deleted from your phone. '
+            'This can’t be undone.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Keep it'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) return;
+    final ISavedFiles? savedFiles = widget.savedFiles;
+    if (savedFiles == null) return;
+    final String uri = record.fileUri ?? '';
+    final DeleteFileResult result = await savedFiles.delete(uri);
+    if (!mounted) return;
+    switch (result) {
+      case DeleteFileResult.deleted:
+        await _removeRow(record);
+        if (mounted) _showMessage('Video deleted');
+      case DeleteFileResult.notDeleted:
+        if (uri.isNotEmpty) {
+          final Map<String, SavedFileCheck> checks =
+              await savedFiles.checkAll(<String>[uri]);
+          if (!mounted) return;
+          if (checks[uri]?.status == SavedFileStatus.missing) {
+            _markMissing(record);
+            _showMessage('File missing');
+            return;
+          }
+        }
+        _showMessage('Couldn’t delete this file.');
+      case DeleteFileResult.failed:
+        _showMessage('Couldn’t delete this file.');
+    }
+  }
+
+  Future<void> _showMissingMenu(DownloadRecord record) async {
+    final String? action = await showModalBottomSheet<String>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (BuildContext sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Text(
+                  'File missing',
+                  style: Theme.of(sheetContext).textTheme.titleMedium,
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.download_rounded),
+                title: const Text('Download again'),
+                onTap: () => Navigator.of(sheetContext).pop('download'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline_rounded),
+                title: const Text('Remove from list'),
+                onTap: () => Navigator.of(sheetContext).pop('remove'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'download':
+        widget.onDownloadAgain?.call(record);
+      case 'remove':
+        await _removeRow(record);
+    }
+  }
+
+  Future<void> _removeRow(DownloadRecord record) async {
+    try {
+      await widget.store?.deleteIfState(
+        jobId: record.id,
+        expectedState: DownloadState.saved,
+      );
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _saved = _saved
+          .where((DownloadRecord r) => r.id != record.id)
+          .toList(growable: false);
+    });
+    unawaited(_reload());
+  }
+
+  static DownloadRecord _withUpdatedMeta(
+    DownloadRecord record, {
+    String? fileName,
+    int? sizeBytes,
+  }) => DownloadRecord(
+    id: record.id,
+    state: record.state,
+    position: record.position,
+    title: record.title,
+    job: record.job,
+    pageUrl: record.pageUrl,
+    videoKey: record.videoKey,
+    thumbnailPath: record.thumbnailPath,
+    durationMs: record.durationMs,
+    qualityLabel: record.qualityLabel,
+    progress: record.progress,
+    failureReason: record.failureReason,
+    failureUnseen: record.failureUnseen,
+    useMobileDataOnce: record.useMobileDataOnce,
+    removeAtMs: record.removeAtMs,
+    fileUri: record.fileUri,
+    fileName: fileName,
+    sizeBytes: sizeBytes,
+    finishedAtMs: record.finishedAtMs,
+  );
 
   void _applyActiveRows(List<DownloadRecord> activeRows) {
     DownloadRecord? running;
@@ -302,10 +648,16 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     required List<DownloadRecord> visibleWaiting,
     required int fallbackWaiting,
   }) {
-    final DownloadRecord? latest = _saved.isNotEmpty ? _saved.first : null;
-    final List<DownloadRecord> older = _saved.length > 1
-        ? _saved.sublist(1)
-        : const <DownloadRecord>[];
+    final int heroIndex = _saved.indexWhere(
+      (DownloadRecord r) => !_isMissing(r),
+    );
+    final DownloadRecord? latest = heroIndex >= 0 ? _saved[heroIndex] : null;
+    final List<DownloadRecord> older = heroIndex >= 0
+        ? <DownloadRecord>[
+            ..._saved.sublist(0, heroIndex),
+            ..._saved.sublist(heroIndex + 1),
+          ]
+        : _saved;
     final DownloadRecord? runningRecord = _runningRecord;
     final bool hasRunning = snapshot != null || runningRecord != null;
     final bool hasWaiting = visibleWaiting.isNotEmpty || fallbackWaiting > 0;
@@ -320,7 +672,9 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                 LatestVideoCard(
                   record: latest,
                   isJustSaved: latest.id == _justSavedId,
-                  onPlay: () => widget.onPlay?.call(latest),
+                  onPlay: () => unawaited(_playRecord(latest)),
+                  onShare: () => unawaited(_shareRecord(latest)),
+                  onMore: () => unawaited(_showVideoMenu(latest)),
                 ),
               if (latest != null && (hasRunning || hasWaiting))
                 const SizedBox(height: 16),
@@ -361,7 +715,10 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                 final DownloadRecord record = older[index];
                 return SavedVideoTile(
                   record: record,
-                  onPlay: () => widget.onPlay?.call(record),
+                  isMissing: _isMissing(record),
+                  onPlay: () => unawaited(_playRecord(record)),
+                  onMore: () => unawaited(_showVideoMenu(record)),
+                  onMissingTap: () => unawaited(_showMissingMenu(record)),
                 );
               },
             ),

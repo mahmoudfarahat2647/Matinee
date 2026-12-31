@@ -444,14 +444,13 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  Future<void> _playVideo(DownloadRecord record) async {
-    final OpenFileResult? result = await widget.savedFiles?.open(
-      record.fileUri ?? '',
-      fileName: record.fileName,
-    );
-    // Other failures, such as a missing file, are not for lack of an app.
-    if (!mounted || result != OpenFileResult.noApp) return;
-    _showMessage('No app on this phone can play this file.');
+  void _downloadAgain(DownloadRecord record) {
+    final String? pageUrl = record.pageUrl;
+    if (pageUrl != null && pageUrl.isNotEmpty) {
+      _openLink(pageUrl);
+    } else {
+      unawaited(_downloads.enqueue(record.job));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -635,8 +634,9 @@ class _BrowserPageState extends State<BrowserPage> {
                       noticeBanner: _tabIndex == 0 ? noticeBanner : null,
                       downloads: _downloads,
                       store: widget.downloadStore,
-                      onPlay: (DownloadRecord record) =>
-                          unawaited(_playVideo(record)),
+                      savedFiles: widget.savedFiles,
+                      onDownloadAgain: _downloadAgain,
+                      onMessage: _showMessage,
                     ),
                     if (_browserCreated)
                       BrowserTab(

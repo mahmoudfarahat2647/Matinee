@@ -41,6 +41,9 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
             "saveToDownloads" -> save(call, result)
             "saveThumbnail" -> saveThumbnail(call, result)
             "openFile" -> openFile(call, result)
+            "shareFile" -> shareFile(call, result)
+            "deleteFile" -> deleteFile(call, result)
+            "checkFiles" -> checkFiles(call, result)
             "getSdkVersion" -> result.success(Build.VERSION.SDK_INT)
             else -> result.notImplemented()
         }
@@ -100,16 +103,76 @@ class MediaStoreChannel(context: Context, messenger: BinaryMessenger) :
         val fileName = call.argument<String>("fileName")
         val mimeType = call.argument<String>("mimeType")
         if (uri.isNullOrBlank()) {
-            result.success(MediaStoreHelper.OPEN_FAILED)
+            result.success(MediaStoreHelper.OPEN_MISSING)
             return
         }
         saveExecutor.execute {
+            val check = MediaStoreHelper.checkFile(appContext, uri)
+            if (check.status == MediaStoreHelper.STATUS_MISSING) {
+                post { result.success(MediaStoreHelper.OPEN_MISSING) }
+                return@execute
+            }
             val intent = MediaStoreHelper.prepareOpenIntent(appContext, uri, fileName, mimeType)
             post {
                 val target = launchContext ?: appContext
                 val outcome = MediaStoreHelper.startOpenIntent(target, intent)
                 result.success(outcome)
             }
+        }
+    }
+
+    private fun shareFile(call: MethodCall, result: MethodChannel.Result) {
+        val uri = call.argument<String>("uri")
+        val fileName = call.argument<String>("fileName")
+        val mimeType = call.argument<String>("mimeType")
+        if (uri.isNullOrBlank()) {
+            result.success(MediaStoreHelper.SHARE_MISSING)
+            return
+        }
+        saveExecutor.execute {
+            val check = MediaStoreHelper.checkFile(appContext, uri)
+            if (check.status == MediaStoreHelper.STATUS_MISSING) {
+                post { result.success(MediaStoreHelper.SHARE_MISSING) }
+                return@execute
+            }
+            val intent = MediaStoreHelper.prepareShareIntent(appContext, uri, fileName, mimeType)
+            post {
+                val target = launchContext ?: appContext
+                val outcome = MediaStoreHelper.startShareIntent(target, intent)
+                result.success(outcome)
+            }
+        }
+    }
+
+    private fun deleteFile(call: MethodCall, result: MethodChannel.Result) {
+        val uri = call.argument<String>("uri")
+        if (uri.isNullOrBlank()) {
+            result.success(MediaStoreHelper.DELETE_NOT_DELETED)
+            return
+        }
+        saveExecutor.execute {
+            val outcome = MediaStoreHelper.deleteFile(appContext, uri)
+            post { result.success(outcome) }
+        }
+    }
+
+    private fun checkFiles(call: MethodCall, result: MethodChannel.Result) {
+        val uris = call.argument<List<String>>("uris") ?: emptyList()
+        if (uris.isEmpty()) {
+            result.success(emptyMap<String, Any>())
+            return
+        }
+        saveExecutor.execute {
+            val map = HashMap<String, Map<String, Any?>>(uris.size)
+            for (uri in uris) {
+                val check = MediaStoreHelper.checkFile(appContext, uri)
+                map[uri] = mapOf(
+                    "status" to check.status,
+                    "fileName" to check.fileName,
+                    "sizeBytes" to check.sizeBytes
+                )
+            }
+            post { result.success(map) }
         }
     }
 

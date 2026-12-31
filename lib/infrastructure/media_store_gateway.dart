@@ -105,10 +105,105 @@ class MediaStoreGateway implements IStorageGateway, ISavedFiles {
       return switch (outcome) {
         'opened' => OpenFileResult.opened,
         'no_app' => OpenFileResult.noApp,
+        'missing' => OpenFileResult.missing,
         _ => OpenFileResult.failed,
       };
     } catch (_) {
       return OpenFileResult.failed;
+    }
+  }
+
+  @override
+  Future<ShareFileResult> share(
+    String uri, {
+    String? fileName,
+    String? mimeType,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return ShareFileResult.failed;
+    }
+    try {
+      final String? outcome = await _channel.invokeMethod<String>(
+        'shareFile',
+        <String, Object?>{
+          'uri': uri,
+          'fileName': fileName,
+          'mimeType': mimeType ?? _typeOfSavedPath(uri, fileName),
+        },
+      );
+      return switch (outcome) {
+        'shared' => ShareFileResult.shared,
+        'missing' => ShareFileResult.missing,
+        _ => ShareFileResult.failed,
+      };
+    } catch (_) {
+      return ShareFileResult.failed;
+    }
+  }
+
+  @override
+  Future<DeleteFileResult> delete(String uri) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return DeleteFileResult.failed;
+    }
+    try {
+      final String? outcome = await _channel.invokeMethod<String>(
+        'deleteFile',
+        <String, Object?>{'uri': uri},
+      );
+      return switch (outcome) {
+        'deleted' => DeleteFileResult.deleted,
+        'not_deleted' => DeleteFileResult.notDeleted,
+        _ => DeleteFileResult.failed,
+      };
+    } catch (_) {
+      return DeleteFileResult.failed;
+    }
+  }
+
+  @override
+  Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async {
+    if (uris.isEmpty ||
+        kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android) {
+      return const <String, SavedFileCheck>{};
+    }
+    try {
+      final Map<Object?, Object?>? raw =
+          await _channel.invokeMapMethod<Object?, Object?>(
+        'checkFiles',
+        <String, Object>{'uris': uris},
+      );
+      if (raw == null) {
+        return <String, SavedFileCheck>{
+          for (final String uri in uris) uri: SavedFileCheck.unknown,
+        };
+      }
+      final Map<String, SavedFileCheck> results = <String, SavedFileCheck>{};
+      for (final String uri in uris) {
+        final Object? entry = raw[uri];
+        if (entry is! Map<Object?, Object?>) {
+          results[uri] = SavedFileCheck.unknown;
+          continue;
+        }
+        final SavedFileStatus status = switch (entry['status']) {
+          'exists' => SavedFileStatus.exists,
+          'missing' => SavedFileStatus.missing,
+          _ => SavedFileStatus.unknown,
+        };
+        final String? name = entry['fileName'] as String?;
+        final Object? rawSize = entry['sizeBytes'];
+        results[uri] = SavedFileCheck(
+          status: status,
+          fileName: name != null && name.isNotEmpty ? name : null,
+          sizeBytes: rawSize is num ? rawSize.toInt() : null,
+        );
+      }
+      return results;
+    } catch (_) {
+      return <String, SavedFileCheck>{
+        for (final String uri in uris) uri: SavedFileCheck.unknown,
+      };
     }
   }
 

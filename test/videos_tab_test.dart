@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
@@ -74,7 +76,13 @@ class _FakeDownloadStore implements IDownloadStore {
     String? fileName,
     int? sizeBytes,
     int? finishedAtMs,
-  }) async => true;
+  }) async {
+    transitions.add((jobId: jobId, fileName: fileName, sizeBytes: sizeBytes));
+    return true;
+  }
+
+  final List<({String jobId, String? fileName, int? sizeBytes})> transitions =
+      <({String jobId, String? fileName, int? sizeBytes})>[];
 
   @override
   Future<bool> updateProgress({
@@ -85,7 +93,14 @@ class _FakeDownloadStore implements IDownloadStore {
 
 class _FakeSavedFiles implements ISavedFiles {
   OpenFileResult result = OpenFileResult.opened;
+  ShareFileResult shareResult = ShareFileResult.shared;
+  DeleteFileResult deleteResult = DeleteFileResult.deleted;
+  Map<String, SavedFileCheck> checks = <String, SavedFileCheck>{};
+  Completer<Map<String, SavedFileCheck>>? pendingCheck;
   final List<String> openedUris = <String>[];
+  final List<String> sharedUris = <String>[];
+  final List<String> deletedUris = <String>[];
+  final List<List<String>> checkedBatches = <List<String>>[];
 
   @override
   Future<OpenFileResult> open(
@@ -95,6 +110,33 @@ class _FakeSavedFiles implements ISavedFiles {
   }) async {
     openedUris.add(uri);
     return result;
+  }
+
+  @override
+  Future<ShareFileResult> share(
+    String uri, {
+    String? fileName,
+    String? mimeType,
+  }) async {
+    sharedUris.add(uri);
+    return shareResult;
+  }
+
+  @override
+  Future<DeleteFileResult> delete(String uri) async {
+    deletedUris.add(uri);
+    return deleteResult;
+  }
+
+  @override
+  Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async {
+    checkedBatches.add(List<String>.of(uris));
+    final Completer<Map<String, SavedFileCheck>>? completer = pendingCheck;
+    if (completer != null) return completer.future;
+    return <String, SavedFileCheck>{
+      for (final String uri in uris)
+        uri: checks[uri] ?? const SavedFileCheck(status: SavedFileStatus.exists),
+    };
   }
 }
 
@@ -526,7 +568,7 @@ void main() {
         findsOneWidget,
       );
 
-      // A missing file, for example, is not for lack of an app.
+      // Other failures show the approved message instead of staying silent.
       ScaffoldMessenger.of(
         tester.element(find.byType(VideosTab)),
       ).removeCurrentSnackBar();
@@ -538,8 +580,309 @@ void main() {
         find.text('No app on this phone can play this file.'),
         findsNothing,
       );
+      expect(find.text('Couldn’t open this file.'), findsOneWidget);
 
       await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
+    'Play returning missing turns the newest video missing and promotes the next one',
+    (WidgetTester tester) async {
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles()
+        ..result = OpenFileResult.missing;
+      store.rows.addAll(<DownloadRecord>[
+        _savedRow(
+          'new',
+          title: 'Newest gone',
+          position: 2,
+          finishedAtMs: 2000,
+          fileUri: 'content://media/external/downloads/2',
+        ),
+        _savedRow(
+          'old',
+          title: 'Older still here',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/1',
+        ),
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              onMessage: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Play'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('File missing'), findsOneWidget);
+      final LatestVideoCard hero = tester.widget<LatestVideoCard>(
+        find.byType(LatestVideoCard),
+      );
+      expect(hero.record.id, 'old');
+      expect(store.rows, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'Share button and More menu share the saved file',
+    (WidgetTester tester) async {
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      store.rows.add(
+        _savedRow(
+          's1',
+          title: 'Shareable clip',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/10',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(store: store, savedFiles: savedFiles),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Share'));
+      await tester.pumpAndSettle();
+      expect(savedFiles.sharedUris, <String>[
+        'content://media/external/downloads/10',
+      ]);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Share'));
+      await tester.pumpAndSettle();
+      expect(savedFiles.sharedUris, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'Delete asks first, cancels safely, then removes file and row with no Undo',
+    (WidgetTester tester) async {
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles();
+      final List<String> messages = <String>[];
+      store.rows.add(
+        _savedRow(
+          'd1',
+          title: 'Clip to delete',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/20',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              onMessage: messages.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delete this video?'), findsOneWidget);
+      expect(
+        find.text('“Clip to delete” will be deleted from your phone. '
+            'This can’t be undone.'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Keep it'));
+      await tester.pumpAndSettle();
+      expect(savedFiles.deletedUris, isEmpty);
+      expect(store.rows, hasLength(1));
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      expect(savedFiles.deletedUris, <String>[
+        'content://media/external/downloads/20',
+      ]);
+      expect(store.rows, isEmpty);
+      expect(messages, <String>['Video deleted']);
+      expect(find.text('Undo'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Delete returning notDeleted is not reported as success and keeps row',
+    (WidgetTester tester) async {
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles()
+        ..deleteResult = DeleteFileResult.notDeleted;
+      final List<String> messages = <String>[];
+      store.rows.add(
+        _savedRow(
+          'd2',
+          title: 'Protected clip',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/21',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              onMessage: messages.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      expect(store.rows, hasLength(1));
+      expect(messages, isNot(contains('Video deleted')));
+      expect(messages, contains('Couldn’t delete this file.'));
+    },
+  );
+
+  testWidgets(
+    'missing file shows File missing, offers Download again or Remove from list, and unknown is not missing',
+    (WidgetTester tester) async {
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles()
+        ..checks = <String, SavedFileCheck>{
+          'content://media/external/downloads/100': SavedFileCheck.missing,
+          'content://media/external/downloads/101': SavedFileCheck.unknown,
+        };
+      DownloadRecord? redownloaded;
+      store.rows.addAll(<DownloadRecord>[
+        _savedRow(
+          'm1',
+          title: 'Missing newest',
+          position: 2,
+          finishedAtMs: 2000,
+          fileUri: 'content://media/external/downloads/100',
+        ),
+        _savedRow(
+          'u1',
+          title: 'Uncheckable older',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/101',
+        ),
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(
+              store: store,
+              savedFiles: savedFiles,
+              onDownloadAgain: (DownloadRecord r) => redownloaded = r,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Unknown is NOT treated as missing, so it is promoted to hero.
+      final LatestVideoCard hero = tester.widget<LatestVideoCard>(
+        find.byType(LatestVideoCard),
+      );
+      expect(hero.record.id, 'u1');
+      expect(find.text('File missing'), findsOneWidget);
+      expect(store.rows, hasLength(2));
+
+      await tester.tap(find.text('File missing'));
+      await tester.pumpAndSettle();
+      expect(find.text('Download again'), findsOneWidget);
+      expect(find.text('Remove from list'), findsOneWidget);
+
+      await tester.tap(find.text('Download again'));
+      await tester.pumpAndSettle();
+      expect(redownloaded?.id, 'm1');
+      expect(store.rows, hasLength(2));
+
+      await tester.tap(find.text('File missing'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove from list'));
+      await tester.pumpAndSettle();
+      expect(store.rows.map((DownloadRecord r) => r.id), <String>['u1']);
+      expect(savedFiles.deletedUris, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'checkAll does not block Home and persists renamed file metadata',
+    (WidgetTester tester) async {
+      final Completer<Map<String, SavedFileCheck>> completer =
+          Completer<Map<String, SavedFileCheck>>();
+      final _FakeSavedFiles savedFiles = _FakeSavedFiles()
+        ..pendingCheck = completer;
+      store.rows.add(
+        _savedRow(
+          'r1',
+          title: 'Renamed clip',
+          position: 1,
+          finishedAtMs: 1000,
+          fileUri: 'content://media/external/downloads/50',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MatineeTheme.dark(),
+          home: Scaffold(
+            body: VideosTab(store: store, savedFiles: savedFiles),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // Home renders immediately before checkAll completes.
+      expect(find.text('Renamed clip'), findsOneWidget);
+      expect(find.text('File missing'), findsNothing);
+
+      completer.complete(<String, SavedFileCheck>{
+        'content://media/external/downloads/50': const SavedFileCheck(
+          status: SavedFileStatus.exists,
+          fileName: 'new_name.mp4',
+          sizeBytes: 9876,
+        ),
+      });
+      await tester.pumpAndSettle();
+
+      expect(store.transitions, hasLength(1));
+      expect(store.transitions.single.jobId, 'r1');
+      expect(store.transitions.single.fileName, 'new_name.mp4');
+      expect(store.transitions.single.sizeBytes, 9876);
     },
   );
 

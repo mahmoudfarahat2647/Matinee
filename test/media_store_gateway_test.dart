@@ -239,5 +239,142 @@ void main() {
         'content://media/external/downloads/1': null,
       });
     });
+
+    test('maps missing outcome from openFile', () async {
+      handler = (MethodCall call) => 'missing';
+      final OpenFileResult missing = await MediaStoreGateway().open(
+        'content://media/external/downloads/42',
+      );
+      expect(missing, OpenFileResult.missing);
+    });
+  });
+
+  group('MediaStoreGateway.share', () {
+    test('sends shareFile and maps shared, missing, and failed outcomes',
+        () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'shareFile');
+        expect(call.arguments, <String, Object?>{
+          'uri': 'content://media/external/downloads/42',
+          'fileName': 'clip.mp4',
+          'mimeType': 'video/mp4',
+        });
+        return 'shared';
+      };
+
+      expect(
+        await MediaStoreGateway().share(
+          'content://media/external/downloads/42',
+          fileName: 'clip.mp4',
+          mimeType: 'video/mp4',
+        ),
+        ShareFileResult.shared,
+      );
+
+      handler = (MethodCall call) => 'missing';
+      expect(
+        await MediaStoreGateway().share(
+          '/storage/emulated/0/Download/Matinee/clip.mp4',
+          fileName: 'clip.mp4',
+        ),
+        ShareFileResult.missing,
+      );
+
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'ERR', message: 'boom');
+      expect(
+        await MediaStoreGateway().share(
+          'content://media/external/downloads/42',
+        ),
+        ShareFileResult.failed,
+      );
+    });
+  });
+
+  group('MediaStoreGateway.delete', () {
+    test('sends deleteFile and maps deleted, not_deleted, and failed',
+        () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'deleteFile');
+        expect(call.arguments, <String, Object?>{
+          'uri': 'content://media/external/downloads/42',
+        });
+        return 'deleted';
+      };
+      expect(
+        await MediaStoreGateway().delete(
+          'content://media/external/downloads/42',
+        ),
+        DeleteFileResult.deleted,
+      );
+
+      handler = (MethodCall call) => 'not_deleted';
+      expect(
+        await MediaStoreGateway().delete(
+          'content://media/external/downloads/42',
+        ),
+        DeleteFileResult.notDeleted,
+      );
+
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'ERR', message: 'boom');
+      expect(
+        await MediaStoreGateway().delete(
+          'content://media/external/downloads/42',
+        ),
+        DeleteFileResult.failed,
+      );
+    });
+  });
+
+  group('MediaStoreGateway.checkAll', () {
+    test('returns empty map without calling channel when list is empty',
+        () async {
+      final Map<String, SavedFileCheck> result =
+          await MediaStoreGateway().checkAll(const <String>[]);
+      expect(result, isEmpty);
+      expect(calls, isEmpty);
+    });
+
+    test('maps exists, missing, unknown, and renamed metadata', () async {
+      handler = (MethodCall call) {
+        expect(call.method, 'checkFiles');
+        expect(call.arguments, <String, Object>{
+          'uris': <String>['u1', 'u2', 'u3', 'u4'],
+        });
+        return <String, Object?>{
+          'u1': <String, Object?>{
+            'status': 'exists',
+            'fileName': 'renamed.mp4',
+            'sizeBytes': 54321,
+          },
+          'u2': <String, Object?>{'status': 'missing'},
+          'u3': <String, Object?>{'status': 'unknown'},
+          // u4 omitted -> unknown
+        };
+      };
+
+      final Map<String, SavedFileCheck> result =
+          await MediaStoreGateway().checkAll(
+        const <String>['u1', 'u2', 'u3', 'u4'],
+      );
+      expect(result['u1']?.status, SavedFileStatus.exists);
+      expect(result['u1']?.fileName, 'renamed.mp4');
+      expect(result['u1']?.sizeBytes, 54321);
+      expect(result['u2']?.status, SavedFileStatus.missing);
+      expect(result['u3']?.status, SavedFileStatus.unknown);
+      expect(result['u4']?.status, SavedFileStatus.unknown);
+    });
+
+    test('marks every uri unknown, never missing, when checkFiles throws',
+        () async {
+      handler = (MethodCall call) =>
+          throw PlatformException(code: 'ERR', message: 'boom');
+
+      final Map<String, SavedFileCheck> result =
+          await MediaStoreGateway().checkAll(const <String>['u1', 'u2']);
+      expect(result['u1']?.status, SavedFileStatus.unknown);
+      expect(result['u2']?.status, SavedFileStatus.unknown);
+    });
   });
 }

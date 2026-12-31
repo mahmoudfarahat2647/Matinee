@@ -1756,9 +1756,125 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
 
     check_play(renamed_row)
+    check_share_delete_and_missing(folder, first_row, renamed_row)
 
-    remove_saved_row(renamed_row)
-    remove_saved_row(first_row)
+
+def check_share_delete_and_missing(folder, first_row, renamed_row):
+    """Checks Share, rename sync, external delete -> File missing, and Delete."""
+    pid = adb("shell", f"pidof {PACKAGE}", check=False).strip()
+
+    # 1. Share opens Android's share sheet with the file.
+    tap(wait_for("Share button is shown on Home", lambda: on_screen("Share")))
+    def chooser_open():
+        focus = adb(
+            "shell",
+            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+            check=False,
+        )
+        return (
+            "Chooser" in focus
+            or "intentresolver" in focus
+            or "ResolverActivity" in focus
+        )
+
+    wait_for("Share opens Android chooser", chooser_open, timeout=20)
+    print("ok: Share opened Android chooser", flush=True)
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for("returned to Matinee after Share", lambda: on_screen("Play"), timeout=20)
+    assert pid and adb("shell", f"pidof {PACKAGE}", check=False).strip() == pid, (
+        "Matinee did not survive Share"
+    )
+
+    # 2. Rename the newest file on the same storage; Android 11+ keeps the URI
+    # and Matinee reads the new display name back from MediaStore.
+    old_path = f"{DOWNLOADS}/{renamed_row['file_name']}"
+    new_name = "renamed_smoke.mp4"
+    new_path = f"{DOWNLOADS}/{new_name}"
+    adb("shell", f"mv {shlex.quote(old_path)} {shlex.quote(new_path)}")
+    adb("shell", "input keyevent KEYCODE_HOME")
+    reopen()
+    wait_for_saved_row(
+        folder,
+        "renamed file name is read again from Android",
+        lambda r: r["id"] == renamed_row["id"] and r["file_name"] == new_name,
+        timeout=25,
+    )
+    print(f"ok: renamed file synced as {new_name}", flush=True)
+
+    # 3. Delete newest file outside the app -> shows File missing, never leaves
+    # list by itself, and promotes first_row to the hero card.
+    adb("shell", f"rm -f {shlex.quote(new_path)}")
+    adb("shell", "input keyevent KEYCODE_HOME")
+    reopen()
+    missing_node = wait_for(
+        "File missing appears for removed newest file",
+        lambda: on_screen("File missing"),
+        timeout=25,
+    )
+    assert wait_for("Play stays visible for promoted hero video", lambda: on_screen("Play")), (
+        "Existing video was not promoted to the hero card"
+    )
+    still_there = query_rows(
+        folder,
+        f"SELECT id FROM downloads WHERE id = {renamed_row['id']!r}",
+    )
+    assert len(still_there) == 1, "missing file row left the list by itself"
+    print("ok: missing newest file shows File missing and promotes older video", flush=True)
+
+    # 4. Tap File missing -> offers Download again and Remove from list.
+    tap(missing_node)
+    wait_for("Download again option is shown", lambda: on_screen("Download again"))
+    remove_btn = wait_for(
+        "Remove from list option is shown",
+        lambda: on_screen("Remove from list"),
+    )
+    tap(remove_btn)
+    wait_for(
+        "Remove from list deletes only the row",
+        lambda: not query_rows(
+            folder,
+            f"SELECT id FROM downloads WHERE id = {renamed_row['id']!r}",
+        ),
+        timeout=20,
+    )
+    print("ok: Remove from list cleared missing row", flush=True)
+
+    # 5. Delete via More asks first, Keep it preserves file+row, Delete removes both.
+    tap(wait_for("More button is shown on hero", lambda: on_screen("More")))
+    wait_for("Delete menu item is shown", lambda: on_screen("Delete"))
+    tap(on_screen("Delete"))
+    wait_for(
+        "Delete confirmation asks first",
+        lambda: on_screen("Delete this video?"),
+    )
+    tap(wait_for("Keep it cancels delete", lambda: on_screen("Keep it")))
+    first_path = f"{DOWNLOADS}/{first_row['file_name']}"
+    assert adb("shell", f"test -f {shlex.quote(first_path)} && echo yes", check=False).strip() == "yes", (
+        "Keep it deleted the file"
+    )
+    print("ok: Keep it cancelled Delete", flush=True)
+
+    tap(wait_for("More button is shown again", lambda: on_screen("More")))
+    tap(wait_for("Delete menu item is shown again", lambda: on_screen("Delete")))
+    wait_for(
+        "Delete confirmation appears again",
+        lambda: on_screen("Delete this video?"),
+    )
+    delete_buttons = [n for n in nodes() if n[0] == "Delete"]
+    tap(delete_buttons[-1])
+    wait_for("Video deleted message is shown", lambda: on_screen("Video deleted"), timeout=20)
+    wait_for(
+        "Delete removes row from database",
+        lambda: not query_rows(
+            folder,
+            f"SELECT id FROM downloads WHERE id = {first_row['id']!r}",
+        ),
+        timeout=20,
+    )
+    assert adb("shell", f"test -f {shlex.quote(first_path)} && echo yes", check=False).strip() != "yes", (
+        "Delete left the file on the phone"
+    )
+    print("ok: Delete removed file from phone and row from list", flush=True)
 
 
 def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
