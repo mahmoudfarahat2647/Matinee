@@ -124,14 +124,21 @@ class _FakeSavedFiles implements ISavedFiles {
   final List<String> opened = <String>[];
 
   @override
-  Future<OpenFileResult> open(String uri, {String? fileName}) async {
+  Future<OpenFileResult> open(
+    String uri, {
+    String? fileName,
+    String? mimeType,
+  }) async {
     opened.add(uri);
     return openResult;
   }
 
   @override
-  Future<ShareFileResult> share(String uri, {String? fileName}) async =>
-      ShareFileResult.shared;
+  Future<ShareFileResult> share(
+    String uri, {
+    String? fileName,
+    String? mimeType,
+  }) async => ShareFileResult.shared;
 
   @override
   Future<DeleteFileResult> delete(String uri) async =>
@@ -141,7 +148,8 @@ class _FakeSavedFiles implements ISavedFiles {
   Future<Map<String, SavedFileCheck>> checkAll(List<String> uris) async =>
       <String, SavedFileCheck>{
         for (final String uri in uris)
-          uri: checks[uri] ?? const SavedFileCheck(SavedFileStatus.exists),
+          uri: checks[uri] ??
+              const SavedFileCheck(status: SavedFileStatus.exists),
       };
 }
 
