@@ -374,6 +374,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _selectTab(int index) {
     if (_tabIndex == index && (index != 1 || _browserCreated)) return;
+    if (_tabIndex == 1 && index == 0) _browserCtrl.pauseMedia();
     setState(() {
       _tabIndex = index;
       if (index == 1) _browserCreated = true;
@@ -383,7 +384,7 @@ class _BrowserPageState extends State<BrowserPage> {
   Future<void> _onBackPressed() async {
     final bool wentBack = await _browserCtrl.goBackIfPossible();
     if (wentBack || !mounted || _tabIndex != 1) return;
-    setState(() => _tabIndex = 0);
+    _selectTab(0);
   }
 
   void _openPage(String url) {

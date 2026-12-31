@@ -161,11 +161,11 @@ Future<void> _createV2DatabaseWithRows(String dbPath) async {
       rollbackActiveTransactionOnOpen: false,
       onUpgrade: (Database db, int oldVersion, int _) async {
         await db.execute('''
-          CREATE TABLE IF NOT EXISTS settings (
-            name TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-          )
-        ''');
+      CREATE TABLE IF NOT EXISTS settings (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
       },
     ),
   );
