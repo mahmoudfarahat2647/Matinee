@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:downloader/domain/browser_user_agent.dart';
@@ -26,6 +27,29 @@ const String kPauseMediaJs = '''
     } catch (_) {}
   }
   pauseIn(document);
+})();
+''';
+
+/// JavaScript that keeps media from starting while the page is hidden.
+///
+/// Runs in every frame before its page does. Pausing the WebView hides the page
+/// and stops what already plays, but not what a page starts after that, such as
+/// one still loading when the user leaves.
+const String kNoHiddenPlayJs = '''
+(function() {
+  var play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() {
+    if (document.hidden) {
+      return Promise.reject(
+        new DOMException('The page is hidden.', 'NotAllowedError')
+      );
+    }
+    return play.apply(this, arguments);
+  };
+  // Media with the autoplay attribute starts without calling play().
+  document.addEventListener('play', function(event) {
+    if (document.hidden) event.target.pause();
+  }, true);
 })();
 ''';
 
@@ -251,7 +275,8 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Pauses the page's media, and the WebView itself.
   ///
   /// The script cannot reach players of other sites inside the page, nor sound
-  /// that is not part of the page. Pausing the WebView covers those.
+  /// that is not part of the page. Pausing the WebView covers those, and
+  /// [kNoHiddenPlayJs] what would start later.
   Future<void> _pauseWebView() async {
     final InAppWebViewController? ctrl = _webCtrl;
     if (ctrl == null) return;
@@ -550,6 +575,15 @@ class _BrowserTabState extends State<BrowserTab> {
             fit: StackFit.expand,
             children: <Widget>[
               InAppWebView(
+                initialUserScripts: UnmodifiableListView<UserScript>(
+                  <UserScript>[
+                    UserScript(
+                      source: kNoHiddenPlayJs,
+                      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                      forMainFrameOnly: false,
+                    ),
+                  ],
+                ),
                 initialSettings: InAppWebViewSettings(
                   useShouldInterceptRequest: true,
                   useOnLoadResource: true,

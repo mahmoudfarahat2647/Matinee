@@ -363,6 +363,21 @@ void main() {
       await tearDownApp(tester);
     });
 
+    testWidgets('every page is told not to start media while hidden', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      // What the script does in frames of other sites needs a real WebView:
+      // see check_leaving_browser_stops_media in share_smoke_test.py.
+      final UserScript script = platform.params.initialUserScripts!.single;
+      expect(script.source, kNoHiddenPlayJs);
+      expect(script.injectionTime, UserScriptInjectionTime.AT_DOCUMENT_START);
+      expect(script.forMainFrameOnly, isFalse);
+      await tearDownApp(tester);
+    });
+
     testWidgets('media of a page that finishes loading on Videos is stopped', (
       WidgetTester tester,
     ) async {

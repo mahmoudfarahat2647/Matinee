@@ -361,21 +361,40 @@ PLAYERS_JS = r"""
   frame.allow = 'autoplay';
   frame.srcdoc = `<video loop playsinline></video><script>
     const player = document.querySelector('video');
+    const positions = () => {
+      const all = { embedded: player.currentTime };
+      if (window.lateSound) all.embeddedLate = lateSound.currentTime;
+      if (window.lateVideo) all.embeddedAutoplay = lateVideo.currentTime;
+      return all;
+    };
     onmessage = (e) => {
       if (e.data.clip) { player.src = e.data.clip; player.play(); }
-      else parent.postMessage({ embedded: player.currentTime }, '*');
+      if (e.data.late) {
+        window.lateSound = new Audio(player.src);
+        lateSound.loop = true;
+        lateSound.play().catch(() => {});
+        window.lateVideo = document.createElement('video');
+        lateVideo.loop = lateVideo.autoplay = true;
+        lateVideo.src = player.src;
+        document.body.appendChild(lateVideo);
+      }
+      if (e.data.ask) parent.postMessage(positions(), '*');
     };
   <\/script>`;
   frame.onload = () => frame.contentWindow.postMessage({ clip }, '*');
   document.body.appendChild(frame);
   window.smokePositions = () => new Promise((resolve) => {
     onmessage = (e) => {
-      const positions = { embedded: e.data.embedded };
+      const positions = e.data;
       for (const name in players) positions[name] = players[name].currentTime;
       resolve(positions);
     };
-    frame.contentWindow.postMessage({}, '*');
+    frame.contentWindow.postMessage({ ask: true }, '*');
   });
+  window.smokePlayLate = () => {
+    smokePlay('late', new Audio());
+    frame.contentWindow.postMessage({ late: true }, '*');
+  };
   return frame.contentDocument === null;
 })()
 """
@@ -420,7 +439,7 @@ def check_leaving_browser_stops_media(folder):
             lambda: on_screen("Save your first video"),
         )
         # A page still loading may start to play only now.
-        run("smokePlay('late', new Audio())")
+        run("smokePlayLate()")
         time.sleep(2)
         still_playing = playing()
         assert not still_playing, f"still playing on Videos: {still_playing}"
