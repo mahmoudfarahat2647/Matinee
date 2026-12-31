@@ -230,6 +230,55 @@ void main() {
     });
   });
 
+  group('VideoUrlMatcher.linkFromInput', () {
+    const Map<String, String> links = <String, String>{
+      'https://example.com/a': 'https://example.com/a',
+      'http://example.com/a': 'http://example.com/a',
+      'Look https://example.com/a.': 'https://example.com/a',
+      'https://example.com/a and more': 'https://example.com/a',
+      'youtube.com/watch?v=abc': 'https://youtube.com/watch?v=abc',
+      'www.example.com': 'https://www.example.com',
+      'www.example.com/a': 'https://www.example.com/a',
+      'm.site.example.co.uk/a#b': 'https://m.site.example.co.uk/a#b',
+      'Example.COM:8443/Path': 'https://Example.COM:8443/Path',
+      'example.com': 'https://example.com',
+      'example.com?v=1': 'https://example.com?v=1',
+      '  youtu.be/abc \n': 'https://youtu.be/abc',
+      'youtu.be/abc look at this': 'https://youtu.be/abc',
+      'Watch this (tiktok.com/@me/video/1).': 'https://tiktok.com/@me/video/1',
+      'cdn.example.com/clip.mp4': 'https://cdn.example.com/clip.mp4',
+      'see mail@example.com or https://example.com/a': 'https://example.com/a',
+    };
+    links.forEach((String input, String link) {
+      test('reads "${input.trim()}"', () {
+        expect(VideoUrlMatcher.linkFromInput(input), link);
+      });
+    });
+
+    for (final String input in <String>[
+      '',
+      'hello',
+      'not a link at all',
+      'and/or',
+      'Nice video.Watch it',
+      'video.mp4',
+      'My clip.final.MOV',
+      'notes.txt',
+      'app.zip',
+      'mail@example.com',
+      'mail@example.com/a',
+      'mail me at first.last@example.com',
+      'version 1.2/3',
+      '-bad-.com/a',
+      'intent://example.com/a',
+      'ftp://example.com/a',
+    ]) {
+      test('rejects "$input"', () {
+        expect(VideoUrlMatcher.linkFromInput(input), isNull);
+      });
+    }
+  });
+
   group('VideoUrlMatcher.isPageUrl', () {
     test('facebook share link is a page URL but not a video URL', () {
       const String url = 'https://www.facebook.com/share/xyz';

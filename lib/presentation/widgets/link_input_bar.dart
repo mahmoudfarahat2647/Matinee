@@ -20,7 +20,7 @@ class LinkInputBar extends StatefulWidget {
   /// Optional clipboard reader for tests; defaults to [Clipboard.getData].
   final Future<String?> Function()? readClipboard;
 
-  /// Error text shown when pasted or submitted text is not an `http(s)` link.
+  /// Error text shown when pasted or submitted text has no link.
   static const String invalidLinkMessage =
       'That’s not a link. Copy a video link and try again.';
 
@@ -59,14 +59,8 @@ class _LinkInputBarState extends State<LinkInputBar> {
   }
 
   void _acceptOrFail(String raw) {
-    final String trimmed = raw.trim();
-    // Uri.parse encodes spaces, so text after a link would pass as part of it.
-    final bool isWholeLink =
-        !trimmed.contains(RegExp(r'\s')) && VideoUrlMatcher.isPageUrl(trimmed);
-    final String? candidate = isWholeLink
-        ? trimmed
-        : VideoUrlMatcher.extractFirstUrl(trimmed);
-    if (candidate == null || !VideoUrlMatcher.isPageUrl(candidate)) {
+    final String? candidate = VideoUrlMatcher.linkFromInput(raw);
+    if (candidate == null) {
       setState(() => _error = LinkInputBar.invalidLinkMessage);
       return;
     }

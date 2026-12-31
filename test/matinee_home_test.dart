@@ -402,6 +402,24 @@ void main() {
       await tearDownHome(tester);
     });
 
+    testWidgets('an address without https is read, typed or pasted', (
+      WidgetTester tester,
+    ) async {
+      await pumpHome(tester);
+      await tester.enterText(find.byType(TextField), 'example.com/watch/5');
+      await tester.testTextInput.receiveAction(TextInputAction.go);
+      await tester.pumpAndSettle();
+      expect(extractor.urls, <String>['https://example.com/watch/5']);
+
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      clipboardText = 'www.example.com/watch/6';
+      await tester.tap(find.text('Paste'));
+      await tester.pumpAndSettle();
+      expect(extractor.urls.last, 'https://www.example.com/watch/6');
+      await tearDownHome(tester);
+    });
+
     testWidgets('pasting text that starts with a link keeps only the link', (
       WidgetTester tester,
     ) async {
