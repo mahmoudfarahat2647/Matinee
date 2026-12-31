@@ -175,6 +175,20 @@ void main() {
   late _FakeSavedFiles savedFiles;
   late InProcessDownloadQueue queue;
 
+  setUp(() {
+    final TestWidgetsFlutterBinding binding =
+        TestWidgetsFlutterBinding.ensureInitialized();
+    binding.platformDispatcher.views.first.physicalSize = const Size(412, 915);
+    binding.platformDispatcher.views.first.devicePixelRatio = 1.0;
+  });
+
+  tearDown(() {
+    final TestWidgetsFlutterBinding binding =
+        TestWidgetsFlutterBinding.ensureInitialized();
+    binding.platformDispatcher.views.first.resetPhysicalSize();
+    binding.platformDispatcher.views.first.resetDevicePixelRatio();
+  });
+
   Future<void> pumpVideos(WidgetTester tester) async {
     InAppWebViewPlatform.instance = FakeWebViewPlatform();
     store = _FakeDownloadStore();

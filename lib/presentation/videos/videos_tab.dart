@@ -117,11 +117,13 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
       _justSavedId = controller.lastSavedJobId;
       _cancelThumbnailRetry();
       _lastQueueRevision = controller.queueRevision;
+      setState(() {});
       unawaited(_reloadAll(checkThumbnail: true));
       return;
     }
     if (queueChanged) {
       _lastQueueRevision = controller.queueRevision;
+      setState(() {});
       unawaited(_reloadUnfinished());
       return;
     }
