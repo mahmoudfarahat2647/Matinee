@@ -581,6 +581,32 @@ class OpeningScreenTest(unittest.TestCase):
             self.assertFalse(smoke.on_opening_screen())
 
 
+class OpenPickerTest(unittest.TestCase):
+    SHEET = [("Save", (0, 50, 40, 90), True)]
+
+    def open_from(self, *screen):
+        """Returns the button tapped on [screen] and what open_picker returns."""
+        with (
+            mock.patch.object(smoke, "nodes", side_effect=[list(screen), self.SHEET]),
+            mock.patch.object(smoke, "tap") as tap,
+            mock.patch.object(smoke.time, "sleep"),
+        ):
+            found = smoke.open_picker()
+        return (tap.call_args.args[0] if tap.called else None), found
+
+    def test_opens_the_list_of_this_build_and_of_v1_1_0(self):
+        for label in ("1 video", "3 videos", "Download video"):
+            button = (label, (248, 568, 304, 624), True)
+            self.assertEqual(self.open_from(button), (button, self.SHEET[0]), label)
+
+    def test_waits_while_the_button_is_hidden_or_missing(self):
+        for label in ("1 video", "Download video"):
+            hidden = (label, (0, 0, 0, 0), True)
+            self.assertEqual(self.open_from(hidden), (None, None), label)
+        page_text = ("How to Download video files", (0, 0, 10, 10), True)
+        self.assertEqual(self.open_from(page_text), (None, None))
+
+
 class PlayTest(unittest.TestCase):
     GALLERY = "com.android.gallery3d"
 
