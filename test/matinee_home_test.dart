@@ -285,6 +285,26 @@ void main() {
       expect(app.themeMode, ThemeMode.dark);
       await tester.pumpWidget(const SizedBox());
     });
+
+    testWidgets('choosing a theme in Settings applies it at once', (
+      WidgetTester tester,
+    ) async {
+      final _FakeSettingsStore settings = _FakeSettingsStore();
+      await pumpApp(tester, settings);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Light'));
+      await tester.pumpAndSettle();
+
+      expect(settings.theme, AppTheme.light);
+      final MaterialApp app = tester.widget<MaterialApp>(
+        find.byType(MaterialApp),
+      );
+      expect(app.themeMode, ThemeMode.light);
+      await tester.pumpWidget(const SizedBox());
+    });
   });
 
   group('Videos tab and lazy Browser', () {
@@ -559,15 +579,24 @@ void main() {
       await tearDownHome(tester);
     });
 
-    testWidgets('Settings button still opens engine-update sheet', (
+    testWidgets('Settings button opens the Settings screen', (
       WidgetTester tester,
     ) async {
       await pumpHome(tester);
 
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
-      expect(find.text('Downloader settings'), findsOneWidget);
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('Preferred quality'), findsOneWidget);
+      expect(find.text('Unfinished files'), findsOneWidget);
+      expect(find.text('Browser data'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('yt-dlp 2026.12.12'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       expect(find.text('yt-dlp 2026.12.12'), findsOneWidget);
+      expect(find.text('Check for updates'), findsOneWidget);
       await tearDownHome(tester);
     });
   });

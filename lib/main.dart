@@ -3,22 +3,28 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
+import 'package:downloader/domain/i_notification_settings.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_settings_store.dart';
+import 'package:downloader/domain/i_unfinished_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/infrastructure/downloads_database.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
+import 'package:downloader/infrastructure/notification_settings.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
 import 'package:downloader/infrastructure/sqflite_recent_sites.dart';
 import 'package:downloader/infrastructure/sqflite_settings_store.dart';
+import 'package:downloader/infrastructure/unfinished_files_cleanup.dart';
+import 'package:downloader/infrastructure/webview_browser_data.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
 import 'package:downloader/infrastructure/ytdlp_process.dart';
@@ -57,6 +63,9 @@ void main() {
     savedFiles: mediaStore,
     settingsStore: settingsStore,
     recentSites: recentSites,
+    unfinishedFiles: UnfinishedFilesCleanup(store: downloadStore),
+    browserData: WebViewBrowserData(recentSites: recentSites),
+    notificationSettings: const ChannelNotificationSettings(),
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
     mediaExtractor: YtDlpMediaExtractor(
       ChannelYtDlpProcess(),
@@ -76,6 +85,9 @@ class VideoDownloaderApp extends StatefulWidget {
     this.savedFiles,
     this.settingsStore,
     this.recentSites,
+    this.unfinishedFiles,
+    this.browserData,
+    this.notificationSettings,
     this.engineUpdater,
     this.mediaExtractor,
   });
@@ -88,6 +100,9 @@ class VideoDownloaderApp extends StatefulWidget {
   final ISavedFiles? savedFiles;
   final ISettingsStore? settingsStore;
   final IRecentSites? recentSites;
+  final IUnfinishedFiles? unfinishedFiles;
+  final IBrowserData? browserData;
+  final INotificationSettings? notificationSettings;
   final IEngineUpdater? engineUpdater;
   final IMediaExtractor? mediaExtractor;
 
@@ -125,12 +140,15 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
 
   Future<void> _loadTheme(ISettingsStore store) async {
     try {
-      final AppTheme theme = await store.getTheme();
-      final ThemeMode mode = MatineeTheme.themeModeFor(theme);
-      if (mounted && mode != _themeMode) {
-        setState(() => _themeMode = mode);
-      }
+      _applyTheme(await store.getTheme());
     } catch (_) {}
+  }
+
+  void _applyTheme(AppTheme theme) {
+    final ThemeMode mode = MatineeTheme.themeModeFor(theme);
+    if (mounted && mode != _themeMode) {
+      setState(() => _themeMode = mode);
+    }
   }
 
   @override
@@ -158,6 +176,10 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         downloadStore: widget.downloadStore,
         savedFiles: widget.savedFiles,
         settingsStore: widget.settingsStore,
+        unfinishedFiles: widget.unfinishedFiles,
+        browserData: widget.browserData,
+        notificationSettings: widget.notificationSettings,
+        onThemeChanged: _applyTheme,
         engineUpdater: widget.engineUpdater,
         mediaExtractor: widget.mediaExtractor,
       ),

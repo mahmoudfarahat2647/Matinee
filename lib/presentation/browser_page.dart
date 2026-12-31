@@ -5,14 +5,17 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/existing_download_check.dart';
+import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
+import 'package:downloader/domain/i_notification_settings.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_settings_store.dart';
+import 'package:downloader/domain/i_unfinished_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/preferred_quality.dart';
@@ -23,11 +26,11 @@ import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
+import 'package:downloader/presentation/settings/settings_screen.dart';
 import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
-import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
 import 'package:downloader/presentation/widgets/link_input_bar.dart';
 import 'package:downloader/presentation/widgets/link_notice_banner.dart';
 import 'package:downloader/presentation/widgets/matinee_top_bar.dart';
@@ -55,6 +58,10 @@ class BrowserPage extends StatefulWidget {
     this.savedFiles,
     this.settingsStore,
     this.engineUpdater,
+    this.unfinishedFiles,
+    this.browserData,
+    this.notificationSettings,
+    this.onThemeChanged,
     this.mediaExtractor,
     this.recentSites,
     this.readClipboard,
@@ -81,8 +88,20 @@ class BrowserPage extends StatefulWidget {
   /// Persists preferred quality and theme settings.
   final ISettingsStore? settingsStore;
 
-  /// Reports and updates yt-dlp; null hides the downloader settings.
+  /// Reports and updates yt-dlp.
   final IEngineUpdater? engineUpdater;
+
+  /// Measures and clears what failed downloads left behind.
+  final IUnfinishedFiles? unfinishedFiles;
+
+  /// Clears recent sites, cookies and stored site data.
+  final IBrowserData? browserData;
+
+  /// Reads and opens the phone's notification settings.
+  final INotificationSettings? notificationSettings;
+
+  /// Applies a newly chosen theme immediately.
+  final ValueChanged<AppTheme>? onThemeChanged;
 
   /// Reads the video behind a shared or pasted page link.
   ///
@@ -822,9 +841,24 @@ class _BrowserPageState extends State<BrowserPage> {
   // Build
   // ---------------------------------------------------------------------------
 
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsScreen(
+          settingsStore: widget.settingsStore,
+          engineUpdater: widget.engineUpdater,
+          unfinishedFiles: widget.unfinishedFiles,
+          browserData: widget.browserData,
+          notificationSettings: widget.notificationSettings,
+          onThemeChanged: widget.onThemeChanged,
+          onBrowserDataCleared: _browserCtrl.refreshRecentSites,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final IEngineUpdater? updater = widget.engineUpdater;
     final LinkNotice? notice = _linkNotice;
     final Widget? noticeBanner = notice == null
         ? null
@@ -855,14 +889,7 @@ class _BrowserPageState extends State<BrowserPage> {
               MatineeTopBar(
                 selectedIndex: _tabIndex,
                 onSelect: _selectTab,
-                onSettings: updater == null
-                    ? null
-                    : () => unawaited(
-                        DownloaderSettingsSheet.show(
-                          context,
-                          updater: updater,
-                        ),
-                      ),
+                onSettings: () => unawaited(_openSettings()),
               ),
               Expanded(
                 child: IndexedStack(

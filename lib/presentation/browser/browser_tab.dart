@@ -117,6 +117,11 @@ class BrowserTabController {
     _state?._followedFallbacks.clear();
   }
 
+  /// Reloads recent sites after browser data was cleared elsewhere.
+  void refreshRecentSites() {
+    unawaited(_state?._loadRecentSites());
+  }
+
   /// Stops whatever plays in the WebView without closing the page, until
   /// [resume] is called.
   void pauseMedia() {

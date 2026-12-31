@@ -1830,11 +1830,19 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     tap(wait_for("Browser tab is shown again", lambda: on_screen("Browser")))
     check_leaving_browser_stops_media(folder)
 
-    # Proves that Python and yt-dlp really run on Android.
+    # Proves that Python and yt-dlp really run on Android, and that Settings
+    # shows this version's settings.
     tap(wait_for("Settings button is shown", lambda: on_screen("Settings")))
     wait_for(
+        "the Settings screen shows the 1.2 settings",
+        lambda: on_screen("Preferred quality") and on_screen("Theme"),
+    )
+    assert not on_screen("Downloads at once"), "a later version setting is shown"
+    assert not on_screen("Wi-Fi only"), "a later version setting is shown"
+    assert not on_screen("Playback speed"), "a later version setting is shown"
+    wait_for(
         "yt-dlp runs on the device",
-        lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
+        lambda: on_screen(f"yt-dlp {YTDLP_VERSION}") or scroll_down(),
     )
     adb("shell", "input keyevent KEYCODE_BACK")
 
