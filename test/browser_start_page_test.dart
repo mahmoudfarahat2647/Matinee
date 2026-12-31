@@ -618,7 +618,7 @@ void main() {
       share.ctrl.add('https://slow.example/watch');
       await tester.pump();
       await tester.pump();
-      expect(find.text('Getting video details…'), findsOneWidget);
+      expect(find.text('Reading the link…'), findsOneWidget);
 
       await tester.tap(find.text('Browser'));
       await tester.pump(const Duration(seconds: 1));
@@ -627,7 +627,7 @@ void main() {
       await tester.tap(find.text('Site'));
       await tester.pumpAndSettle();
       expect(platform.loadedUrls, <String>['https://site.example/']);
-      expect(find.text('Getting video details…'), findsNothing);
+      expect(find.text('Reading the link…'), findsNothing);
       expect(extractor.cancelled, isTrue);
       await tearDownApp(tester);
     });

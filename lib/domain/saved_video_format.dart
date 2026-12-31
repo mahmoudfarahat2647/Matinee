@@ -53,7 +53,7 @@ class SavedVideoFormat {
   static bool _isSoundOnly(DownloadRecord record) => switch (record.job) {
     MediaDownloadJob(:final MediaOptionKind kind) =>
       kind == MediaOptionKind.audio,
-    DirectDownloadJob() => false,
+    DirectDownloadJob() || null => false,
   };
 
   /// Formats [durationMs] as `m:ss` or `h:mm:ss`, or null when unavailable.

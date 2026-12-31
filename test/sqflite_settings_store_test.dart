@@ -189,10 +189,22 @@ Future<Map<String, Object?>> _readSchema(String dbPath) async {
       columns[name] = await db.rawQuery('PRAGMA table_info($name)');
     }
   }
+  // SQLite quotes the identifier after ALTER TABLE ... RENAME TO.
+  final List<Map<String, Object?>> normalizedObjects = objects
+      .map(
+        (Map<String, Object?> obj) => <String, Object?>{
+          ...obj,
+          'sql': (obj['sql'] as String?)?.replaceFirst(
+            'CREATE TABLE "downloads"',
+            'CREATE TABLE downloads',
+          ),
+        },
+      )
+      .toList();
   await db.close();
   return <String, Object?>{
     'version': version.single.values.single,
-    'objects': objects,
+    'objects': normalizedObjects,
     'columns': columns,
   };
 }
@@ -349,8 +361,8 @@ void main() {
 
     final Map<String, Object?> freshSchema = await _readSchema(freshPath);
     final Map<String, Object?> upgradedSchema = await _readSchema(upgradedPath);
-    expect(freshSchema['version'], 3);
-    expect(upgradedSchema['version'], 3);
+    expect(freshSchema['version'], 4);
+    expect(upgradedSchema['version'], 4);
     expect(upgradedSchema, equals(freshSchema));
   });
 
@@ -433,7 +445,7 @@ void main() {
 
     expect(factory.options, hasLength(2));
     for (final OpenDatabaseOptions opts in factory.options) {
-      expect(opts.version, 3);
+      expect(opts.version, 4);
       expect(opts.singleInstance, isTrue);
       // rollbackActiveTransactionOnOpen lives on SqfliteOpenDatabaseOptions
       // (sqflite_common/src/open_options.dart).

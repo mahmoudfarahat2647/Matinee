@@ -100,8 +100,7 @@ class DioDownloadService implements IFileDownloader {
       await _deleteQuietly(tempPath);
       if (e.type == DioExceptionType.cancel) {
         onError('Download cancelled');
-      } else if (e.type == DioExceptionType.connectionTimeout ||
-          e.type == DioExceptionType.receiveTimeout) {
+      } else if (isConnectionLost(e)) {
         onError('Download failed — the connection was lost');
       } else {
         final int? statusCode = e.response?.statusCode;

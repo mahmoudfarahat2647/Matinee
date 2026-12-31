@@ -98,6 +98,39 @@ class SqfliteDownloadStore implements IDownloadStore {
   }
 
   @override
+  Future<bool> addReading({
+    required String id,
+    required String pageUrl,
+    required String title,
+  }) async {
+    final Database db = await _database.open();
+    // No transaction: the screen owns reading rows and can close at any moment.
+    final List<Map<String, Object?>> maxRows =
+        await DownloadsDatabase.withBusyRetry(
+          () => db.rawQuery(
+            'SELECT COALESCE(MAX(position), 0) AS max_pos FROM $_table',
+          ),
+        );
+    final int nextPos = (maxRows.single['max_pos'] as int? ?? 0) + 1;
+    final int inserted = await DownloadsDatabase.withBusyRetry(
+      () => db.insert(
+        _table,
+        <String, Object?>{
+          'id': id,
+          'state': DownloadState.reading.name,
+          'position': nextPos,
+          'page_url': pageUrl,
+          'title': title,
+          'failure_unseen': 0,
+          'use_mobile_data_once': 0,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      ),
+    );
+    return inserted > 0;
+  }
+
+  @override
   Future<DownloadRecord?> get(String jobId) async {
     final Database db = await _database.open();
     final List<Map<String, Object?>> rows = await DownloadsDatabase.withBusyRetry(
@@ -159,9 +192,17 @@ class SqfliteDownloadStore implements IDownloadStore {
     int? finishedAtMs,
   }) async {
     final Database db = await _database.open();
+    final bool clearingFailure =
+        from == DownloadState.failed &&
+        (to == DownloadState.reading || to == DownloadState.waiting);
     final Map<String, Object?> values = <String, Object?>{
       'state': to.name,
       'progress': ?progress,
+      if (clearingFailure) ...<String, Object?>{
+        'failure_reason': null,
+        'failure_unseen': 0,
+        'finished_at_ms': null,
+      },
       'failure_reason': ?failureReason,
       if (failureUnseen != null) 'failure_unseen': failureUnseen ? 1 : 0,
       'thumbnail_path': ?thumbnailPath,
@@ -252,9 +293,11 @@ class SqfliteDownloadStore implements IDownloadStore {
     thumbnailPath: row['thumbnail_path'] as String?,
     durationMs: row['duration_ms'] as int?,
     qualityLabel: row['quality_label'] as String?,
-    job: DownloadJob.fromJson(
-      jsonDecode(row['job_json']! as String) as Map<String, dynamic>,
-    ),
+    job: row['job_json'] == null
+        ? null
+        : DownloadJob.fromJson(
+            jsonDecode(row['job_json']! as String) as Map<String, dynamic>,
+          ),
     progress: (row['progress'] as num?)?.toDouble(),
     failureReason: row['failure_reason'] as String?,
     failureUnseen: (row['failure_unseen'] as int? ?? 0) != 0,

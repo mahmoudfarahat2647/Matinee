@@ -34,6 +34,13 @@ class _FakeDownloadStore implements IDownloadStore {
   }) async => true;
 
   @override
+  Future<bool> addReading({
+    required String id,
+    required String pageUrl,
+    required String title,
+  }) async => true;
+
+  @override
   Future<bool> deleteIfState({
     required String jobId,
     required DownloadState expectedState,

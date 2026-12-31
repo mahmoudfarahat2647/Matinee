@@ -55,6 +55,12 @@ void main() {
         MediaFailure.engineOutdated,
     'ERROR: unable to download video data: HTTP Error 403: Forbidden':
         MediaFailure.engineOutdated,
+    // From yt_dlp/YoutubeDL.py:3625 and yt_dlp/networking/exceptions.py:63.
+    'ERROR: unable to download video data: HTTP Error 429: Too Many Requests':
+        MediaFailure.rateLimited,
+    // From yt_dlp/extractor/youtube/_video.py:4240.
+    'ERROR: [youtube] a: The current session has been rate-limited by YouTube for up to an hour.':
+        MediaFailure.rateLimited,
     'ERROR: something else': MediaFailure.unknown,
     '': MediaFailure.unknown,
     // Not every failure gets as far as an ERROR line.

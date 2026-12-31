@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_snapshot.dart';
+import 'package:downloader/domain/link_failure_display.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
 import 'package:flutter/material.dart';
@@ -284,6 +285,222 @@ class WaitingDownloadsSection extends StatelessWidget {
                   ],
                 ),
               ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Card shown on Home while a shared or pasted link is being read.
+class ReadingLinkCard extends StatelessWidget {
+  /// Creates a reading-link card for [url].
+  const ReadingLinkCard({
+    super.key,
+    required this.url,
+    required this.onCancel,
+  });
+
+  /// Address of the link being read.
+  final String url;
+
+  /// Called when the user taps Cancel.
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme texts = Theme.of(context).textTheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        borderRadius: BorderRadius.circular(MatineeTheme.cardRadius),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 14),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.link_rounded, color: colors.primary, size: 22),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Text(
+                      url,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: texts.titleSmall?.copyWith(
+                        color: colors.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Reading the link…',
+                      style: texts.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.close_rounded),
+                tooltip: 'Cancel',
+                color: colors.onSurfaceVariant,
+                onPressed: onCancel,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                minHeight: 4,
+                backgroundColor: colors.outlineVariant,
+                color: colors.primary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Card shown on Home for a failed link or a failed download.
+///
+/// Displays the link or video title without an image, the approved reason
+/// sentence, its matching action button (when any), and a remove `✕` button.
+class FailedCard extends StatelessWidget {
+  /// Creates a failed card for [record].
+  const FailedCard({
+    super.key,
+    required this.record,
+    required this.onAction,
+    required this.onRemove,
+    this.statusMessage,
+    this.isBusy = false,
+  });
+
+  /// Failed link (`job == null`) or failed download row.
+  final DownloadRecord record;
+
+  /// Called when the user taps the card's primary action button.
+  final ValueChanged<FailureCardButton> onAction;
+
+  /// Called when the user taps the `✕` remove button.
+  final VoidCallback onRemove;
+
+  /// Optional status text shown while updating the video engine or after it.
+  final String? statusMessage;
+
+  /// Whether an engine update is actively running or waiting for a download.
+  final bool isBusy;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme texts = Theme.of(context).textTheme;
+    final FailureCardDisplay display = FailureCardDisplay.forRecord(record);
+    final String? label = display.buttonLabel;
+    final bool isLink = record.job == null;
+    final String subtitle = statusMessage ?? display.message;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        borderRadius: BorderRadius.circular(MatineeTheme.cardRadius),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: isBusy
+                    ? SizedBox.square(
+                        dimension: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: colors.primary,
+                        ),
+                      )
+                    : Icon(
+                        Icons.error_outline_rounded,
+                        color: colors.error,
+                        size: 22,
+                      ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    isLink
+                        ? Text(
+                            record.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: texts.titleSmall?.copyWith(
+                              color: colors.onSurface,
+                            ),
+                          )
+                        : VideoTitleText(
+                            record.title,
+                            maxLines: 1,
+                            style: texts.titleSmall?.copyWith(
+                              color: colors.onSurface,
+                            ),
+                          ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: texts.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.close_rounded),
+                tooltip: 'Remove',
+                color: colors.onSurfaceVariant,
+                onPressed: onRemove,
+              ),
+            ],
+          ),
+          if (label != null && !isBusy) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(76, MatineeTheme.minTapTarget),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+                onPressed: () => onAction(display.button),
+                child: Text(label),
+              ),
+            ),
+          ],
         ],
       ),
     );
