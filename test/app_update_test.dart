@@ -119,6 +119,35 @@ void main() {
     });
   });
 
+  group('AppUpdateInfo.fromJson', () {
+    const AppUpdateInfo info = AppUpdateInfo(
+      version: '1.3.0',
+      downloadUrl: 'https://example.com/x64.apk',
+      sizeBytes: 300,
+      sha256: validSha,
+    );
+
+    test('restores what toJson wrote', () {
+      expect(AppUpdateInfo.fromJson(info.toJson()), equals(info));
+    });
+
+    test('is null for anything damaged', () {
+      expect(AppUpdateInfo.fromJson(null), isNull);
+      expect(AppUpdateInfo.fromJson('1.3.0'), isNull);
+      for (final String key in info.toJson().keys) {
+        expect(
+          AppUpdateInfo.fromJson(info.toJson()..remove(key)),
+          isNull,
+          reason: 'without $key',
+        );
+      }
+      expect(
+        AppUpdateInfo.fromJson(info.toJson()..['version'] = 'latest'),
+        isNull,
+      );
+    });
+  });
+
   group('isAppUpdateCheckDue', () {
     const int dayMs = 24 * 60 * 60 * 1000;
 

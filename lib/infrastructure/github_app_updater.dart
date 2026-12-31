@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -164,10 +163,7 @@ class GitHubAppUpdater implements IAppUpdater {
       throw const FormatException('Unexpected app release version');
     }
 
-    if (compareAppVersions(tag, installed.versionName) <= 0) {
-      unawaited(cleanUpOldApks());
-      return null;
-    }
+    if (compareAppVersions(tag, installed.versionName) <= 0) return null;
 
     final List<Object?> rawAssets =
         (data?['assets'] as List<Object?>?) ?? const <Object?>[];

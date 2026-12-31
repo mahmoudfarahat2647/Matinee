@@ -160,8 +160,12 @@ jobs:
             build_number=1
           fi
           next_build=$((build_number + 1))
+          # Newer by name too, or the app would not offer it as an update.
+          next_name=$(sed -nE 's/^version: *([0-9]+\.[0-9]+)\.([0-9]+).*/\1 \2/p' pubspec.yaml | awk '{print $1 "." $2 + 1}')
+          test -n "$next_name"
           echo "next_build=$next_build" >> "$GITHUB_OUTPUT"
-          echo "Saved release APKs; update test APK will use build number $next_build (was $build_number)."
+          echo "next_name=$next_name" >> "$GITHUB_OUTPUT"
+          echo "Saved release APKs; update test APK will be $next_name with build number $next_build (was $build_number)."
       - name: Build newer x86_64 APK for update test (signed)
         if: steps.signing.outputs.enabled == 'true'
         env:
@@ -170,16 +174,18 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           NEXT_BUILD: ${{ steps.first_build.outputs.next_build }}
+          NEXT_NAME: ${{ steps.first_build.outputs.next_name }}
         run: |
-          flutter build apk --release --split-per-abi --target-platform android-x64 --build-number="$NEXT_BUILD" --no-pub
+          flutter build apk --release --split-per-abi --target-platform android-x64 --build-name="$NEXT_NAME" --build-number="$NEXT_BUILD" --no-pub
           mkdir -p update-apk
           mv build/app/outputs/flutter-apk/app-x86_64-release.apk update-apk/app-x86_64-update-test.apk
       - name: Build newer x86_64 APK for update test (debug key)
         if: steps.signing.outputs.enabled != 'true'
         env:
           NEXT_BUILD: ${{ steps.first_build.outputs.next_build }}
+          NEXT_NAME: ${{ steps.first_build.outputs.next_name }}
         run: |
-          flutter build apk --release --split-per-abi --target-platform android-x64 --build-number="$NEXT_BUILD" --no-pub
+          flutter build apk --release --split-per-abi --target-platform android-x64 --build-name="$NEXT_NAME" --build-number="$NEXT_BUILD" --no-pub
           mkdir -p update-apk
           mv build/app/outputs/flutter-apk/app-x86_64-release.apk update-apk/app-x86_64-update-test.apk
       - name: Remove temporary keystore copy

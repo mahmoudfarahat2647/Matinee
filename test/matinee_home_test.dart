@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
@@ -36,6 +37,7 @@ class _FakeSettingsStore implements ISettingsStore {
   final Completer<void>? gate;
   PreferredQuality quality = PreferredQuality.ask;
   int? lastAppUpdateCheckMs;
+  AppUpdateInfo? foundAppUpdate;
   String? hiddenAppVersion;
 
   @override
@@ -60,6 +62,13 @@ class _FakeSettingsStore implements ISettingsStore {
   @override
   Future<void> setLastAppUpdateCheckMs(int timestampMs) async =>
       lastAppUpdateCheckMs = timestampMs;
+
+  @override
+  Future<AppUpdateInfo?> getFoundAppUpdate() async => foundAppUpdate;
+
+  @override
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release) async =>
+      foundAppUpdate = release;
 
   @override
   Future<String?> getHiddenAppVersion() async => hiddenAppVersion;

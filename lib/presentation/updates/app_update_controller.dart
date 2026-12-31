@@ -10,9 +10,6 @@ enum AppUpdateState {
   /// No check has finished in this session yet.
   idle,
 
-  /// Currently asking the release endpoint.
-  checking,
-
   /// Installed version matches or exceeds the latest release.
   upToDate,
 
@@ -24,9 +21,6 @@ enum AppUpdateState {
 
   /// A verified APK is stored locally and ready to install.
   downloaded,
-
-  /// Checking or downloading failed (only surfaced when user-initiated).
-  failed,
 }
 
 /// Coordinates daily silent checks, manual checks, APK downloads, dismissal,
@@ -57,7 +51,14 @@ class AppUpdateController extends ChangeNotifier {
   String? _hiddenVersion;
   String? _installedVersion;
   bool _waitingForInstallPermission = false;
+  bool _installing = false;
   bool _disposed = false;
+
+  /// What earlier runs of the app stored; read once.
+  Future<void>? _restored;
+
+  /// The check that is running, which a second one joins.
+  Future<bool>? _running;
 
   /// Current state of the app update flow.
   AppUpdateState get state => _state;
@@ -78,108 +79,104 @@ class AppUpdateController extends ChangeNotifier {
   bool get showHomeBanner {
     final AppUpdateInfo? release = _availableRelease;
     if (release == null) return false;
-    final bool active =
-        _state == AppUpdateState.available ||
-        _state == AppUpdateState.downloading ||
-        _state == AppUpdateState.downloaded;
-    if (!active) return false;
-    if (_state == AppUpdateState.downloading) {
-      return true;
-    }
     return !isAppVersionHidden(release.version, _hiddenVersion);
   }
 
-  /// Runs the silent once-a-day check when due.
+  /// Shows the version found earlier, and looks for a newer one once a day.
   ///
-  /// Never throws and never surfaces errors to the user.
+  /// Never throws and never surfaces errors to the user. A check that failed
+  /// does not count, so the next opening tries again.
   Future<void> checkDailyIfDue() async {
     final IAppUpdater? currentUpdater = updater;
     if (currentUpdater == null || _disposed) return;
-    if (_state == AppUpdateState.checking ||
-        _state == AppUpdateState.downloading ||
-        _state == AppUpdateState.downloaded) {
-      return;
-    }
+    await (_restored ??= _restore(currentUpdater));
+    if (_disposed || _state == AppUpdateState.downloading) return;
 
     int? lastCheckMs;
     try {
       lastCheckMs = await settingsStore?.getLastAppUpdateCheckMs();
     } catch (_) {}
-    try {
-      _hiddenVersion = await settingsStore?.getHiddenAppVersion();
-    } catch (_) {}
-
-    final int now = _nowMs();
-    if (!isAppUpdateCheckDue(lastCheckMs, nowMs: now)) return;
-
-    try {
-      await settingsStore?.setLastAppUpdateCheckMs(now);
-    } catch (_) {}
-
-    try {
-      final AppUpdateInfo? latest = await currentUpdater.checkLatest();
-      if (_disposed) return;
-      if (latest == null) {
-        _availableRelease = null;
-        _state = AppUpdateState.upToDate;
-        _notify();
-        return;
-      }
-      final bool alreadyDownloaded = await currentUpdater.hasDownloadedApk(
-        latest,
-      );
-      if (_disposed) return;
-      _availableRelease = latest;
-      _state = alreadyDownloaded
-          ? AppUpdateState.downloaded
-          : AppUpdateState.available;
-      _notify();
-    } catch (_) {
-      // Daily background checks must stay completely silent on failure.
-    }
+    if (_disposed || !isAppUpdateCheckDue(lastCheckMs, nowMs: _nowMs())) return;
+    await _check(currentUpdater);
   }
 
   /// Runs a user-requested check (from Settings).
   ///
   /// Returns `true` when the check succeeded (up to date, available, or
-  /// downloaded), and `false` when it failed.
+  /// downloaded), and `false` when it failed. A failure keeps what was already
+  /// found or downloaded.
   Future<bool> checkNow() async {
     final IAppUpdater? currentUpdater = updater;
     if (currentUpdater == null || _disposed) return true;
     if (_state == AppUpdateState.downloading) return true;
+    await (_restored ??= _restore(currentUpdater));
+    if (_disposed) return false;
+    return _check(currentUpdater);
+  }
 
-    _state = AppUpdateState.checking;
-    _notify();
-
+  /// Offers what the last check found, unless it has been installed since.
+  ///
+  /// Also deletes what is no longer needed: the APK that was installed, older
+  /// ones, and what a download left when the app was closed.
+  Future<void> _restore(IAppUpdater currentUpdater) async {
     try {
-      await settingsStore?.setLastAppUpdateCheckMs(_nowMs());
+      _hiddenVersion ??= await settingsStore?.getHiddenAppVersion();
     } catch (_) {}
-
     try {
-      final AppUpdateInfo? latest = await currentUpdater.checkLatest();
-      if (_disposed) return false;
-      if (latest == null) {
-        _availableRelease = null;
-        _state = AppUpdateState.upToDate;
-        _notify();
-        return true;
-      }
-      final bool alreadyDownloaded = await currentUpdater.hasDownloadedApk(
-        latest,
+      final AppUpdateInfo? found = await settingsStore?.getFoundAppUpdate();
+      final bool isNewer =
+          found != null &&
+          compareAppVersions(
+                found.version,
+                await currentUpdater.installedVersion(),
+              ) >
+              0;
+      await currentUpdater.cleanUpOldApks(
+        keepVersion: isNewer ? found.version : null,
       );
+      if (isNewer) await _offer(currentUpdater, found);
+    } catch (_) {}
+  }
+
+  Future<bool> _check(IAppUpdater currentUpdater) => _running ??=
+      _askForLatest(currentUpdater).whenComplete(() => _running = null);
+
+  Future<bool> _askForLatest(IAppUpdater currentUpdater) async {
+    final AppUpdateInfo? latest;
+    try {
+      latest = await currentUpdater.checkLatest();
       if (_disposed) return false;
-      _availableRelease = latest;
-      _state = alreadyDownloaded
-          ? AppUpdateState.downloaded
-          : AppUpdateState.available;
-      _notify();
-      return true;
+      // A download that started meanwhile goes on with its own version.
+      if (_state != AppUpdateState.downloading) {
+        if (latest == null) {
+          _availableRelease = null;
+          _state = AppUpdateState.upToDate;
+          _notify();
+          await currentUpdater.cleanUpOldApks();
+        } else {
+          await _offer(currentUpdater, latest);
+        }
+      }
     } catch (_) {
-      if (_disposed) return false;
-      _state = AppUpdateState.failed;
-      _notify();
       return false;
     }
+    try {
+      await settingsStore?.setFoundAppUpdate(latest);
+      await settingsStore?.setLastAppUpdateCheckMs(_nowMs());
+    } catch (_) {}
+    return true;
+  }
+
+  Future<void> _offer(IAppUpdater currentUpdater, AppUpdateInfo release) async {
+    final bool alreadyDownloaded = await currentUpdater.hasDownloadedApk(
+      release,
+    );
+    if (_disposed || _state == AppUpdateState.downloading) return;
+    _availableRelease = release;
+    _state = alreadyDownloaded
+        ? AppUpdateState.downloaded
+        : AppUpdateState.available;
+    _notify();
   }
 
   /// Downloads and verifies [availableRelease].
@@ -223,13 +220,18 @@ class AppUpdateController extends ChangeNotifier {
     final IAppUpdater? currentUpdater = updater;
     final AppUpdateInfo? release = _availableRelease;
     if (currentUpdater == null || release == null || _disposed) return;
+    // Android checks the whole file first, long enough for a second tap.
+    if (_installing) return;
+    _installing = true;
 
     final AppInstallResult result;
     try {
       result = await currentUpdater.install(release);
     } catch (_) {
-      onMessage?.call('Couldn’t open this file.');
+      if (!_disposed) onMessage?.call('Couldn’t open this file.');
       return;
+    } finally {
+      _installing = false;
     }
     if (_disposed) return;
 

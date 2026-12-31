@@ -28,7 +28,6 @@ import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
 import 'package:downloader/presentation/settings/settings_screen.dart';
-import 'package:downloader/presentation/updates/app_update_banner.dart';
 import 'package:downloader/presentation/updates/app_update_controller.dart';
 import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
@@ -220,6 +219,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_appUpdate.onResumed());
+      unawaited(_appUpdate.checkDailyIfDue());
     }
   }
 
@@ -940,7 +940,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                   children: <Widget>[
                     VideosTab(
                       noticeBanner: _tabIndex == 0 ? noticeBanner : null,
-                      updateBanner: AppUpdateBanner(controller: _appUpdate),
+                      appUpdate: _appUpdate,
                       downloads: _downloads,
                       linkCards: _linkCards,
                       store: widget.downloadStore,

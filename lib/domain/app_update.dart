@@ -46,6 +46,26 @@ class AppUpdateInfo {
     required this.sha256,
   });
 
+  /// Restores what [toJson] wrote, or returns `null` when it is damaged.
+  static AppUpdateInfo? fromJson(Object? json) {
+    if (json is! Map<String, Object?>) return null;
+    final Object? version = json['version'];
+    final Object? url = json['downloadUrl'];
+    final Object? size = json['sizeBytes'];
+    final Object? digest = json['sha256'];
+    if (version is! String || !isValidAppVersion(version)) return null;
+    if (url is! String || url.isEmpty) return null;
+    if (size is! int || size <= 0) return null;
+    final String? sha256 = digest is String ? parseReleaseSha256(digest) : null;
+    if (sha256 == null) return null;
+    return AppUpdateInfo(
+      version: normalizeAppVersion(version),
+      downloadUrl: url,
+      sizeBytes: size,
+      sha256: sha256,
+    );
+  }
+
   /// Normalized version string without a leading `v`, such as `1.2.0`.
   final String version;
 
@@ -57,6 +77,14 @@ class AppUpdateInfo {
 
   /// Expected lowercase 64-character hex SHA-256 digest of the APK.
   final String sha256;
+
+  /// Returns a JSON form for [fromJson].
+  Map<String, Object?> toJson() => <String, Object?>{
+    'version': version,
+    'downloadUrl': downloadUrl,
+    'sizeBytes': sizeBytes,
+    'sha256': sha256,
+  };
 
   @override
   bool operator ==(Object other) =>

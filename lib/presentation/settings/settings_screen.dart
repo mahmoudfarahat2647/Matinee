@@ -111,10 +111,7 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(_loadNotifications());
-      unawaited(widget.appUpdate?.onResumed());
-    }
+    if (state == AppLifecycleState.resumed) unawaited(_loadNotifications());
   }
 
   Future<void> _loadSettings() async {
@@ -207,11 +204,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       engineResult = message;
     }
 
-    final bool hasNewApp =
-        appUpdate != null &&
-        (appUpdate.state == AppUpdateState.available ||
-            appUpdate.state == AppUpdateState.downloading ||
-            appUpdate.state == AppUpdateState.downloaded);
+    final bool hasNewApp = appUpdate?.availableRelease != null;
 
     if (!appOk || !engineOk) {
       setState(() {
@@ -536,12 +529,29 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   Widget _buildUpdatesSection(TextTheme text, IEngineUpdater? updater) {
     final AppUpdateController? appUpdate = widget.appUpdate;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+      child: appUpdate == null
+          ? _buildUpdates(text, updater, null)
+          : ListenableBuilder(
+              listenable: appUpdate,
+              builder: (BuildContext context, Widget? _) =>
+                  _buildUpdates(text, updater, appUpdate),
+            ),
+    );
+  }
+
+  Widget _buildUpdates(
+    TextTheme text,
+    IEngineUpdater? updater,
+    AppUpdateController? appUpdate,
+  ) {
     final String versionText = _version != null
         ? 'yt-dlp $_version'
         : (_versionFailed
               ? 'yt-dlp is not available on this device'
               : 'yt-dlp …');
-    final Widget content = Column(
+    return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         if (appUpdate != null) ...<Widget>[
@@ -595,16 +605,6 @@ class _SettingsScreenState extends State<SettingsScreen>
       ],
     );
 
-    final Widget body = appUpdate == null
-        ? content
-        : ListenableBuilder(
-            listenable: appUpdate,
-            builder: (BuildContext context, Widget? _) => content,
-          );
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-      child: body,
-    );
   }
 
   Widget _buildAppUpdateStatus(TextTheme text, AppUpdateController appUpdate) {
@@ -678,9 +678,7 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
         );
       case AppUpdateState.idle:
-      case AppUpdateState.checking:
       case AppUpdateState.upToDate:
-      case AppUpdateState.failed:
         return const SizedBox.shrink();
     }
   }

@@ -25,6 +25,7 @@ class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality quality = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
   int? lastAppUpdateCheckMs;
+  AppUpdateInfo? foundAppUpdate;
   String? hiddenAppVersion;
 
   @override
@@ -46,6 +47,13 @@ class _MemorySettingsStore implements ISettingsStore {
   @override
   Future<void> setLastAppUpdateCheckMs(int timestampMs) async =>
       lastAppUpdateCheckMs = timestampMs;
+
+  @override
+  Future<AppUpdateInfo?> getFoundAppUpdate() async => foundAppUpdate;
+
+  @override
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release) async =>
+      foundAppUpdate = release;
 
   @override
   Future<String?> getHiddenAppVersion() async => hiddenAppVersion;

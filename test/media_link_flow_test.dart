@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
@@ -102,6 +103,7 @@ class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality preferred = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
   int? lastAppUpdateCheckMs;
+  AppUpdateInfo? foundAppUpdate;
   String? hiddenAppVersion;
 
   /// Holds [getPreferredQuality] open until completed, when set.
@@ -138,6 +140,13 @@ class _MemorySettingsStore implements ISettingsStore {
   Future<void> setLastAppUpdateCheckMs(int timestampMs) async {
     lastAppUpdateCheckMs = timestampMs;
   }
+
+  @override
+  Future<AppUpdateInfo?> getFoundAppUpdate() async => foundAppUpdate;
+
+  @override
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release) async =>
+      foundAppUpdate = release;
 
   @override
   Future<String?> getHiddenAppVersion() async => hiddenAppVersion;

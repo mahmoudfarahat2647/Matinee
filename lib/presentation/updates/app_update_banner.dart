@@ -17,10 +17,14 @@ class AppUpdateBanner extends StatelessWidget {
   const AppUpdateBanner({
     super.key,
     required this.controller,
+    this.padding = EdgeInsets.zero,
   });
 
   /// Controller driving the update state and actions.
   final AppUpdateController controller;
+
+  /// Space around the line, which is there only while the line is.
+  final EdgeInsets padding;
 
   @override
   Widget build(BuildContext context) {
@@ -43,7 +47,7 @@ class AppUpdateBanner extends StatelessWidget {
         };
 
         return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          padding: padding,
           child: Container(
             key: const Key('app-update-banner'),
             decoration: BoxDecoration(
