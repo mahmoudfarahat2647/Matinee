@@ -403,6 +403,57 @@ class VideoUrlMatcher {
     return null;
   }
 
+  /// Resolves text typed in the Browser address box into a loadable HTTPS URL.
+  ///
+  /// Returns null for blank input. An `http://` address is upgraded to
+  /// `https://`, a bare domain (`youtube.com/watch`) gets `https://`, and
+  /// anything else (such as search words) is searched on Google.
+  static String? browserDestinationFromInput(String text) {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty) return null;
+    final List<String> words = trimmed.split(RegExp(r'\s+'));
+    if (words.length == 1) {
+      final String lower = trimmed.toLowerCase();
+      if (lower.startsWith('https://') && isPageUrl(trimmed)) return trimmed;
+      if (lower.startsWith('http://') && isPageUrl(trimmed)) {
+        return 'https://${trimmed.substring('http://'.length)}';
+      }
+      final RegExpMatch? match = _bareAddressRe.firstMatch(trimmed);
+      if (match != null) {
+        final String host = match.group(1)!.toLowerCase();
+        if (!_fileEndings.contains(host.split('.').last)) {
+          return 'https://$trimmed';
+        }
+      }
+    }
+    return 'https://www.google.com/search?q=${Uri.encodeQueryComponent(trimmed)}';
+  }
+
+  /// Returns true when [url] is a Google search results page.
+  static bool isGoogleSearchUrl(String url) {
+    try {
+      final Uri uri = Uri.parse(url.trim());
+      final String host = uri.host.toLowerCase();
+      return (host == 'google.com' || host == 'www.google.com') &&
+          uri.path == '/search';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Returns the normalized site host for [url] (lowercase, without leading
+  /// `www.`), or null when [url] is not an `http`/`https` page URL.
+  static String? siteHostFromUrl(String url) {
+    if (!isPageUrl(url)) return null;
+    try {
+      final String host = Uri.parse(url.trim()).host.toLowerCase();
+      return host.startsWith('www.') ? host.substring(4) : host;
+    } catch (_) {
+      return null;
+    }
+  }
+
+
   static String _stripTrailingPunct(String url) {
     var end = url.length;
     while (end > 0 && '.,;:!?)]}>\'"'.contains(url[end - 1])) {

@@ -512,4 +512,65 @@ void main() {
       );
     });
   });
+
+  group('browserDestinationFromInput and recent site helpers', () {
+    test('returns null for blank input', () {
+      expect(VideoUrlMatcher.browserDestinationFromInput('   '), isNull);
+    });
+
+    test('keeps https URLs and upgrades http URLs', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('https://example.com/v'),
+        'https://example.com/v',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('http://example.com/v'),
+        'https://example.com/v',
+      );
+    });
+
+    test('adds https to bare addresses', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('youtube.com/watch?v=1'),
+        'https://youtube.com/watch?v=1',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('example.org'),
+        'https://example.org',
+      );
+    });
+
+    test('searches Google for words that are not addresses', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('cats'),
+        'https://www.google.com/search?q=cats',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('funny cat videos'),
+        'https://www.google.com/search?q=funny+cat+videos',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('clip.mp4'),
+        'https://www.google.com/search?q=clip.mp4',
+      );
+    });
+
+    test('normalizes site hosts and detects Google search URLs', () {
+      expect(
+        VideoUrlMatcher.siteHostFromUrl('https://WWW.Example.com/watch/1'),
+        'example.com',
+      );
+      expect(VideoUrlMatcher.siteHostFromUrl('about:blank'), isNull);
+      expect(
+        VideoUrlMatcher.isGoogleSearchUrl(
+          'https://www.google.com/search?q=cats',
+        ),
+        isTrue,
+      );
+      expect(
+        VideoUrlMatcher.isGoogleSearchUrl('https://www.google.com/'),
+        isFalse,
+      );
+    });
+  });
 }

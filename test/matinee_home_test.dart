@@ -541,7 +541,7 @@ void main() {
       await nav.maybePop();
       await tester.pumpAndSettle();
       expect(platform.goBackCalls, 1);
-      expect(find.text('Enter URL…'), findsOneWidget);
+      expect(find.text('Search or type an address'), findsOneWidget);
 
       await nav.maybePop();
       await tester.pumpAndSettle();

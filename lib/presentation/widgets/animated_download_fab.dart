@@ -65,16 +65,16 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
 
   @override
   Widget build(BuildContext context) {
+    final String label = widget.count == 1
+        ? '1 video'
+        : '${widget.count} videos';
     return ScaleTransition(
       scale: _scale,
-      child: Badge(
-        label: Text('${widget.count}'),
-        isLabelVisible: widget.count > 1,
-        child: FloatingActionButton(
-          onPressed: widget.onPressed,
-          tooltip: 'Download video',
-          child: const Icon(Icons.download),
-        ),
+      child: FloatingActionButton.extended(
+        onPressed: widget.onPressed,
+        tooltip: 'Download video',
+        icon: const Icon(Icons.download),
+        label: Text(label),
       ),
     );
   }

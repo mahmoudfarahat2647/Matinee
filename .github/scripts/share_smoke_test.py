@@ -1502,6 +1502,33 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     remove_saved_row(first_row)
 
 
+def check_browser_start_page():
+    """Verifies the Browser tab opens on the Matinee start page and returns on Back."""
+    adb("shell", f"am force-stop {PACKAGE}")
+    reopen()
+    wait_for("opening Videos screen", on_opening_screen, timeout=30)
+    browser_tab = wait_for("Browser tab button", lambda: on_screen("Browser"), timeout=20)
+    tap(browser_tab)
+    wait_for(
+        "Browser start page heading",
+        lambda: on_screen("Find a video on the web"),
+        timeout=30,
+    )
+    wait_for(
+        "Browser address box hint",
+        lambda: on_screen("Search or type an address"),
+        timeout=15,
+    )
+    wait_for(
+        "Browser empty recent sites message",
+        lambda: on_screen("Sites you visit will show up here."),
+        timeout=15,
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for("Back returns to Videos", on_opening_screen, timeout=20)
+    print("ok: Browser start page shown and Back returns to Videos", flush=True)
+
+
 def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
     """Runs every check, or one of PARTS. CI runs the parts side by side."""
     if update_apk:
@@ -1538,6 +1565,7 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
         if part in (None, "sharing"):
             check_engine_prepare(server)
             check_sharing_and_saving(server, folder, len(clip), expected)
+            check_browser_start_page()
 
         if part in (None, "downloads"):
             kept_thumb = check_ytdlp(server, folder)

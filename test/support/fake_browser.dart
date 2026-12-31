@@ -22,6 +22,15 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   /// How many times the app navigated back inside the WebView.
   int goBackCalls = 0;
 
+  /// Scripts passed to [InAppWebViewController.evaluateJavascript].
+  final List<String> evaluatedScripts = <String>[];
+
+  /// Current page URL reported by [InAppWebViewController.getUrl].
+  String? currentUrl;
+
+  /// Current page title reported by [InAppWebViewController.getTitle].
+  String? currentTitle;
+
   /// Simulates the native platform view becoming ready.
   void completeCreation() => params.onWebViewCreated?.call(controller);
 
@@ -42,8 +51,17 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   }
 
   /// Simulates the page at [url] replacing the previous one.
-  void showPage(String url) =>
-      params.onLoadStart?.call(controller, WebUri(url));
+  void showPage(String url) {
+    currentUrl = url;
+    params.onLoadStart?.call(controller, WebUri(url));
+  }
+
+  /// Simulates the page at [url] finishing load with an optional [title].
+  Future<void> finishPage(String url, {String? title}) async {
+    currentUrl = url;
+    currentTitle = title;
+    await params.onLoadStop?.call(controller, WebUri(url));
+  }
 
   /// Simulates a main-frame navigation attempt and returns the app's verdict.
   Future<NavigationActionPolicy?> navigate(
@@ -102,8 +120,28 @@ class _FakeController extends PlatformInAppWebViewController {
     Uri? iosAllowingReadAccessTo,
     WebUri? allowingReadAccessTo,
   }) async {
-    _platform.loadedUrls.add(urlRequest.url.toString());
+    final String url = urlRequest.url.toString();
+    _platform.currentUrl = url;
+    _platform.loadedUrls.add(url);
   }
+
+  @override
+  Future<dynamic> evaluateJavascript({
+    required String source,
+    ContentWorld? contentWorld,
+  }) async {
+    _platform.evaluatedScripts.add(source);
+    return null;
+  }
+
+  @override
+  Future<WebUri?> getUrl() async {
+    final String? url = _platform.currentUrl;
+    return url == null ? null : WebUri(url);
+  }
+
+  @override
+  Future<String?> getTitle() async => _platform.currentTitle;
 
   @override
   Future<bool> canGoBack() async => _platform.historyDepth > 0;

@@ -2,11 +2,32 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:downloader/domain/browser_user_agent.dart';
+import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
+import 'package:downloader/presentation/browser/browser_start_page.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
+/// JavaScript that pauses playing media elements without closing the page.
+const String kPauseMediaJs = '''
+(function() {
+  function pauseIn(doc) {
+    try {
+      doc.querySelectorAll('video, audio').forEach(function(el) {
+        el.pause();
+      });
+      doc.querySelectorAll('iframe').forEach(function(frame) {
+        try {
+          if (frame.contentDocument) pauseIn(frame.contentDocument);
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
+  pauseIn(document);
+})();
+''';
 
 /// Callback used by [BrowserTab] to report URLs seen in the active page.
 typedef ReportUrlCallback = void Function(
@@ -69,6 +90,17 @@ class BrowserTabController {
     _state?._followedFallbacks.clear();
   }
 
+  /// Pauses any playing video or audio in the WebView without closing the page.
+  void pauseMedia() {
+    final InAppWebViewController? ctrl = _state?._webCtrl;
+    if (ctrl == null) return;
+    try {
+      unawaited(
+        ctrl.evaluateJavascript(source: kPauseMediaJs).catchError((_) => null),
+      );
+    } catch (_) {}
+  }
+
   /// Navigates back in the WebView history when possible.
   ///
   /// Returns true when the browser moved to a previous page, false otherwise.
@@ -85,7 +117,7 @@ class BrowserTabController {
   }
 }
 
-/// Address bar, progress bar, error banner, and WebView with page scanning.
+/// Address bar, progress bar, error banner, start page, and WebView.
 class BrowserTab extends StatefulWidget {
   /// Creates the browser tab.
   const BrowserTab({
@@ -99,6 +131,7 @@ class BrowserTab extends StatefulWidget {
     required this.onFragmentNavigation,
     this.onPageUrlChanged,
     this.noticeBanner,
+    this.recentSites,
   });
 
   /// Controller used by the parent to open pages and reset fallback state.
@@ -128,15 +161,16 @@ class BrowserTab extends StatefulWidget {
   /// Optional banner rendered under the address bar and load progress bar.
   final Widget? noticeBanner;
 
+  /// Persistent recent sites store shown on the start page.
+  final IRecentSites? recentSites;
+
   @override
   State<BrowserTab> createState() => _BrowserTabState();
 }
 
 class _BrowserTabState extends State<BrowserTab> {
   InAppWebViewController? _webCtrl;
-  final TextEditingController _urlCtrl = TextEditingController(
-    text: 'https://www.google.com',
-  );
+  final TextEditingController _urlCtrl = TextEditingController();
 
   /// URL requested before the WebView existed, opened once it is created.
   ///
@@ -146,7 +180,13 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Intent fallbacks opened since a page last loaded.
   final Set<String> _followedFallbacks = <String>{};
 
-  double _pageProgress = 0;
+  double _pageProgress = 1;
+
+  /// Whether the Matinee start page is shown over the WebView.
+  bool _showingStartPage = true;
+
+  /// Recent sites loaded from [BrowserTab.recentSites], newest first.
+  List<RecentSite> _recentSites = const <RecentSite>[];
 
   /// Last main-frame load failure, shown as a retry banner.
   ///
@@ -162,6 +202,7 @@ class _BrowserTabState extends State<BrowserTab> {
   void initState() {
     super.initState();
     widget.controller._attach(this);
+    unawaited(_loadRecentSites());
   }
 
   @override
@@ -170,6 +211,9 @@ class _BrowserTabState extends State<BrowserTab> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller._detach(this);
       widget.controller._attach(this);
+    }
+    if (oldWidget.recentSites != widget.recentSites) {
+      unawaited(_loadRecentSites());
     }
   }
 
@@ -182,12 +226,56 @@ class _BrowserTabState extends State<BrowserTab> {
     super.dispose();
   }
 
+  Future<void> _loadRecentSites() async {
+    final IRecentSites? store = widget.recentSites;
+    if (store == null) return;
+    try {
+      final List<RecentSite> loaded = await store.list();
+      if (!mounted) return;
+      setState(() => _recentSites = loaded);
+    } catch (_) {}
+  }
+
+  Future<void> _recordSite(
+    InAppWebViewController controller,
+    String url,
+  ) async {
+    final IRecentSites? store = widget.recentSites;
+    if (store == null || VideoUrlMatcher.isGoogleSearchUrl(url)) return;
+    final String? host = VideoUrlMatcher.siteHostFromUrl(url);
+    if (host == null || host.isEmpty) return;
+    String title = host;
+    try {
+      final String? pageTitle = (await controller.getTitle())?.trim();
+      if (pageTitle != null && pageTitle.isNotEmpty) {
+        title = pageTitle;
+      }
+    } catch (_) {}
+    try {
+      await store.record(
+        RecentSite(
+          host: host,
+          url: url.trim(),
+          title: title,
+          lastVisitedAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      await _loadRecentSites();
+    } catch (_) {}
+  }
+
+  void _hideStartPage() {
+    if (!_showingStartPage || !mounted) return;
+    setState(() => _showingStartPage = false);
+  }
+
   // ---------------------------------------------------------------------------
   // Navigation helpers
   // ---------------------------------------------------------------------------
 
   void _openPage(String url) {
     _urlCtrl.text = url;
+    _hideStartPage();
     _loadUrl(url);
     // Holds the next scan back until the old page is gone, and still scans
     // pages that never report a finished load.
@@ -245,7 +333,7 @@ class _BrowserTabState extends State<BrowserTab> {
         if (_followedFallbacks.add(fallback)) {
           _loadUrl(fallback);
         } else {
-          setState(() => _pageError = 'This link only opens in its own app');
+          setState(() => _pageError = 'This link only opens in its own app.');
         }
       }
     }
@@ -253,15 +341,22 @@ class _BrowserTabState extends State<BrowserTab> {
   }
 
   void _onAddressSubmitted(String value) {
-    widget.onAddressSubmitted(value);
+    final String? destination = VideoUrlMatcher.browserDestinationFromInput(
+      value,
+    );
+    if (destination == null) return;
+    widget.onAddressSubmitted(destination);
     _followedFallbacks.clear();
-    _loadUrl(value);
+    _urlCtrl.text = destination;
+    _hideStartPage();
+    _loadUrl(destination);
   }
 
   /// Handles a new page replacing the previous one.
   void _onPageStarted() {
     widget.onPageStarted();
     _followedFallbacks.clear();
+    _hideStartPage();
     if (mounted && _pageError != null) setState(() => _pageError = null);
   }
 
@@ -354,7 +449,7 @@ class _BrowserTabState extends State<BrowserTab> {
         children: <Widget>[
           Expanded(
             child: Text(
-              _pageError ?? 'Page failed to load',
+              _pageError ?? 'This page didn’t load.',
               style: Theme.of(context).textTheme.bodySmall,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
@@ -394,135 +489,145 @@ class _BrowserTabState extends State<BrowserTab> {
         ?noticeBanner,
         if (_pageError != null) _buildPageErrorBanner(),
         Expanded(
-          child: InAppWebView(
-            initialUrlRequest: URLRequest(
-              url: WebUri('https://www.google.com'),
-            ),
-            initialSettings: InAppWebViewSettings(
-              useShouldInterceptRequest: true,
-              useOnLoadResource: true,
-              useShouldInterceptAjaxRequest: true,
-              useShouldInterceptFetchRequest: true,
-              allowsInlineMediaPlayback: true,
-              mediaPlaybackRequiresUserGesture: false,
-              javaScriptEnabled: true,
-              domStorageEnabled: true,
-              // Sites with bot checks (e.g. Facebook) block the default
-              // WebView UA; send stock Chrome-mobile instead. Third-party
-              // cookies keep logged-in sessions working. No cleartext is
-              // allowed — HTTPS-only is unchanged.
-              userAgent: kChromeMobileUserAgent,
-              thirdPartyCookiesEnabled: true,
-              useWideViewPort: true,
-              loadWithOverviewMode: true,
-              databaseEnabled: true,
-              cacheEnabled: true,
-            ),
-            onWebViewCreated: (controller) {
-              _webCtrl = controller;
-              try {
-                controller.addJavaScriptHandler(
-                  handlerName: 'videoHit',
-                  callback: (args) {
-                    try {
-                      if (args.isNotEmpty) {
-                        final String url = args[0].toString();
-                        if (url.isNotEmpty && url != 'null') {
-                          widget.onReportUrl(url, source: 'js');
-                        }
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              InAppWebView(
+                initialSettings: InAppWebViewSettings(
+                  useShouldInterceptRequest: true,
+                  useOnLoadResource: true,
+                  useShouldInterceptAjaxRequest: true,
+                  useShouldInterceptFetchRequest: true,
+                  allowsInlineMediaPlayback: true,
+                  mediaPlaybackRequiresUserGesture: false,
+                  javaScriptEnabled: true,
+                  domStorageEnabled: true,
+                  // Sites with bot checks (e.g. Facebook) block the default
+                  // WebView UA; send stock Chrome-mobile instead. Third-party
+                  // cookies keep logged-in sessions working. No cleartext is
+                  // allowed — HTTPS-only is unchanged.
+                  userAgent: kChromeMobileUserAgent,
+                  thirdPartyCookiesEnabled: true,
+                  useWideViewPort: true,
+                  loadWithOverviewMode: true,
+                  databaseEnabled: true,
+                  cacheEnabled: true,
+                ),
+                onWebViewCreated: (controller) {
+                  _webCtrl = controller;
+                  try {
+                    controller.addJavaScriptHandler(
+                      handlerName: 'videoHit',
+                      callback: (args) {
+                        try {
+                          if (args.isNotEmpty) {
+                            final String url = args[0].toString();
+                            if (url.isNotEmpty && url != 'null') {
+                              widget.onReportUrl(url, source: 'js');
+                            }
+                          }
+                        } catch (_) {}
+                        return null;
+                      },
+                    );
+                  } catch (_) {}
+                  final String? pending = _pendingUrl;
+                  if (pending != null) {
+                    _pendingUrl = null;
+                    _loadUrl(pending);
+                  }
+                },
+                onLoadStart: (controller, url) {
+                  _onPageStarted();
+                  if (url != null) {
+                    widget.onPageUrlChanged?.call(url.toString());
+                  }
+                },
+                onUpdateVisitedHistory: (controller, url, isReload) {
+                  if (url != null) {
+                    final String pageUrl = url.toString();
+                    _urlCtrl.text = pageUrl;
+                    widget.onPageUrlChanged?.call(pageUrl);
+                  }
+                  // A link into the page already shown (`#part`) loads nothing.
+                  if (url != null && url.hasFragment) {
+                    widget.onFragmentNavigation();
+                  }
+                  unawaited(_refreshNavState(controller));
+                },
+                shouldOverrideUrlLoading: (controller, navigationAction) async {
+                  return _navigationPolicy(navigationAction);
+                },
+                shouldInterceptRequest: (controller, request) async {
+                  try {
+                    final String url = request.url.toString();
+                    if (url.isNotEmpty && url != 'null') {
+                      final bool isMainFrame = request.isForMainFrame ?? false;
+                      widget.onReportUrl(
+                        url,
+                        source: isMainFrame ? 'main-frame' : 'intercept',
+                        headers: request.headers,
+                        isMainFrame: isMainFrame,
+                      );
+                    }
+                  } catch (_) {}
+                  return null;
+                },
+                onLoadResource: (controller, resource) {
+                  try {
+                    final String? url = resource.url?.toString();
+                    if (url == null || url.isEmpty || url == 'null') return;
+                    widget.onReportUrl(url, source: 'resource');
+                  } catch (_) {}
+                },
+                onProgressChanged: (controller, progress) {
+                  if (!mounted) return;
+                  setState(() => _pageProgress = progress / 100);
+                },
+                onReceivedError: (controller, request, error) {
+                  try {
+                    if ((request.isForMainFrame ?? false) && mounted) {
+                      setState(() {
+                        _pageError = 'This page didn’t load.';
+                      });
+                    }
+                  } catch (_) {}
+                },
+                onReceivedHttpError: (controller, request, errorResponse) {
+                  try {
+                    if ((request.isForMainFrame ?? false) && mounted) {
+                      final int? status = errorResponse.statusCode;
+                      if (status != null && status >= 400) {
+                        setState(() {
+                          _pageError = 'This page didn’t load.';
+                        });
                       }
-                    } catch (_) {}
-                    return null;
-                  },
-                );
-              } catch (_) {}
-              final String? pending = _pendingUrl;
-              if (pending != null) {
-                _pendingUrl = null;
-                _loadUrl(pending);
-              }
-            },
-            onLoadStart: (controller, url) {
-              _onPageStarted();
-              if (url != null) {
-                widget.onPageUrlChanged?.call(url.toString());
-              }
-            },
-            onUpdateVisitedHistory: (controller, url, isReload) {
-              if (url != null) {
-                final String pageUrl = url.toString();
-                _urlCtrl.text = pageUrl;
-                widget.onPageUrlChanged?.call(pageUrl);
-              }
-              // A link into the page already shown (`#part`) loads nothing.
-              if (url != null && url.hasFragment) {
-                widget.onFragmentNavigation();
-              }
-              unawaited(_refreshNavState(controller));
-            },
-            shouldOverrideUrlLoading: (controller, navigationAction) async {
-              return _navigationPolicy(navigationAction);
-            },
-            shouldInterceptRequest: (controller, request) async {
-              try {
-                final String url = request.url.toString();
-                if (url.isNotEmpty && url != 'null') {
-                  final bool isMainFrame = request.isForMainFrame ?? false;
-                  widget.onReportUrl(
-                    url,
-                    source: isMainFrame ? 'main-frame' : 'intercept',
-                    headers: request.headers,
-                    isMainFrame: isMainFrame,
-                  );
-                }
-              } catch (_) {}
-              return null;
-            },
-            onLoadResource: (controller, resource) {
-              try {
-                final String? url = resource.url?.toString();
-                if (url == null || url.isEmpty || url == 'null') return;
-                widget.onReportUrl(url, source: 'resource');
-              } catch (_) {}
-            },
-            onProgressChanged: (controller, progress) {
-              if (!mounted) return;
-              setState(() => _pageProgress = progress / 100);
-            },
-            onReceivedError: (controller, request, error) {
-              try {
-                if ((request.isForMainFrame ?? false) && mounted) {
-                  setState(() {
-                    _pageError = 'Page failed to load (${error.description})';
-                  });
-                }
-              } catch (_) {}
-            },
-            onReceivedHttpError: (controller, request, errorResponse) {
-              try {
-                if ((request.isForMainFrame ?? false) && mounted) {
-                  final int? status = errorResponse.statusCode;
-                  if (status != null && status >= 400) {
-                    setState(() {
-                      _pageError = 'Page failed to load (HTTP $status)';
-                    });
-                  }
-                }
-              } catch (_) {}
-            },
-            onLoadStop: (controller, url) async {
-              try {
-                final String? currentUrl = (await controller.getUrl())
-                    ?.toString();
-                if (url != null && currentUrl == url.toString()) {
-                  final String? hookScript = widget.detector.networkHookScript;
-                  if (hookScript != null) {
-                    await controller.evaluateJavascript(source: hookScript);
-                  }
-                  _restartScanTimer();
-                }
-              } catch (_) {}
-            },
+                    }
+                  } catch (_) {}
+                },
+                onLoadStop: (controller, url) async {
+                  try {
+                    final String? loadedUrl = url?.toString();
+                    final String? currentUrl = (await controller.getUrl())
+                        ?.toString();
+                    if (loadedUrl != null && currentUrl == loadedUrl) {
+                      await _recordSite(controller, loadedUrl);
+                      final String? hookScript =
+                          widget.detector.networkHookScript;
+                      if (hookScript != null) {
+                        await controller.evaluateJavascript(source: hookScript);
+                      }
+                      _restartScanTimer();
+                    }
+                  } catch (_) {}
+                },
+              ),
+              if (_showingStartPage)
+                BrowserStartPage(
+                  sites: _recentSites,
+                  onOpenSite: _openPage,
+                ),
+            ],
           ),
         ),
       ],

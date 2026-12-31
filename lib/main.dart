@@ -136,6 +136,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         detectUseCase: widget.detectUseCase,
         downloadQueue: widget.downloadQueue,
         receiveShareGateway: widget.receiveShareGateway,
+        recentSites: widget.recentSites,
         engineUpdater: widget.engineUpdater,
         mediaExtractor: widget.mediaExtractor,
       ),

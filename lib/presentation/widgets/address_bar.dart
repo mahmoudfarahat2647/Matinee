@@ -65,7 +65,7 @@ class AddressBar extends StatelessWidget {
               child: TextField(
                 controller: controller,
                 decoration: const InputDecoration(
-                  hintText: 'Enter URL…',
+                  hintText: 'Search or type an address',
                   border: OutlineInputBorder(),
                   contentPadding: EdgeInsets.symmetric(
                     horizontal: 12,
@@ -74,7 +74,7 @@ class AddressBar extends StatelessWidget {
                   prefixIcon: Icon(Icons.search),
                   isDense: true,
                 ),
-                keyboardType: TextInputType.url,
+                keyboardType: TextInputType.text,
                 textInputAction: TextInputAction.go,
                 maxLines: 1,
                 onSubmitted: onSubmitted,

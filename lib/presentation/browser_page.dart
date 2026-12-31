@@ -7,6 +7,7 @@ import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
@@ -42,6 +43,7 @@ class BrowserPage extends StatefulWidget {
     required this.receiveShareGateway,
     this.engineUpdater,
     this.mediaExtractor,
+    this.recentSites,
     this.readClipboard,
   });
 
@@ -65,6 +67,9 @@ class BrowserPage extends StatefulWidget {
   /// Null opens such links in the browser straight away, which is also what
   /// happens when it finds nothing.
   final IMediaExtractor? mediaExtractor;
+
+  /// Persistent recent sites store passed through to the Browser tab.
+  final IRecentSites? recentSites;
 
   /// Optional clipboard reader passed through to the Videos link box for tests.
   final Future<String?> Function()? readClipboard;
@@ -612,6 +617,7 @@ class _BrowserPageState extends State<BrowserPage> {
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
+                        recentSites: widget.recentSites,
                       )
                     else
                       const SizedBox.shrink(),
