@@ -12,14 +12,13 @@ class _FakeBridge implements AppUpdaterBridge {
     this.versionName = '1.9.0',
     this.supportedAbis = const <String>['arm64-v8a', 'armeabi-v7a'],
     this.verifyResult = true,
-    this.canInstall = true,
     this.installResult = AppInstallResult.launched,
   });
 
   String versionName;
   List<String> supportedAbis;
   bool verifyResult;
-  bool canInstall;
+  bool canInstall = true;
   AppInstallResult installResult;
 
   final List<String> verifiedPaths = <String>[];

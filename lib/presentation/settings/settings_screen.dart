@@ -400,9 +400,6 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget build(BuildContext context) {
     final TextTheme text = Theme.of(context).textTheme;
     final IEngineUpdater? updater = widget.engineUpdater;
-    final String versionText = _version != null
-        ? 'yt-dlp $_version'
-        : (_versionFailed ? 'yt-dlp is not available on this device' : 'yt-dlp …');
     return Scaffold(
       appBar: AppBar(
         title: const Text('Settings'),

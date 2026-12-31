@@ -44,9 +44,9 @@ class _MemorySettingsStore implements ISettingsStore {
 }
 
 class _FakeAppUpdater implements IAppUpdater {
-  _FakeAppUpdater({this.latest, this.installed = '1.1.0'});
+  _FakeAppUpdater({this.latest});
 
-  String installed;
+  String installed = '1.1.0';
   AppUpdateInfo? latest;
   Object? checkError;
   bool downloaded = false;
@@ -90,10 +90,8 @@ class _FakeAppUpdater implements IAppUpdater {
 }
 
 class _FakeEngineUpdater implements IEngineUpdater {
-  _FakeEngineUpdater({this.outcome = EngineUpdate.alreadyLatest});
-
   String current = '2026.12.12';
-  EngineUpdate outcome;
+  EngineUpdate outcome = EngineUpdate.alreadyLatest;
   Object? error;
 
   @override
