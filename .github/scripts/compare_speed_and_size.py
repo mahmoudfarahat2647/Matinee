@@ -32,6 +32,8 @@ SLOWDOWN_WARN_NUMERATOR = 6  # 120% = 6/5 (exact rational boundary for +20%)
 SLOWDOWN_WARN_DENOMINATOR = 5
 MIN_RUNS = 3
 DEFAULT_ROUNDS = 3
+# The speeds that can be measured, each on its own CI machine.
+METRICS = ("launch", "qualities")
 # Launches are short and vary the most, so they get more runs.
 LAUNCHES_PER_ROUND = 3
 SHARES_PER_ROUND = 2
@@ -119,9 +121,9 @@ class ComparisonReport:
     baseline_tag: str | None
     no_release: bool
     launch_baseline: TimingResult | None
-    launch_current: TimingResult
+    launch_current: TimingResult | None
     qualities_baseline: TimingResult | None
-    qualities_current: TimingResult
+    qualities_current: TimingResult | None
     arm64_baseline_bytes: int | None
     arm64_current_bytes: int
 
@@ -901,8 +903,12 @@ def measure_builds(
     current: Build,
     watch_url: str,
     rounds: int = DEFAULT_ROUNDS,
-) -> tuple[tuple[TimingResult, TimingResult] | None, tuple[TimingResult, TimingResult]]:
-    """Measures both builds in turns and returns (launch, qualities) for each."""
+    metrics: tuple[str, ...] = METRICS,
+) -> tuple[tuple[TimingResult | None, TimingResult | None] | None, tuple[TimingResult | None, TimingResult | None]]:
+    """Measures both builds in turns and returns (launch, qualities) for each.
+
+    A metric left out of metrics is returned as None.
+    """
     if rounds * min(LAUNCHES_PER_ROUND, SHARES_PER_ROUND) < MIN_RUNS:
         raise ValueError(f"{rounds} round(s) give fewer than {MIN_RUNS} runs")
 
@@ -916,13 +922,20 @@ def measure_builds(
         build = builds[name]
         other = next((b.package for n, b in builds.items() if n != name), None)
         prepared = prepare_build(build.label, build.apk_path, watch_url, other_package=other)
-        for _ in range(count * LAUNCHES_PER_ROUND):
-            launches[name].append(time_launch(prepared, len(launches[name]) + 1))
-        # The last launch leaves the app running, which the shares need.
-        for _ in range(count * SHARES_PER_ROUND):
+        if "launch" in metrics:
+            for _ in range(count * LAUNCHES_PER_ROUND):
+                launches[name].append(time_launch(prepared, len(launches[name]) + 1))
+        else:
+            # Shares are timed on an app that was just started. On the app that
+            # did the warm-up share they take about twice as long.
+            time_launch(prepared, 0)
+        # The warm-up and the launches leave the app running, which the shares need.
+        for _ in range(count * SHARES_PER_ROUND if "qualities" in metrics else 0):
             shares[name].append(time_share(prepared, len(shares[name]) + 1))
 
-    def result(runs: list[tuple[float, float]]) -> TimingResult:
+    def result(runs: list[tuple[float, float]]) -> TimingResult | None:
+        if not runs:
+            return None
         return TimingResult(
             samples_ms=[elapsed for elapsed, _ in runs],
             poll_errors_ms=[error for _, error in runs],
@@ -951,7 +964,7 @@ def evaluate_report(report: ComparisonReport) -> tuple[int, list[str], list[str]
             ("Share link to qualities visible", report.qualities_baseline, report.qualities_current),
         ]
         for metric_name, base, curr in pairs:
-            if base is None:
+            if base is None or curr is None:
                 continue
             ratio, warns = check_slowdown(base.median_ms, curr.median_ms)
             if warns:
@@ -1002,7 +1015,9 @@ def format_summary_markdown(
     )
     lines.append("| --- | --- | --- | --- | --- | --- |")
 
-    def add_time_row(name: str, base: TimingResult | None, curr: TimingResult) -> None:
+    def add_time_row(name: str, base: TimingResult | None, curr: TimingResult | None) -> None:
+        if curr is None:
+            return
         curr_cell = _fmt_sec(curr.median_ms)
         err_cell = f"±{_fmt_sec(curr.median_poll_error_ms)}"
         if base is None:
@@ -1037,9 +1052,16 @@ def format_summary_markdown(
     )
 
     lines.append("")
+    counts = " and ".join(
+        f"{len(timing.samples_ms)} {runs}"
+        for timing, runs in (
+            (report.launch_current, "launches"),
+            (report.qualities_current, "shares"),
+        )
+        if timing is not None
+    )
     lines.append(
-        f"Measured on the same emulator: median of {len(report.launch_current.samples_ms)} launches "
-        f"and {len(report.qualities_current.samples_ms)} shares per build. "
+        f"Measured on the same emulator: median of {counts} per build. "
         + ("" if report.no_release else "The builds take turns, so a slow moment hits both. ")
         + "An uncounted warm-up (unpacks yt-dlp) follows every install. "
         "Slowdown over 20% warns only; arm64 APK over 70,000,000 bytes fails."
@@ -1051,19 +1073,21 @@ def format_summary_markdown(
             "- Release launch: "
             + ", ".join(_fmt_sec(s) for s in report.launch_baseline.samples_ms)
         )
-    lines.append(
-        "- This build launch: "
-        + ", ".join(_fmt_sec(s) for s in report.launch_current.samples_ms)
-    )
+    if report.launch_current:
+        lines.append(
+            "- This build launch: "
+            + ", ".join(_fmt_sec(s) for s in report.launch_current.samples_ms)
+        )
     if report.qualities_baseline:
         lines.append(
             "- Release qualities: "
             + ", ".join(_fmt_sec(s) for s in report.qualities_baseline.samples_ms)
         )
-    lines.append(
-        "- This build qualities: "
-        + ", ".join(_fmt_sec(s) for s in report.qualities_current.samples_ms)
-    )
+    if report.qualities_current:
+        lines.append(
+            "- This build qualities: "
+            + ", ".join(_fmt_sec(s) for s in report.qualities_current.samples_ms)
+        )
 
     if warnings:
         lines.append("")
@@ -1218,6 +1242,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                 Build("this build", args.apk, current_meta.package),
                 watch_url,
                 rounds=args.rounds,
+                metrics=(args.metric,) if args.metric else METRICS,
             )
             launch_base, qual_base = base_result or (None, None)
         except BaseException:
@@ -1277,6 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--arm64-apk", required=True, help="Path to this build's arm64 APK")
     p_cmp.add_argument("--baseline-meta", help="Path to release.json produced by fetch-latest")
     p_cmp.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    p_cmp.add_argument("--metric", choices=METRICS, help="Measure one speed only; both by default")
     p_cmp.add_argument("--summary-out", help="Optional path to write Markdown summary")
     p_cmp.add_argument("--json-out", help="Optional path to write JSON report")
 

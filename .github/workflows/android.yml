@@ -3,6 +3,8 @@ name: Android
 on:
   push:
     branches: ['**']
+    # Text only: nothing in these files is built or tested.
+    paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
       link:
@@ -405,8 +407,13 @@ jobs:
         run: rm -f "$RUNNER_TEMP/throwaway-release.jks" "$RUNNER_TEMP/throwaway-password"
 
   smoke:
-    name: Share and download on an emulator
+    name: Emulator tests (${{ matrix.part }})
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # The checks in two halves, each on its own emulator.
+        part: [sharing, downloads]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -427,7 +434,7 @@ jobs:
           curl -fsSL -o old-apk/app-x86_64-release.apk \
             https://github.com/mahmoudfarahat2647/downloader/releases/download/v1.0.1/app-x86_64-release.apk
           echo "0b2f20148a249bb9379926399887bde7549c7d6da07ec9ea566c7605423fa285  old-apk/app-x86_64-release.apk" | sha256sum --check --strict
-      - name: Download latest published release for speed and size comparison
+      - name: Download latest published release for the in-place update test
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -447,7 +454,45 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk --old-apk old-apk/app-x86_64-release.apk --update-apk update-apk/app-x86_64-update-test.apk --latest-release-meta latest-release/release.json
+          script: python3 .github/scripts/share_smoke_test.py apk/app-x86_64-release.apk --old-apk old-apk/app-x86_64-release.apk --update-apk update-apk/app-x86_64-update-test.apk --latest-release-meta latest-release/release.json --part ${{ matrix.part }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-test-failure-${{ matrix.part }}
+          path: smoke-*
+          retention-days: 7
+
+  compare:
+    name: Compare speed and size (${{ matrix.metric }})
+    # Machines of their own, so they run beside the emulator tests, not after
+    # them. Each times one speed, with both builds taking turns on it.
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        metric: [launch, qualities]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: downloader-apk
+          path: apk
+      - name: Download latest published release for speed and size comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/compare_speed_and_size.py fetch-latest --repo "$GH_REPO" --out-dir latest-release
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install ffmpeg to make test videos
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg
       - name: Compare speed and size with latest release
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -457,14 +502,12 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: python3 .github/scripts/compare_speed_and_size.py compare --apk apk/app-x86_64-release.apk --arm64-apk apk/app-arm64-v8a-release.apk --baseline-meta latest-release/release.json --summary-out compare-summary.md --json-out compare-report.json
+          script: python3 .github/scripts/compare_speed_and_size.py compare --apk apk/app-x86_64-release.apk --arm64-apk apk/app-arm64-v8a-release.apk --baseline-meta latest-release/release.json --metric ${{ matrix.metric }} --summary-out compare-summary.md --json-out compare-report.json
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: smoke-test-failure
-          path: |
-            smoke-*
-            compare-*
+          name: compare-failure-${{ matrix.metric }}
+          path: compare-*
           retention-days: 7
 
   site:
@@ -505,7 +548,7 @@ jobs:
     name: Publish release
     # Publishes the tested APKs once per pubspec.yaml version when fixed
     # release signing is configured and verified.
-    needs: [check, smoke]
+    needs: [check, smoke, compare]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

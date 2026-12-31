@@ -442,5 +442,95 @@ class CheckReleaseUpdateTest(unittest.TestCase):
             self._check()
 
 
+class AllRowsTest(unittest.TestCase):
+    """A part starts on a fresh device, where no download has made the database."""
+
+    def test_no_database_yet_means_no_rows(self):
+        def adb(*args, check=True):
+            if args[0] == "pull":
+                raise RuntimeError("failed to stat remote object")
+            return ""
+
+        with mock.patch.object(smoke, "adb", adb), mock.patch.object(smoke, "ensure_root"):
+            with tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(smoke.all_rows(folder), [])
+
+
+class PartsTest(unittest.TestCase):
+    """CI runs main in parts on separate machines; no check may fall between them."""
+
+    CHECKS = (
+        "check_release_update",
+        "install_alongside_old",
+        "assert_launcher_activity",
+        "check_sharing_and_saving",
+        "check_ytdlp",
+        "check_cache_clear",
+        "check_background_downloads",
+        "check_update_install",
+        "assert_both_installed",
+    )
+
+    def _run(self, part):
+        ran = []
+
+        def record(name):
+            return lambda *args, **kwargs: ran.append(name) or "thumb.jpg"
+
+        def adb(*args, check=True):
+            return "keep-me" if args[-1].startswith("cat ") else ""
+
+        patches = [mock.patch.object(smoke, name, record(name)) for name in self.CHECKS]
+        patches += [
+            mock.patch.object(smoke, name)
+            for name in (
+                "inspect_apk_info",
+                "validate_update_pair",
+                "make_dash_page",
+                "make_hls_clip",
+            )
+        ]
+        patches.append(mock.patch.object(smoke, "adb", adb))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        with contextlib.redirect_stdout(io.StringIO()):
+            smoke.main(
+                "this.apk",
+                old_apk="old.apk",
+                update_apk="update.apk",
+                latest_release_meta="release.json",
+                part=part,
+            )
+        for patch in patches:
+            patch.stop()
+        self._cleanups.clear()
+        return ran
+
+    def test_the_parts_together_run_every_check(self):
+        ran = set()
+        for part in smoke.PARTS:
+            ran.update(self._run(part))
+        self.assertEqual(ran, set(self.CHECKS))
+        self.assertEqual(set(self._run(None)), set(self.CHECKS))
+
+    def test_each_part_checks_the_side_by_side_install(self):
+        for part in smoke.PARTS:
+            ran = self._run(part)
+            self.assertIn("install_alongside_old", ran)
+            self.assertEqual(ran[-1], "assert_both_installed")
+
+    def test_the_update_runs_after_the_thumbnail_it_must_keep(self):
+        ran = self._run("downloads")
+        self.assertLess(ran.index("check_ytdlp"), ran.index("check_update_install"))
+
+    def test_the_workflow_runs_every_part(self):
+        path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")
+        with open(path, encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn(f"part: [{', '.join(smoke.PARTS)}]", workflow)
+        self.assertIn("--part ${{ matrix.part }}", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()

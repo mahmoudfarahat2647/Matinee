@@ -361,7 +361,7 @@ class InstallApkTest(unittest.TestCase):
 class AlternatingRunsTest(unittest.TestCase):
     """The machine's speed drifts, so neither build may be measured in one go."""
 
-    def _measure(self, baseline, rounds=3):
+    def _measure(self, baseline, rounds=3, metrics=None):
         """Runs measure_builds without a device; returns (events, results)."""
         events = []
 
@@ -387,6 +387,7 @@ class AlternatingRunsTest(unittest.TestCase):
                 cmp_tool.Build("this build", "new.apk", "io.example.new"),
                 "http://10.0.2.2/watch.html",
                 rounds=rounds,
+                **({} if metrics is None else {"metrics": metrics}),
             )
         return events, results
 
@@ -467,6 +468,57 @@ class AlternatingRunsTest(unittest.TestCase):
         md = cmp_tool.format_summary_markdown(report, [], [])
         self.assertIn("median of 9 launches and 6 shares", md)
         self.assertIn("take turns", md)
+
+
+    def test_one_metric_alone_keeps_the_turns_and_the_number_of_runs(self):
+        old = cmp_tool.Build("latest release", "old.apk", "com.example.old")
+        both, _ = self._measure(old)
+        for metric, kind, runs in (
+            ("launch", "launch", 3 * cmp_tool.LAUNCHES_PER_ROUND),
+            ("qualities", "share", 3 * cmp_tool.SHARES_PER_ROUND),
+        ):
+            events, (base, curr) = self._measure(old, metrics=(metric,))
+            expected = [e for e in both if e[0] in ("prepare", kind)]
+            if metric == "qualities":
+                # Shares are timed after a cold start, as when launches ran first.
+                expected = [
+                    step
+                    for e in expected
+                    for step in ([e, ("launch", e[1])] if e[0] == "prepare" else [e])
+                ]
+            self.assertEqual(events, expected)
+            index = cmp_tool.METRICS.index(metric)
+            for result in (base, curr):
+                self.assertEqual(len(result[index].samples_ms), runs)
+                self.assertIsNone(result[1 - index])
+
+    def test_summary_of_one_metric_has_no_row_for_the_other(self):
+        launch = cmp_tool.TimingResult(samples_ms=[1000] * 9, poll_errors_ms=[50] * 9)
+        slower = cmp_tool.TimingResult(samples_ms=[2000] * 9, poll_errors_ms=[50] * 9)
+        report = cmp_tool.ComparisonReport(
+            baseline_tag="v1.0.1",
+            no_release=False,
+            launch_baseline=launch,
+            launch_current=slower,
+            qualities_baseline=None,
+            qualities_current=None,
+            arm64_baseline_bytes=63_101_286,
+            arm64_current_bytes=63_101_286,
+        )
+        exit_code, warnings, _ = cmp_tool.evaluate_report(report)
+        md = cmp_tool.format_summary_markdown(report, warnings, [])
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("App launch to usable screen", md)
+        self.assertNotIn("qualities", md.lower())
+        self.assertIn("median of 9 launches per build", md)
+
+    def test_the_workflow_measures_every_metric(self):
+        path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")
+        with open(path, encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn(f"metric: [{', '.join(cmp_tool.METRICS)}]", workflow)
+        self.assertIn("--metric ${{ matrix.metric }}", workflow)
 
 
 class ScreencapHelpersTest(unittest.TestCase):
