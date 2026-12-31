@@ -295,6 +295,11 @@ void main() {
 
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Light'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       await tester.tap(find.text('Light'));
       await tester.pumpAndSettle();
 
@@ -588,7 +593,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Preferred quality'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Unfinished files'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       expect(find.text('Unfinished files'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Browser data'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
       expect(find.text('Browser data'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('yt-dlp 2026.12.12'),
