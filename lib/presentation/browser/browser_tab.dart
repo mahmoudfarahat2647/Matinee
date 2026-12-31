@@ -61,6 +61,9 @@ class BrowserTabController {
   _BrowserTabState? _state;
   String? _pendingPageUrl;
 
+  /// Whether the user is on another tab.
+  bool _isPaused = false;
+
   void _attach(_BrowserTabState state) {
     _state = state;
     final String? pending = _pendingPageUrl;
@@ -90,15 +93,18 @@ class BrowserTabController {
     _state?._followedFallbacks.clear();
   }
 
-  /// Pauses any playing video or audio in the WebView without closing the page.
+  /// Stops whatever plays in the WebView without closing the page, until
+  /// [resume] is called.
   void pauseMedia() {
-    final InAppWebViewController? ctrl = _state?._webCtrl;
-    if (ctrl == null) return;
-    try {
-      unawaited(
-        ctrl.evaluateJavascript(source: kPauseMediaJs).catchError((_) => null),
-      );
-    } catch (_) {}
+    _isPaused = true;
+    unawaited(_state?._pauseWebView());
+  }
+
+  /// Lets the page play again after [pauseMedia].
+  void resume() {
+    if (!_isPaused) return;
+    _isPaused = false;
+    unawaited(_state?._resumeWebView());
   }
 
   /// Navigates back in the WebView history when possible.
@@ -185,8 +191,15 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Whether the Matinee start page is shown over the WebView.
   bool _showingStartPage = true;
 
-  /// Recent sites loaded from [BrowserTab.recentSites], newest first.
-  List<RecentSite> _recentSites = const <RecentSite>[];
+  /// Recent sites loaded from [BrowserTab.recentSites], newest first, or null
+  /// until they are read.
+  List<RecentSite>? _recentSites;
+
+  /// Whether the page being opened failed; decided anew for every page.
+  ///
+  /// [_pageError] cannot tell: the server's answer may arrive just before the
+  /// page starts, which clears it.
+  bool _loadFailed = false;
 
   /// Last main-frame load failure, shown as a retry banner.
   ///
@@ -228,11 +241,31 @@ class _BrowserTabState extends State<BrowserTab> {
 
   Future<void> _loadRecentSites() async {
     final IRecentSites? store = widget.recentSites;
-    if (store == null) return;
+    List<RecentSite> loaded = _recentSites ?? const <RecentSite>[];
     try {
-      final List<RecentSite> loaded = await store.list();
-      if (!mounted) return;
-      setState(() => _recentSites = loaded);
+      if (store != null) loaded = await store.list();
+    } catch (_) {}
+    if (mounted) setState(() => _recentSites = loaded);
+  }
+
+  /// Pauses the page's media, and the WebView itself.
+  ///
+  /// The script cannot reach players of other sites inside the page, nor sound
+  /// that is not part of the page. Pausing the WebView covers those.
+  Future<void> _pauseWebView() async {
+    final InAppWebViewController? ctrl = _webCtrl;
+    if (ctrl == null) return;
+    try {
+      unawaited(
+        ctrl.evaluateJavascript(source: kPauseMediaJs).catchError((_) => null),
+      );
+      await ctrl.pause();
+    } catch (_) {}
+  }
+
+  Future<void> _resumeWebView() async {
+    try {
+      await _webCtrl?.resume();
     } catch (_) {}
   }
 
@@ -250,6 +283,8 @@ class _BrowserTabState extends State<BrowserTab> {
       if (pageTitle != null && pageTitle.isNotEmpty) {
         title = pageTitle;
       }
+      // The title may already be that of the next page.
+      if ((await controller.getUrl())?.toString() != url) return;
     } catch (_) {}
     try {
       await store.record(
@@ -298,6 +333,7 @@ class _BrowserTabState extends State<BrowserTab> {
   void _loadUrl(String value) {
     final String normalized = _normalizeInput(value);
     if (normalized.isEmpty) return;
+    _loadFailed = false;
     widget.onBeforeLoad();
     if (_webCtrl == null) {
       _pendingUrl = normalized;
@@ -325,6 +361,7 @@ class _BrowserTabState extends State<BrowserTab> {
   NavigationActionPolicy _navigationPolicy(NavigationAction action) {
     final String url = action.request.url?.toString() ?? '';
     if (!VideoUrlMatcher.isAppDeepLink(url)) {
+      if (action.isForMainFrame) _loadFailed = false;
       return NavigationActionPolicy.ALLOW;
     }
     if (action.isForMainFrame && (action.isRedirect ?? false)) {
@@ -345,19 +382,33 @@ class _BrowserTabState extends State<BrowserTab> {
       value,
     );
     if (destination == null) return;
-    widget.onAddressSubmitted(destination);
-    _followedFallbacks.clear();
-    _urlCtrl.text = destination;
-    _hideStartPage();
-    _loadUrl(destination);
+    _openFromBrowser(destination);
   }
 
-  /// Handles a new page replacing the previous one.
-  void _onPageStarted() {
+  /// Opens an address the user chose here: typed, or a recent site.
+  void _openFromBrowser(String url) {
+    widget.onAddressSubmitted(url);
+    _followedFallbacks.clear();
+    _urlCtrl.text = url;
+    _hideStartPage();
+    _loadUrl(url);
+  }
+
+  /// Handles a new page at [url] replacing the previous one.
+  void _onPageStarted(String? url) {
+    if (!mounted) return;
     widget.onPageStarted();
     _followedFallbacks.clear();
-    _hideStartPage();
-    if (mounted && _pageError != null) setState(() => _pageError = null);
+    if (url != null && VideoUrlMatcher.isPageUrl(url)) _hideStartPage();
+    // The answer to this page's own request can arrive before it starts.
+    if (_pageError != null && !_loadFailed) setState(() => _pageError = null);
+  }
+
+  /// Offers to load the page again.
+  void _onPageFailed() {
+    if (!mounted) return;
+    _loadFailed = true;
+    setState(() => _pageError = 'This page didn’t load.');
   }
 
   Future<void> _refreshNavState(InAppWebViewController controller) async {
@@ -484,6 +535,7 @@ class _BrowserTabState extends State<BrowserTab> {
           onSubmitted: _onAddressSubmitted,
           canGoBack: _canGoBack,
           canGoForward: _canGoForward,
+          showNavigation: !_showingStartPage,
         ),
         if (_pageProgress < 1) LinearProgressIndicator(value: _pageProgress),
         ?noticeBanner,
@@ -536,9 +588,10 @@ class _BrowserTabState extends State<BrowserTab> {
                     _pendingUrl = null;
                     _loadUrl(pending);
                   }
+                  if (widget.controller._isPaused) unawaited(_pauseWebView());
                 },
                 onLoadStart: (controller, url) {
-                  _onPageStarted();
+                  _onPageStarted(url?.toString());
                   if (url != null) {
                     widget.onPageUrlChanged?.call(url.toString());
                   }
@@ -586,38 +639,35 @@ class _BrowserTabState extends State<BrowserTab> {
                 },
                 onReceivedError: (controller, request, error) {
                   try {
-                    if ((request.isForMainFrame ?? false) && mounted) {
-                      setState(() {
-                        _pageError = 'This page didn’t load.';
-                      });
-                    }
+                    if (request.isForMainFrame ?? false) _onPageFailed();
                   } catch (_) {}
                 },
                 onReceivedHttpError: (controller, request, errorResponse) {
                   try {
-                    if ((request.isForMainFrame ?? false) && mounted) {
-                      final int? status = errorResponse.statusCode;
-                      if (status != null && status >= 400) {
-                        setState(() {
-                          _pageError = 'This page didn’t load.';
-                        });
-                      }
+                    final int? status = errorResponse.statusCode;
+                    if ((request.isForMainFrame ?? false) &&
+                        status != null &&
+                        status >= 400) {
+                      _onPageFailed();
                     }
                   } catch (_) {}
                 },
                 onLoadStop: (controller, url) async {
+                  final bool failed = _loadFailed;
+                  _loadFailed = false;
+                  if (widget.controller._isPaused) unawaited(_pauseWebView());
                   try {
                     final String? loadedUrl = url?.toString();
                     final String? currentUrl = (await controller.getUrl())
                         ?.toString();
                     if (loadedUrl != null && currentUrl == loadedUrl) {
-                      await _recordSite(controller, loadedUrl);
                       final String? hookScript =
                           widget.detector.networkHookScript;
                       if (hookScript != null) {
                         await controller.evaluateJavascript(source: hookScript);
                       }
                       _restartScanTimer();
+                      if (!failed) unawaited(_recordSite(controller, loadedUrl));
                     }
                   } catch (_) {}
                 },
@@ -625,7 +675,7 @@ class _BrowserTabState extends State<BrowserTab> {
               if (_showingStartPage)
                 BrowserStartPage(
                   sites: _recentSites,
-                  onOpenSite: _openPage,
+                  onOpenSite: _openFromBrowser,
                 ),
             ],
           ),

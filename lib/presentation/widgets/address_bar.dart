@@ -15,6 +15,7 @@ class AddressBar extends StatelessWidget {
     required this.onSubmitted,
     required this.canGoBack,
     required this.canGoForward,
+    this.showNavigation = true,
   });
 
   /// Text controller for the URL field.
@@ -38,6 +39,11 @@ class AddressBar extends StatelessWidget {
   /// Whether forward navigation is available.
   final bool canGoForward;
 
+  /// Whether to show the back, forward and reload buttons.
+  ///
+  /// Without a page they do nothing, and the field needs the room for its hint.
+  final bool showNavigation;
+
   @override
   Widget build(BuildContext context) {
     return Material(
@@ -46,21 +52,23 @@ class AddressBar extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
         child: Row(
           children: [
-            IconButton(
-              icon: const Icon(Icons.arrow_back),
-              tooltip: 'Back',
-              onPressed: canGoBack ? onBack : null,
-            ),
-            IconButton(
-              icon: const Icon(Icons.arrow_forward),
-              tooltip: 'Forward',
-              onPressed: canGoForward ? onForward : null,
-            ),
-            IconButton(
-              icon: const Icon(Icons.refresh),
-              tooltip: 'Reload',
-              onPressed: onReload,
-            ),
+            if (showNavigation) ...<Widget>[
+              IconButton(
+                icon: const Icon(Icons.arrow_back),
+                tooltip: 'Back',
+                onPressed: canGoBack ? onBack : null,
+              ),
+              IconButton(
+                icon: const Icon(Icons.arrow_forward),
+                tooltip: 'Forward',
+                onPressed: canGoForward ? onForward : null,
+              ),
+              IconButton(
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Reload',
+                onPressed: onReload,
+              ),
+            ],
             Expanded(
               child: TextField(
                 controller: controller,

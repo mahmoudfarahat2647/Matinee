@@ -64,6 +64,16 @@ class SqfliteRecentSites implements IRecentSites {
         conflictAlgorithm: ConflictAlgorithm.replace,
       ),
     );
+    // Sites that are never shown again are not kept either.
+    await DownloadsDatabase.withBusyRetry(
+      () => db.delete(
+        DownloadsDatabase.sitesTable,
+        where:
+            'host NOT IN (SELECT host FROM ${DownloadsDatabase.sitesTable} '
+            'ORDER BY last_visited_ms DESC LIMIT ?)',
+        whereArgs: const <Object?>[IRecentSites.defaultLimit],
+      ),
+    );
   }
 
   @override

@@ -1,15 +1,22 @@
+import 'dart:async';
+
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
+import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_storage_gateway.dart';
+import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/presentation/browser/browser_start_page.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser_page.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
 import 'package:downloader/presentation/widgets/matinee_ticket.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -19,8 +26,12 @@ import 'support/in_process_download_queue.dart';
 class _MemoryRecentSites implements IRecentSites {
   final Map<String, RecentSite> _byHost = <String, RecentSite>{};
 
+  /// Holds back [list] until completed, if set.
+  Completer<void>? gate;
+
   @override
   Future<List<RecentSite>> list({int limit = IRecentSites.defaultLimit}) async {
+    await gate?.future;
     final List<RecentSite> all = _byHost.values.toList()
       ..sort(
         (RecentSite a, RecentSite b) =>
@@ -36,6 +47,18 @@ class _MemoryRecentSites implements IRecentSites {
 
   @override
   Future<void> clear() async => _byHost.clear();
+}
+
+/// Reads a link until it is cancelled.
+class _PendingExtractor extends Fake implements IMediaExtractor {
+  bool cancelled = false;
+
+  @override
+  Future<List<MediaInfo>> extract(String url) =>
+      Completer<List<MediaInfo>>().future;
+
+  @override
+  void cancel() => cancelled = true;
 }
 
 class _UnusedDownloader implements IFileDownloader {
@@ -60,6 +83,23 @@ class _UnusedStorage implements IStorageGateway {
 }
 
 void main() {
+  // The font of tests is far wider than the one the app ships.
+  setUpAll(() async {
+    for (final (String family, List<String> files) in <(String, List<String>)>[
+      ('Barlow', <String>['Barlow-Regular', 'Barlow-Medium', 'Barlow-SemiBold']),
+      ('BarlowCondensed', <String>[
+        'BarlowCondensed-SemiBold',
+        'BarlowCondensed-Bold',
+      ]),
+    ]) {
+      final FontLoader loader = FontLoader(family);
+      for (final String file in files) {
+        loader.addFont(rootBundle.load('assets/fonts/$file.ttf'));
+      }
+      await loader.load();
+    }
+  });
+
   group('Browser start page and videos button', () {
     late FakeWebViewPlatform platform;
     late FakeShareGateway share;
@@ -69,6 +109,7 @@ void main() {
     Future<void> pumpApp(
       WidgetTester tester, {
       _MemoryRecentSites? sites,
+      IMediaExtractor? extractor,
     }) async {
       platform = FakeWebViewPlatform();
       InAppWebViewPlatform.instance = platform;
@@ -88,6 +129,7 @@ void main() {
             ),
             receiveShareGateway: share,
             recentSites: recentSites,
+            mediaExtractor: extractor,
           ),
         ),
       );
@@ -242,5 +284,406 @@ void main() {
         await tearDownApp(tester);
       },
     );
+
+    Future<void> openBrowser(WidgetTester tester) async {
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      platform.completeCreation();
+      await tester.pumpAndSettle();
+    }
+
+    Finder addressField() => find.byWidgetPredicate(
+      (Widget w) =>
+          w is TextField &&
+          w.decoration?.hintText == 'Search or type an address',
+    );
+
+    testWidgets('the WebView is paused on Videos and resumed on Browser', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+      expect(platform.isPaused, isFalse);
+
+      await tester.tap(find.text('Videos'));
+      await tester.pumpAndSettle();
+      expect(platform.isPaused, isTrue);
+
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      expect(platform.isPaused, isFalse);
+      expect(platform.loadedUrls, isEmpty);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a shared link that arrives on Browser stops what plays', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+
+      share.ctrl.add('https://cdn.example/movie.mp4');
+      await tester.pumpAndSettle();
+      expect(find.byType(BrowserTab), findsNothing);
+      expect(platform.evaluatedScripts, contains(kPauseMediaJs));
+      expect(platform.isPaused, isTrue);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a link opened from Videos loads in a resumed WebView', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+      await tester.tap(find.text('Videos'));
+      await tester.pumpAndSettle();
+      expect(platform.isPaused, isTrue);
+
+      share.ctrl.add('https://other.example/page');
+      await tester.pumpAndSettle();
+      expect(platform.loadedUrls, <String>['https://other.example/page']);
+      expect(platform.isPaused, isFalse);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a WebView created after leaving Browser starts paused', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Videos'));
+      await tester.pumpAndSettle();
+      platform.completeCreation();
+      await tester.pumpAndSettle();
+      expect(platform.isPaused, isTrue);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('media of a page that finishes loading on Videos is stopped', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+      await tester.tap(find.text('Videos'));
+      await tester.pumpAndSettle();
+      platform.evaluatedScripts.clear();
+
+      platform.finishPage('https://site.example/watch/1', title: 'Site');
+      await tester.pumpAndSettle();
+      expect(platform.evaluatedScripts, contains(kPauseMediaJs));
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a slow recent site never delays video detection', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.titleGate = Completer<void>();
+      platform.showPage('https://site.example/watch/1');
+      platform.finishPage('https://site.example/watch/1', title: 'Site');
+      await tester.pump();
+
+      expect(platform.evaluatedScripts, contains(sniffer.networkHookScript));
+      platform.evaluatedScripts.clear();
+      await tester.pump(const Duration(seconds: 5));
+      expect(platform.evaluatedScripts, contains(sniffer.pageScanScript));
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a page left before its title is known is not recorded', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.titleGate = Completer<void>();
+      platform.showPage('https://first.example/');
+      platform.finishPage('https://first.example/', title: 'Second page title');
+      await tester.pump();
+      platform.showPage('https://second.example/');
+      platform.titleGate!.complete();
+      await tester.pumpAndSettle();
+      expect(await recentSites.list(), isEmpty);
+      await tearDownApp(tester);
+    });
+
+    for (final (String name, bool errorFirst) in <(String, bool)>[
+      ('before', true),
+      ('after', false),
+    ]) {
+      testWidgets('an HTTP error $name the page starts is shown, not recorded', (
+        WidgetTester tester,
+      ) async {
+        await pumpApp(tester);
+        await openBrowser(tester);
+        const String url = 'https://site.example/missing';
+        if (errorFirst) platform.failPageWithStatus(url, 404);
+        platform.showPage(url);
+        if (!errorFirst) platform.failPageWithStatus(url, 404);
+        platform.finishPage(url, title: 'Not found');
+        await tester.pumpAndSettle();
+        expect(await recentSites.list(), isEmpty);
+        expect(find.text('This page didn’t load.'), findsOneWidget);
+
+        // Retry works this time.
+        platform.showPage(url);
+        platform.finishPage(url, title: 'Found');
+        await tester.pumpAndSettle();
+        expect((await recentSites.list()).single.title, 'Found');
+        expect(find.text('This page didn’t load.'), findsNothing);
+        await tearDownApp(tester);
+      });
+    }
+
+    testWidgets('a page opened from one that failed is recorded', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/missing');
+      platform.failPageWithStatus('https://site.example/missing', 404);
+      // The next page is opened before the failed one finishes.
+      await platform.navigate('https://site.example/');
+      platform.showPage('https://site.example/');
+      platform.finishPage('https://site.example/', title: 'Site');
+      await tester.pumpAndSettle();
+      expect((await recentSites.list()).single.title, 'Site');
+      expect(find.text('This page didn’t load.'), findsNothing);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a page that failed without network is not recorded', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/');
+      platform.failPageWithoutNetwork('https://site.example/');
+      platform.finishPage('https://site.example/', title: 'Webpage not available');
+      await tester.pumpAndSettle();
+      expect(await recentSites.list(), isEmpty);
+      expect(find.text('This page didn’t load.'), findsOneWidget);
+      expect(find.text('Retry'), findsOneWidget);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a blank page keeps the start page', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('about:blank');
+      await tester.pumpAndSettle();
+      expect(find.byType(BrowserStartPage), findsOneWidget);
+
+      platform.showPage('https://site.example/');
+      await tester.pumpAndSettle();
+      expect(find.byType(BrowserStartPage), findsNothing);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('the button counts only the videos of the page on screen', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+      await platform.request('https://cdn.example/one.mp4');
+      await platform.request('https://cdn.example/two.mp4');
+      await tester.pumpAndSettle();
+      expect(find.text('2 videos'), findsOneWidget);
+
+      await platform.request(
+        'https://site.example/watch/2',
+        isForMainFrame: true,
+      );
+      platform.showPage('https://site.example/watch/2');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('0 videos'), findsNothing);
+      await platform.request('https://cdn.example/three.mp4');
+      await tester.pumpAndSettle();
+      expect(find.text('1 video'), findsOneWidget);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('the button of a page is not shown on Videos', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      await openBrowser(tester);
+      platform.showPage('https://site.example/watch/1');
+      await platform.request('https://cdn.example/one.mp4');
+      await tester.pumpAndSettle();
+      expect(find.text('1 video').hitTestable(), findsOneWidget);
+
+      await tester.tap(find.text('Videos'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 video').hitTestable(), findsNothing);
+      expect(find.semantics.byLabel(RegExp('1 video')), findsNothing);
+
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 video').hitTestable(), findsOneWidget);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a recent site opens like a typed address', (
+      WidgetTester tester,
+    ) async {
+      final _MemoryRecentSites sites = _MemoryRecentSites();
+      await sites.record(
+        const RecentSite(
+          host: 'site.example',
+          url: 'https://site.example/',
+          title: 'Site',
+          lastVisitedAtMs: 1,
+        ),
+      );
+      final _PendingExtractor extractor = _PendingExtractor();
+      await pumpApp(tester, sites: sites, extractor: extractor);
+      share.ctrl.add('https://slow.example/watch');
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Getting video details…'), findsOneWidget);
+
+      await tester.tap(find.text('Browser'));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      platform.completeCreation();
+      await tester.tap(find.text('Site'));
+      await tester.pumpAndSettle();
+      expect(platform.loadedUrls, <String>['https://site.example/']);
+      expect(find.text('Getting video details…'), findsNothing);
+      expect(extractor.cancelled, isTrue);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('the drawing does not flash before the sites are read', (
+      WidgetTester tester,
+    ) async {
+      final _MemoryRecentSites sites = _MemoryRecentSites()
+        ..gate = Completer<void>();
+      await pumpApp(tester, sites: sites);
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MatineeTicket), findsNothing);
+
+      sites.gate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(MatineeTicket), findsOneWidget);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('says when a scanned page has no videos yet', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      share.ctrl.add('https://site.example/article');
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 26));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('No videos here yet. Play the video, then look again.'),
+        findsOneWidget,
+      );
+      await tearDownApp(tester);
+    });
+
+    testWidgets('a narrow phone with large text fits everything', (
+      WidgetTester tester,
+    ) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final _MemoryRecentSites sites = _MemoryRecentSites();
+      for (int i = 0; i < 8; i++) {
+        await sites.record(
+          RecentSite(
+            host: 'a-very-long-site-name-number-$i.example',
+            url: 'https://a-very-long-site-name-number-$i.example/',
+            title: 'مسلسل طويل جدا الحلقة $i - Site with a long name',
+            lastVisitedAtMs: i,
+          ),
+        );
+      }
+      await pumpApp(tester, sites: sites);
+      await openBrowser(tester);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      platform.showPage('https://site.example/watch/1');
+      for (int i = 0; i < 12; i++) {
+        await platform.request('https://cdn.example/$i.mp4');
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final Rect button = tester.getRect(find.byType(FloatingActionButton));
+      final Rect label = tester.getRect(find.text('12 videos'));
+      expect(button.left, greaterThanOrEqualTo(0));
+      expect(button.right, lessThanOrEqualTo(320));
+      expect(button.expandToInclude(label), button);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('the whole address hint fits on the start page', (
+      WidgetTester tester,
+    ) async {
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await pumpApp(tester);
+      await openBrowser(tester);
+      final RenderParagraph hint = tester.renderObject<RenderParagraph>(
+        find.descendant(
+          of: addressField(),
+          matching: find.text('Search or type an address'),
+        ),
+      );
+      expect(hint.didExceedMaxLines, isFalse);
+      expect(
+        hint.getMaxIntrinsicWidth(double.infinity),
+        lessThanOrEqualTo(hint.size.width),
+      );
+      await tearDownApp(tester);
+    });
+
+    testWidgets('an Arabic page title reads from the right', (
+      WidgetTester tester,
+    ) async {
+      final _MemoryRecentSites sites = _MemoryRecentSites();
+      for (final (String host, String title) in <(String, String)>[
+        ('ar.example', 'مسلسل - Site'),
+        ('en.example', 'Site - مسلسل'),
+      ]) {
+        await sites.record(
+          RecentSite(
+            host: host,
+            url: 'https://$host/',
+            title: title,
+            lastVisitedAtMs: 1,
+          ),
+        );
+      }
+      await pumpApp(tester, sites: sites);
+      await openBrowser(tester);
+      TextDirection directionOf(String text) =>
+          tester.renderObject<RenderParagraph>(find.text(text)).textDirection;
+      expect(directionOf('مسلسل - Site'), TextDirection.rtl);
+      expect(directionOf('Site - مسلسل'), TextDirection.ltr);
+      expect(
+        tester.getSize(find.text('مسلسل - Site')).width,
+        greaterThan(300),
+        reason: 'the title fills the row, so it starts at the right edge',
+      );
+      await tearDownApp(tester);
+    });
   });
 }

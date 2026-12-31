@@ -25,6 +25,12 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   /// Scripts passed to [InAppWebViewController.evaluateJavascript].
   final List<String> evaluatedScripts = <String>[];
 
+  /// Whether the native WebView is paused, as `WebView.onPause()` leaves it.
+  bool isPaused = false;
+
+  /// Holds back [InAppWebViewController.getTitle] until completed, if set.
+  Completer<void>? titleGate;
+
   /// Current page URL reported by [InAppWebViewController.getUrl].
   String? currentUrl;
 
@@ -61,6 +67,27 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
     currentUrl = url;
     currentTitle = title;
     params.onLoadStop?.call(controller, WebUri(url));
+  }
+
+  /// Simulates the server answering the page at [url] with [status].
+  void failPageWithStatus(String url, int status) {
+    params.onReceivedHttpError?.call(
+      controller,
+      WebResourceRequest(url: WebUri(url), isForMainFrame: true),
+      WebResourceResponse(statusCode: status),
+    );
+  }
+
+  /// Simulates the page at [url] failing without an answer.
+  void failPageWithoutNetwork(String url) {
+    params.onReceivedError?.call(
+      controller,
+      WebResourceRequest(url: WebUri(url), isForMainFrame: true),
+      WebResourceError(
+        type: WebResourceErrorType.NOT_CONNECTED_TO_INTERNET,
+        description: 'offline',
+      ),
+    );
   }
 
   /// Simulates a main-frame navigation attempt and returns the app's verdict.
@@ -141,7 +168,17 @@ class _FakeController extends PlatformInAppWebViewController {
   }
 
   @override
-  Future<String?> getTitle() async => _platform.currentTitle;
+  Future<String?> getTitle() async {
+    final String? title = _platform.currentTitle;
+    await _platform.titleGate?.future;
+    return title;
+  }
+
+  @override
+  Future<void> pause() async => _platform.isPaused = true;
+
+  @override
+  Future<void> resume() async => _platform.isPaused = false;
 
   @override
   Future<bool> canGoBack() async => _platform.historyDepth > 0;

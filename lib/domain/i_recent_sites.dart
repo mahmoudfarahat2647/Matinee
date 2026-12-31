@@ -30,6 +30,8 @@ abstract interface class IRecentSites {
   Future<List<RecentSite>> list({int limit = defaultLimit});
 
   /// Records a visit to [site], updating its row when [RecentSite.host] exists.
+  ///
+  /// Only the last [defaultLimit] sites are kept.
   Future<void> record(RecentSite site);
 
   /// Removes all recorded recent sites.

@@ -262,6 +262,27 @@ void main() {
     expect(sites.last.host, 'site3.example');
   });
 
+  test('forgets sites that are no longer among the last 8', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    for (int i = 1; i <= 10; i++) {
+      await store.record(
+        RecentSite(
+          host: 'site$i.example',
+          url: 'https://site$i.example/',
+          title: 'Site $i',
+          lastVisitedAtMs: i * 1000,
+        ),
+      );
+    }
+    final List<RecentSite> kept = await store.list(limit: 100);
+    expect(kept.map((RecentSite s) => s.host), <String>[
+      for (int i = 10; i >= 3; i--) 'site$i.example',
+    ]);
+  });
+
   test('revisiting a host updates its row and moves it to the top', () async {
     final SqfliteRecentSites store = SqfliteRecentSites(
       factory: databaseFactoryFfi,

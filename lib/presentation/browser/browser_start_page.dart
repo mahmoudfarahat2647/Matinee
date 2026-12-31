@@ -15,20 +15,21 @@ class BrowserStartPage extends StatelessWidget {
     required this.onOpenSite,
   });
 
-  /// Recently visited sites, newest first.
-  final List<RecentSite> sites;
+  /// Recently visited sites, newest first, or null until they are read.
+  final List<RecentSite>? sites;
 
   /// Called when the user taps a recent site entry.
   final ValueChanged<String> onOpenSite;
 
   @override
   Widget build(BuildContext context) {
+    final List<RecentSite>? sites = this.sites;
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme texts = Theme.of(context).textTheme;
 
     return ColoredBox(
       color: colors.surface,
-      child: Center(
+      child: sites == null ? null : Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
           child: ConstrainedBox(
@@ -135,6 +136,15 @@ class _RecentSiteTile extends StatelessWidget {
   final TextTheme texts;
   final VoidCallback onTap;
 
+  static final RegExp _firstLetterRe = RegExp(r'\p{L}', unicode: true);
+  static final RegExp _rtlRe = RegExp(r'[\u0590-\u08ff\ufb1d-\ufefc]');
+
+  /// The direction [text] is read in, which its first letter decides.
+  static TextDirection _directionOf(String text) =>
+      _rtlRe.hasMatch(_firstLetterRe.stringMatch(text) ?? '')
+      ? TextDirection.rtl
+      : TextDirection.ltr;
+
   @override
   Widget build(BuildContext context) {
     final String label = site.title.trim().isNotEmpty ? site.title : site.host;
@@ -172,11 +182,12 @@ class _RecentSiteTile extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
                       Text(
                         label,
+                        textDirection: _directionOf(label),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: texts.titleSmall,

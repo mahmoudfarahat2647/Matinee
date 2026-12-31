@@ -374,7 +374,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _selectTab(int index) {
     if (_tabIndex == index && (index != 1 || _browserCreated)) return;
-    if (_tabIndex == 1 && index == 0) _browserCtrl.pauseMedia();
+    index == 1 ? _browserCtrl.resume() : _browserCtrl.pauseMedia();
     setState(() {
       _tabIndex = index;
       if (index == 1) _browserCreated = true;
@@ -399,7 +399,9 @@ class _BrowserPageState extends State<BrowserPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('No downloadable video found'),
+          content: const Text(
+            'No videos here yet. Play the video, then look again.',
+          ),
           action: SnackBarAction(label: 'Dismiss', onPressed: () {}),
         ),
       );
@@ -573,7 +575,10 @@ class _BrowserPageState extends State<BrowserPage> {
             onDismiss: () => setState(() => _linkNotice = null),
           );
     final Widget downloadFab = AnimatedDownloadFab(
-      visible: _pageVideos.isNotEmpty,
+      // Videos of a page belong to Browser; an opened video link is offered on
+      // Videos too, where it was pasted.
+      visible: _pageVideos.isNotEmpty &&
+          (_tabIndex == 1 || _pageVideos.hasOpenedLink),
       count: _pageVideos.count,
       onPressed: _showCandidates,
     );
@@ -614,7 +619,8 @@ class _BrowserPageState extends State<BrowserPage> {
                         onReportUrl: _reportUrl,
                         onBeforeLoad: _pageVideos.startPageNavigation,
                         onAddressSubmitted: (_) => _leaveLink(),
-                        onPageStarted: _pageVideos.onPageStarted,
+                        onPageStarted: () =>
+                            setState(_pageVideos.onPageStarted),
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,

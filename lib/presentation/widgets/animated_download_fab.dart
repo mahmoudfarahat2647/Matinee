@@ -2,8 +2,7 @@ import 'package:flutter/material.dart';
 
 /// Floating action button that scales in/out when [visible] changes.
 ///
-/// Shows a [Badge] with [count] when more than one video is available,
-/// and forwards [onPressed] to the inner [FloatingActionButton].
+/// Its label says how many videos there are, such as `3 videos`.
 class AnimatedDownloadFab extends StatefulWidget {
   /// Creates an animated download FAB.
   const AnimatedDownloadFab({
@@ -16,7 +15,7 @@ class AnimatedDownloadFab extends StatefulWidget {
   /// Whether the FAB should be visible (scaled in).
   final bool visible;
 
-  /// Number of downloadable videos; shown as a badge when greater than 1.
+  /// Number of downloadable videos, shown in the label.
   final int count;
 
   /// Called when the FAB is pressed.
@@ -30,6 +29,10 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final Animation<double> _scale;
+
+  /// The last count above zero, so the button never says `0 videos` on its way
+  /// out.
+  late int _shownCount = widget.count;
 
   @override
   void initState() {
@@ -48,6 +51,7 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
   @override
   void didUpdateWidget(AnimatedDownloadFab oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.count > 0) _shownCount = widget.count;
     if (widget.visible != oldWidget.visible) {
       if (widget.visible) {
         _controller.forward();
@@ -65,16 +69,17 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
 
   @override
   Widget build(BuildContext context) {
-    final String label = widget.count == 1
-        ? '1 video'
-        : '${widget.count} videos';
-    return ScaleTransition(
-      scale: _scale,
-      child: FloatingActionButton.extended(
-        onPressed: widget.onPressed,
-        tooltip: 'Download video',
-        icon: const Icon(Icons.download),
-        label: Text(label),
+    final String label = _shownCount == 1 ? '1 video' : '$_shownCount videos';
+    return ExcludeSemantics(
+      excluding: !widget.visible,
+      child: ScaleTransition(
+        scale: _scale,
+        child: FloatingActionButton.extended(
+          onPressed: widget.onPressed,
+          tooltip: 'Download video',
+          icon: const Icon(Icons.download),
+          label: Text(label),
+        ),
       ),
     );
   }
