@@ -132,7 +132,7 @@ class DownloadController extends ChangeNotifier {
       for (final DownloadRecord record in records) {
         final String reason = record.failureReason ?? '';
         final String message = reason.isEmpty
-            ? '${record.job.displayName} did not finish'
+            ? '${record.job?.displayName ?? record.title} did not finish'
             : 'Download failed: $reason';
         onRetryOffer(message, record.job);
       }

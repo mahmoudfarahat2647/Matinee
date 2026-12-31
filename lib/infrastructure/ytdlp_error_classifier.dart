@@ -51,6 +51,14 @@ const List<(MediaFailure, List<String>)> _rules =
     ],
   ),
   (
+    MediaFailure.rateLimited,
+    <String>[
+      'http error 429',
+      'too many requests',
+      'has been rate-limited',
+    ],
+  ),
+  (
     MediaFailure.engineOutdated,
     <String>['confirm you are on the latest version', 'http error 403'],
   ),
@@ -78,7 +86,8 @@ bool mayNeedJavaScript(String stderr) =>
       MediaFailure.privateVideo ||
       MediaFailure.liveStream ||
       MediaFailure.network ||
-      MediaFailure.noSpace => false,
+      MediaFailure.noSpace ||
+      MediaFailure.rateLimited => false,
       _ => true,
     };
 

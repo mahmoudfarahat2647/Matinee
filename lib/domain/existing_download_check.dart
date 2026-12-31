@@ -86,7 +86,8 @@ ExistingDownloadMatch checkExistingDownload({
 
 /// Whether [record] holds what choosing [option] would download.
 bool _isSameChoice(DownloadRecord record, MediaOption? option) {
-  final DownloadJob job = record.job;
+  final DownloadJob? job = record.job;
+  if (job == null) return false;
   if (job is! MediaDownloadJob || option == null) {
     // The address of a file already says which file it is.
     return job is! MediaDownloadJob && option == null;

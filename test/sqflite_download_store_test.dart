@@ -98,6 +98,32 @@ class _NoTransactionDatabase extends Fake implements Database {
     List<Object?>? whereArgs,
     ConflictAlgorithm? conflictAlgorithm,
   }) => _db.update(table, values, where: where, whereArgs: whereArgs);
+
+  @override
+  Future<List<Map<String, Object?>>> rawQuery(
+    String sql, [
+    List<Object?>? arguments,
+  ]) => _db.rawQuery(sql, arguments);
+
+  @override
+  Future<int> insert(
+    String table,
+    Map<String, Object?> values, {
+    String? nullColumnHack,
+    ConflictAlgorithm? conflictAlgorithm,
+  }) => _db.insert(
+    table,
+    values,
+    nullColumnHack: nullColumnHack,
+    conflictAlgorithm: conflictAlgorithm,
+  );
+
+  @override
+  Future<int> delete(
+    String table, {
+    String? where,
+    List<Object?>? whereArgs,
+  }) => _db.delete(table, where: where, whereArgs: whereArgs);
 }
 
 void main() {
@@ -200,8 +226,8 @@ void main() {
     expect(waiting[0].thumbnailPath, '/files/m1.jpg');
     expect(waiting[0].durationMs, 12000);
     expect(waiting[0].qualityLabel, '720p');
-    expect(waiting[0].job.toJson(), mediaJob('m1').toJson());
-    expect(waiting[1].job.toJson(), directJob('d2', name: 'two.mp4').toJson());
+    expect(waiting[0].job!.toJson(), mediaJob('m1').toJson());
+    expect(waiting[1].job!.toJson(), directJob('d2', name: 'two.mp4').toJson());
   });
 
   test('every change checks expected state and reports single row', () async {
@@ -385,6 +411,171 @@ void main() {
       saved.where((DownloadRecord r) => r.id.startsWith('w2-')),
       hasLength(perWriter),
     );
+  });
+
+  test('addReading, fail, retry, and remove work without transactions', () async {
+    final SqfliteDownloadStore screen = SqfliteDownloadStore(
+      factory: _NoTransactionFactory(),
+      path: () async => dbPath,
+    );
+
+    expect(
+      await screen.addReading(
+        id: 'link-1',
+        pageUrl: 'https://example.com/watch',
+        title: 'https://example.com/watch',
+      ),
+      isTrue,
+    );
+    final DownloadRecord reading = (await screen.get('link-1'))!;
+    expect(reading.state, DownloadState.reading);
+    expect(reading.job, isNull);
+    expect(reading.pageUrl, 'https://example.com/watch');
+    expect(await screen.hasUnfinished(), isFalse);
+
+    expect(
+      await screen.transition(
+        jobId: 'link-1',
+        from: DownloadState.reading,
+        to: DownloadState.failed,
+        failureReason: 'No connection. Check your internet.',
+        failureUnseen: false,
+        finishedAtMs: 1234,
+      ),
+      isTrue,
+    );
+    // Screen-owned link failures are never returned as unseen download alerts.
+    expect(await screen.takeUnseenFailures(), isEmpty);
+
+    // Retry clears failure fields and moves back to reading.
+    expect(
+      await screen.transition(
+        jobId: 'link-1',
+        from: DownloadState.failed,
+        to: DownloadState.reading,
+      ),
+      isTrue,
+    );
+    final DownloadRecord retried = (await screen.get('link-1'))!;
+    expect(retried.state, DownloadState.reading);
+    expect(retried.failureReason, isNull);
+    expect(retried.finishedAtMs, isNull);
+
+    expect(
+      await screen.deleteIfState(
+        jobId: 'link-1',
+        expectedState: DownloadState.reading,
+      ),
+      isTrue,
+    );
+    expect(await screen.get('link-1'), isNull);
+  });
+
+  test('v3 to v4 migration keeps rows and is safe if already applied', () async {
+    final Directory v3Dir = Directory.systemTemp.createTempSync('dl_v3_test');
+    final String v3Path = '${v3Dir.path}/downloads.db';
+    try {
+      // Build a real v3 database where job_json is NOT NULL.
+      final Database oldDb = await databaseFactoryFfi.openDatabase(
+        v3Path,
+        options: OpenDatabaseOptions(
+          version: 3,
+          singleInstance: false,
+          onCreate: (Database db, int _) async {
+            await db.execute('''
+              CREATE TABLE downloads (
+                id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                page_url TEXT,
+                video_key TEXT,
+                title TEXT NOT NULL,
+                thumbnail_path TEXT,
+                duration_ms INTEGER,
+                quality_label TEXT,
+                job_json TEXT NOT NULL,
+                progress REAL,
+                failure_reason TEXT,
+                failure_unseen INTEGER NOT NULL DEFAULT 0,
+                use_mobile_data_once INTEGER NOT NULL DEFAULT 0,
+                remove_at_ms INTEGER,
+                file_uri TEXT,
+                file_name TEXT,
+                size_bytes INTEGER,
+                finished_at_ms INTEGER
+              )
+            ''');
+            await db.execute(
+              'CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)',
+            );
+            await db.execute('''
+              CREATE TABLE sites (
+                host TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                last_visited_ms INTEGER NOT NULL
+              )
+            ''');
+            await db.insert('downloads', <String, Object?>{
+              'id': 'old-1',
+              'state': 'saved',
+              'position': 1,
+              'page_url': 'https://example.com/old',
+              'title': 'Old video',
+              'job_json':
+                  '{"type":"direct","id":"old-1","request":{"url":"https://cdn.example.com/old.mp4","suggestedFileName":"old.mp4","detectedAt":"2026-01-01T00:00:00.000Z","kind":"direct"}}',
+              'file_uri': 'content://downloads/old-1',
+              'file_name': 'old.mp4',
+              'size_bytes': 4096,
+              'finished_at_ms': 999,
+            });
+          },
+        ),
+      );
+      await oldDb.close();
+
+      // Upgrade v3 -> v4.
+      final SqfliteDownloadStore upgraded = SqfliteDownloadStore(
+        factory: databaseFactoryFfi,
+        path: () async => v3Path,
+      );
+      final DownloadRecord? kept = await upgraded.get('old-1');
+      expect(kept, isNotNull);
+      expect(kept!.title, 'Old video');
+      expect(kept.fileName, 'old.mp4');
+      expect(
+        await upgraded.addReading(
+          id: 'link-after-v4',
+          pageUrl: 'https://example.com/new',
+          title: 'https://example.com/new',
+        ),
+        isTrue,
+      );
+      expect((await upgraded.get('link-after-v4'))!.job, isNull);
+
+      // Simulate an earlier version setting user_version back to 3 while
+      // leaving the nullable job_json column and rows in place.
+      final Database reopened = await databaseFactoryFfi.openDatabase(
+        v3Path,
+        options: OpenDatabaseOptions(singleInstance: true),
+      );
+      await reopened.execute('PRAGMA user_version = 3');
+      await reopened.close();
+
+      final SqfliteDownloadStore upgradedAgain = SqfliteDownloadStore(
+        factory: databaseFactoryFfi,
+        path: () async => v3Path,
+      );
+      expect((await upgradedAgain.get('old-1'))!.title, 'Old video');
+      expect((await upgradedAgain.get('link-after-v4'))!.job, isNull);
+    } finally {
+      final Database db = await databaseFactoryFfi.openDatabase(
+        v3Path,
+        options: OpenDatabaseOptions(singleInstance: true),
+      );
+      await db.close();
+      if (v3Dir.existsSync()) v3Dir.deleteSync(recursive: true);
+    }
   });
 }
 

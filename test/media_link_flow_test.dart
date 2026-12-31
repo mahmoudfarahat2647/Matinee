@@ -107,7 +107,10 @@ void main() {
   late _FakeUpdater updater;
   late InProcessDownloadQueue queue;
 
-  Future<void> pumpPage(WidgetTester tester) async {
+  Future<void> pumpPage(
+    WidgetTester tester, {
+    MemoryDownloadStore? store,
+  }) async {
     platform = FakeWebViewPlatform();
     InAppWebViewPlatform.instance = platform;
     share = FakeShareGateway();
@@ -118,6 +121,7 @@ void main() {
     queue = InProcessDownloadQueue(
       direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
       storage: storage,
+      store: store,
     );
     await tester.pumpWidget(
       MaterialApp(
@@ -126,6 +130,7 @@ void main() {
           detectUseCase: DetectVideoUseCase(sniffer),
           downloadQueue: queue,
           receiveShareGateway: share,
+          downloadStore: store,
           engineUpdater: updater,
           mediaExtractor: extractor,
         ),
@@ -171,11 +176,12 @@ void main() {
   ) async {
     await pumpPage(tester);
     await shareLink(tester, _link);
-    expect(find.text('Getting video details…'), findsOneWidget);
+    expect(find.text('Reading the link…'), findsOneWidget);
+    expect(find.text(_link), findsOneWidget);
     expect(platform.loadedUrls, isEmpty);
 
     await succeed(tester, 'My clip');
-    expect(find.text('Getting video details…'), findsNothing);
+    expect(find.text('Reading the link…'), findsNothing);
     expect(find.text('My clip'), findsOneWidget);
     expect(find.text('3:32'), findsOneWidget);
     expect(find.text('1080p · MP4 · 84.2 MB'), findsOneWidget);
@@ -207,59 +213,121 @@ void main() {
     await tearDownPage(tester);
   });
 
-  testWidgets('the browser can be opened instead of waiting', (
+  testWidgets('reading a link can be cancelled from its card', (
     WidgetTester tester,
   ) async {
     await pumpPage(tester);
     await shareLink(tester, _link);
-    await tester.tap(find.text('Open in browser'));
-    await settle(tester);
-    ensureBrowserCreated();
+    await tester.tap(find.byTooltip('Cancel'));
     await settle(tester);
     expect(extractor.cancels, greaterThan(0));
-    expect(platform.loadedUrls, <String>[_link]);
+    expect(find.text('Reading the link…'), findsNothing);
+    expect(platform.loadedUrls, isEmpty);
 
     await succeed(tester, 'late');
     expect(find.text('late'), findsNothing);
     await tearDownPage(tester);
   });
 
-  const Map<MediaFailure, String?> banners = <MediaFailure, String?>{
-    MediaFailure.loginRequired: 'This video needs you to sign in.',
-    MediaFailure.privateVideo:
-        'This video is private. Only accounts that were given access can '
-            'download it.',
-    MediaFailure.drmProtected:
-        "This video is DRM-protected and can't be downloaded.",
-    MediaFailure.engineOutdated:
-        'yt-dlp could not read this page. Updating yt-dlp usually fixes it.',
-    MediaFailure.liveStream:
-        "Live streams can't be downloaded. Try again after the stream ends.",
-    MediaFailure.noSpace: 'Not enough free space on this phone.',
-    MediaFailure.network:
-        'No connection to the site. Check your internet and try again.',
-    MediaFailure.unsupported: null,
-    MediaFailure.unknown: null,
-  };
-  banners.forEach((MediaFailure failure, String? text) {
-    final bool opensPage = failure != MediaFailure.drmProtected &&
-        failure != MediaFailure.liveStream;
-    testWidgets('$failure is explained', (WidgetTester tester) async {
+  const Map<MediaFailure, (String, String?)> cards =
+      <MediaFailure, (String, String?)>{
+        MediaFailure.loginRequired: (
+          'You need to sign in to see this video.',
+          'Open',
+        ),
+        MediaFailure.privateVideo: ('This video is private.', 'Open'),
+        MediaFailure.drmProtected: (
+          'This video is protected and can’t be saved.',
+          null,
+        ),
+        MediaFailure.engineOutdated: (
+          'This site has changed. Update the video engine.',
+          'Update',
+        ),
+        MediaFailure.liveStream: (
+          'This is live. Share it again when it ends.',
+          null,
+        ),
+        MediaFailure.noSpace: ('Your phone is out of space.', 'Retry'),
+        MediaFailure.network: ('No connection. Check your internet.', 'Retry'),
+        MediaFailure.unsupported: ('No video found in this link.', 'Open'),
+        MediaFailure.rateLimited: (
+          'This site is limiting downloads. Try again later.',
+          'Retry',
+        ),
+        MediaFailure.linkExpired: (
+          'This link has expired. Open the page again.',
+          'Open page',
+        ),
+        MediaFailure.saveFailed: ('Couldn’t save the file. Try again.', 'Retry'),
+        MediaFailure.unknown: ('Couldn’t read this link.', 'Open'),
+      };
+  cards.forEach((MediaFailure failure, (String, String?) expected) {
+    final (String text, String? button) = expected;
+    testWidgets('$failure shows its card and never auto-opens browser', (
+      WidgetTester tester,
+    ) async {
       await pumpPage(tester);
       await shareLink(tester, _link);
       await fail(tester, failure);
 
-      expect(platform.loadedUrls, opensPage ? <String>[_link] : isEmpty);
-      if (text == null) {
-        expect(find.byTooltip('Dismiss message'), findsNothing);
-      } else {
-        expect(find.text(text), findsOneWidget);
-        await tester.tap(find.byTooltip('Dismiss message'));
-        await settle(tester);
-        expect(find.text(text), findsNothing);
+      expect(platform.loadedUrls, isEmpty);
+      expect(find.text(text), findsOneWidget);
+      if (button != null) {
+        expect(find.text(button), findsOneWidget);
       }
+      await tester.tap(find.byTooltip('Remove'));
+      await settle(tester);
+      expect(find.text(text), findsNothing);
       await tearDownPage(tester);
     });
+  });
+
+  testWidgets('Open and Open page open the Browser tab', (
+    WidgetTester tester,
+  ) async {
+    await pumpPage(tester);
+    await shareLink(tester, _link);
+    await fail(tester, MediaFailure.unsupported);
+    await tester.tap(find.text('Open'));
+    await settle(tester);
+    ensureBrowserCreated();
+    await settle(tester);
+    expect(platform.loadedUrls, <String>[_link]);
+    await tearDownPage(tester);
+
+    await pumpPage(tester);
+    await shareLink(tester, _link);
+    await fail(tester, MediaFailure.linkExpired);
+    await tester.tap(find.text('Open page'));
+    await settle(tester);
+    ensureBrowserCreated();
+    await settle(tester);
+    expect(platform.loadedUrls, <String>[_link]);
+    await tearDownPage(tester);
+  });
+
+  testWidgets('a failed card stays after restart until retried or removed', (
+    WidgetTester tester,
+  ) async {
+    final MemoryDownloadStore store = MemoryDownloadStore();
+    await pumpPage(tester, store: store);
+    await shareLink(tester, _link);
+    await fail(tester, MediaFailure.network);
+    expect(find.text('No connection. Check your internet.'), findsOneWidget);
+    await tearDownPage(tester);
+
+    // Reopen with the same store.
+    await pumpPage(tester, store: store);
+    await settle(tester);
+    expect(find.text('No connection. Check your internet.'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Remove'));
+    await settle(tester);
+    expect(find.text('No connection. Check your internet.'), findsNothing);
+    expect(store.rows, isEmpty);
+    await tearDownPage(tester);
   });
 
   testWidgets('a lost connection can be retried', (WidgetTester tester) async {
@@ -274,7 +342,7 @@ void main() {
     await tearDownPage(tester);
   });
 
-  testWidgets('updating yt-dlp tries the link again', (
+  testWidgets('updating the engine tries the link again', (
     WidgetTester tester,
   ) async {
     await pumpPage(tester);
@@ -287,6 +355,20 @@ void main() {
     await tearDownPage(tester);
   });
 
+  testWidgets('Update waits for a running download then reads again', (
+    WidgetTester tester,
+  ) async {
+    await pumpPage(tester);
+    await shareLink(tester, _link);
+    await fail(tester, MediaFailure.engineOutdated);
+    updater.error = const EngineBusyException();
+    await tester.tap(find.text('Update'));
+    await settle(tester);
+    expect(find.text('Waiting for download to finish…'), findsOneWidget);
+    expect(updater.updates, 1);
+    await tearDownPage(tester);
+  });
+
   testWidgets('an update that changes nothing or fails says so', (
     WidgetTester tester,
   ) async {
@@ -296,24 +378,26 @@ void main() {
     updater.error = StateError('offline');
     await tester.tap(find.text('Update'));
     await settle(tester);
-    expect(
-      find.text('Update failed. Check your internet and try again.'),
-      findsOneWidget,
-    );
-    updater.error = const EngineBusyException();
-    await tester.tap(find.text('Update'));
-    await settle(tester);
-    expect(
-      find.text('Wait for the current download to finish, then update.'),
-      findsOneWidget,
-    );
+    expect(find.text('Couldn’t update. Check your internet.'), findsOneWidget);
     updater
       ..error = null
       ..result = EngineUpdate.alreadyLatest;
     await tester.tap(find.text('Update'));
     await settle(tester);
-    expect(find.text('yt-dlp is up to date'), findsOneWidget);
+    expect(find.text('Up to date'), findsOneWidget);
     expect(extractor.urls, hasLength(1));
+    await tearDownPage(tester);
+  });
+
+  testWidgets('a share with no link shows a message and adds nothing', (
+    WidgetTester tester,
+  ) async {
+    final MemoryDownloadStore store = MemoryDownloadStore();
+    await pumpPage(tester, store: store);
+    await shareLink(tester, 'hello world without any link');
+    expect(find.text('No link in what you shared'), findsOneWidget);
+    expect(extractor.urls, isEmpty);
+    expect(store.rows, isEmpty);
     await tearDownPage(tester);
   });
 
@@ -335,7 +419,7 @@ void main() {
     extractor.answers.first.complete(<MediaInfo>[_info('first')]);
     await settle(tester);
     expect(find.text('first'), findsNothing);
-    expect(find.text('Getting video details…'), findsOneWidget);
+    expect(find.text('Reading the link…'), findsOneWidget);
 
     await succeed(tester, 'second');
     expect(find.text('second'), findsOneWidget);
@@ -363,7 +447,7 @@ void main() {
     await tester.tap(find.text('Go'));
     await settle(tester);
     expect(extractor.urls, hasLength(1));
-    expect(find.text('Getting video details…'), findsNothing);
+    expect(find.text('Reading the link…'), findsNothing);
     expect(platform.loadedUrls, <String>['https://example.com/x']);
     await tearDownPage(tester);
   });

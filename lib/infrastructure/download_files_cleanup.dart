@@ -258,12 +258,14 @@ class _Retention {
     final Set<String> savedInfoNames = <String>{};
 
     for (final DownloadRecord row in rows) {
-      final DownloadJob job = row.job;
+      final DownloadJob? job = row.job;
       final String? infoName =
           job is MediaDownloadJob && job.infoFilePath.isNotEmpty
           ? DownloadFilesCleanup._baseName(job.infoFilePath)
           : null;
       switch (row.state) {
+        case DownloadState.reading:
+          break;
         case DownloadState.waiting:
         case DownloadState.running:
           alwaysKeepFolders.add(row.id);

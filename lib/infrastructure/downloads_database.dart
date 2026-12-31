@@ -16,7 +16,7 @@ class DownloadsDatabase {
        _path = path ?? _defaultPath;
 
   /// Current schema version for `downloads.db`.
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
 
   /// Name of the downloads table.
   static const String downloadsTable = 'downloads';
@@ -79,12 +79,24 @@ class DownloadsDatabase {
       if (oldVersion < 3) {
         await _createSitesTable(db);
       }
+      if (oldVersion < 4) {
+        await _makeJobJsonNullable(db);
+      }
     },
   );
 
-  static Future<void> _createDownloadsTable(Database db) async {
+  static const String _downloadsColumns =
+      'id, state, position, page_url, video_key, title, thumbnail_path, '
+      'duration_ms, quality_label, job_json, progress, failure_reason, '
+      'failure_unseen, use_mobile_data_once, remove_at_ms, file_uri, '
+      'file_name, size_bytes, finished_at_ms';
+
+  static Future<void> _createDownloadsTable(
+    Database db, {
+    String table = downloadsTable,
+  }) async {
     await db.execute('''
-          CREATE TABLE $downloadsTable (
+          CREATE TABLE $table (
             id TEXT PRIMARY KEY,
             state TEXT NOT NULL,
             position INTEGER NOT NULL,
@@ -94,7 +106,7 @@ class DownloadsDatabase {
             thumbnail_path TEXT,
             duration_ms INTEGER,
             quality_label TEXT,
-            job_json TEXT NOT NULL,
+            job_json TEXT,
             progress REAL,
             failure_reason TEXT,
             failure_unseen INTEGER NOT NULL DEFAULT 0,
@@ -106,8 +118,37 @@ class DownloadsDatabase {
             finished_at_ms INTEGER
           )
         ''');
+    if (table == downloadsTable) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_downloads_state_position '
+        'ON $downloadsTable (state, position)',
+      );
+    }
+  }
+
+  static Future<void> _makeJobJsonNullable(Database db) async {
+    // An earlier version of the app sets the version back but leaves the
+    // updated table, so skip rebuilding when job_json is already nullable.
+    final List<Map<String, Object?>> columns = await db.rawQuery(
+      'PRAGMA table_info($downloadsTable)',
+    );
+    final bool alreadyNullable = columns.any(
+      (Map<String, Object?> col) =>
+          col['name'] == 'job_json' && (col['notnull'] as int? ?? 1) == 0,
+    );
+    if (alreadyNullable) return;
+
+    const String tempTable = '${downloadsTable}_v4';
+    await db.execute('DROP TABLE IF EXISTS $tempTable');
+    await _createDownloadsTable(db, table: tempTable);
     await db.execute(
-      'CREATE INDEX idx_downloads_state_position '
+      'INSERT INTO $tempTable ($_downloadsColumns) '
+      'SELECT $_downloadsColumns FROM $downloadsTable',
+    );
+    await db.execute('DROP TABLE $downloadsTable');
+    await db.execute('ALTER TABLE $tempTable RENAME TO $downloadsTable');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_downloads_state_position '
       'ON $downloadsTable (state, position)',
     );
   }

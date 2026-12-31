@@ -2,9 +2,12 @@ import 'download_job.dart';
 
 /// Stored state of a row in the downloads database.
 ///
-/// Reading-the-link and needs-an-answer states arrive with Home in 1.2; paused
-/// and waiting-for-Wi-Fi arrive in 1.3 and 1.4.
+/// Reading-the-link rows are owned by the screen before a download job exists;
+/// paused and waiting-for-Wi-Fi arrive in 1.3 and 1.4.
 enum DownloadState {
+  /// Reading a link before a download job exists.
+  reading,
+
   /// Waiting for its turn to run.
   waiting,
 
@@ -29,7 +32,7 @@ class DownloadRecord {
     required this.state,
     required this.position,
     required this.title,
-    required this.job,
+    this.job,
     this.pageUrl,
     this.videoKey,
     this.thumbnailPath,
@@ -46,7 +49,7 @@ class DownloadRecord {
     this.finishedAtMs,
   });
 
-  /// Unique download id, matching [DownloadJob.id].
+  /// Unique download id, matching [DownloadJob.id] when [job] is present.
   final String id;
 
   /// Current stored state.
@@ -58,8 +61,8 @@ class DownloadRecord {
   /// Display title at the time the row was created.
   final String title;
 
-  /// Serialized download job needed to run or retry it.
-  final DownloadJob job;
+  /// Serialized download job needed to run or retry it, or null for a link.
+  final DownloadJob? job;
 
   /// Source page address, when known.
   final String? pageUrl;

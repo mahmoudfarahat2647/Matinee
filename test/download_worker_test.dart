@@ -448,7 +448,7 @@ void main() {
       await pumpEventQueue();
       expect(direct.started, isEmpty);
       expect(seen.single.phase, DownloadPhase.failed);
-      expect(seen.single.message, 'Not enough free space on this phone.');
+      expect(seen.single.message, 'Your phone is out of space.');
       expect(seen.single.job!.id, 'a');
       expect(idles, 1);
 
@@ -594,7 +594,7 @@ void main() {
       (DownloadSnapshot s) => s.phase == DownloadPhase.failed,
     );
     expect(failed.jobId, 'a');
-    expect(failed.message, 'broken');
+    expect(failed.message, 'The download stopped. Try again.');
     expect(direct.started, hasLength(2));
   });
 
@@ -716,12 +716,15 @@ void main() {
 
   test('yt-dlp failures are explained', () async {
     const Map<MediaFailure, String> texts = <MediaFailure, String>{
-      MediaFailure.noSpace: 'Not enough free space on this phone.',
-      MediaFailure.network:
-          'No connection to the site. Check your internet and try again.',
+      MediaFailure.noSpace: 'Your phone is out of space.',
+      MediaFailure.network: 'No connection. Check your internet.',
       MediaFailure.engineOutdated:
-          'The site refused the download. Updating yt-dlp usually fixes it.',
-      MediaFailure.unknown: 'raw words',
+          'This site has changed. Update the video engine.',
+      MediaFailure.rateLimited:
+          'This site is limiting downloads. Try again later.',
+      MediaFailure.linkExpired: 'This link has expired. Open the page again.',
+      MediaFailure.saveFailed: 'Couldn’t save the file. Try again.',
+      MediaFailure.unknown: 'The download stopped. Try again.',
     };
     for (final (int index, MapEntry<MediaFailure, String> entry)
         in texts.entries.indexed) {
@@ -743,7 +746,7 @@ void main() {
     await pumpEventQueue();
     media.answer.complete('/tmp/a/media.mp4');
     await pumpEventQueue();
-    expect(seen.last.message, 'Not enough free space on this phone.');
+    expect(seen.last.message, 'Your phone is out of space.');
     expect(media.discarded, <String>['a']);
     // Retry reads it again.
     expect(media.discardedInfoFiles, <String>['']);
@@ -757,14 +760,14 @@ void main() {
       "'/c/vd_1.tmp' (OS Error: No space left on device, errno = 28)",
     );
     await pumpEventQueue();
-    expect(seen.last.message, 'Not enough free space on this phone.');
+    expect(seen.last.message, 'Your phone is out of space.');
 
     storage.error = Exception('write failed: ENOSPC (No space left on device)');
     await worker.add(file('b'));
     await pumpEventQueue();
     direct.complete('/tmp/b');
     await pumpEventQueue();
-    expect(seen.last.message, 'Not enough free space on this phone.');
+    expect(seen.last.message, 'Your phone is out of space.');
   });
 
   test('a failure nobody saw is kept unseen for the next open', () async {
@@ -792,7 +795,7 @@ void main() {
 
     final List<DownloadRecord> unseen = await store.takeUnseenFailures();
     expect(unseen.map((DownloadRecord r) => r.id), <String>['unseen']);
-    expect(unseen.single.failureReason, 'x');
+    expect(unseen.single.failureReason, 'The download stopped. Try again.');
     expect((await store.get('seen'))!.state, DownloadState.failed);
     expect((await store.get('seen'))!.failureUnseen, isFalse);
   });
