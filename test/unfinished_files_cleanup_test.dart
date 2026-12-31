@@ -16,6 +16,21 @@ class _FailingStore extends MemoryDownloadStore {
   }
 }
 
+/// Retries [retriedId] as soon as the failed rows were listed.
+class _RetryingStore extends MemoryDownloadStore {
+  _RetryingStore(this.retriedId);
+
+  final String retriedId;
+
+  @override
+  Future<List<DownloadRecord>> listByState(Set<DownloadState> states) async {
+    final List<DownloadRecord> listed = await super.listByState(states);
+    final DownloadJob? job = rows[retriedId]?.job;
+    if (job != null) await addWaiting(job);
+    return listed;
+  }
+}
+
 void main() {
   late Directory files;
   late Directory mediaDir;
@@ -237,6 +252,29 @@ void main() {
     expect(await cleanup().sizeBytes(), 120);
     await cleanup().clear();
     expect(sharedInfo.existsSync(), isFalse);
+  });
+
+  test('a download retried meanwhile keeps its files', () async {
+    store = _RetryingStore('retried');
+    final Directory failedFolder = createFolder('failed', 100);
+    addRow(
+      id: 'failed',
+      state: DownloadState.failed,
+      job: mediaJob('failed'),
+    );
+    final Directory retriedFolder = createFolder('retried', 100);
+    final File retriedInfo = createInfo('info_retried.json', 10);
+    addRow(
+      id: 'retried',
+      state: DownloadState.failed,
+      job: mediaJob('retried'),
+    );
+
+    await cleanup().clear();
+
+    expect(failedFolder.existsSync(), isFalse);
+    expect(retriedFolder.existsSync(), isTrue);
+    expect(retriedInfo.existsSync(), isTrue);
   });
 
   test('unreadable database measures zero and deletes nothing', () async {

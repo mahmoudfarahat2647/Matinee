@@ -13,6 +13,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _MemorySettingsStore implements ISettingsStore {
+  _MemorySettingsStore({this.themeGate});
+
+  /// Holds the answer of [getTheme] back until completed.
+  final Completer<void>? themeGate;
   PreferredQuality quality = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
 
@@ -25,7 +29,11 @@ class _MemorySettingsStore implements ISettingsStore {
   }
 
   @override
-  Future<AppTheme> getTheme() async => theme;
+  Future<AppTheme> getTheme() async {
+    final AppTheme stored = theme;
+    await themeGate?.future;
+    return stored;
+  }
 
   @override
   Future<void> setTheme(AppTheme value) async {
@@ -37,11 +45,13 @@ class _FakeUpdater implements IEngineUpdater {
   _FakeUpdater({this.onUpdate});
 
   String versionText = '2026.12.28';
+  bool broken = false;
   Future<EngineUpdate> Function()? onUpdate;
   int updateCalls = 0;
 
   @override
-  Future<String> version() async => versionText;
+  Future<String> version() async =>
+      broken ? throw StateError('cannot run') : versionText;
 
   @override
   Future<EngineUpdate> update() async {
@@ -53,9 +63,12 @@ class _FakeUpdater implements IEngineUpdater {
 }
 
 class _FakeUnfinishedFiles implements IUnfinishedFiles {
-  _FakeUnfinishedFiles(this.bytes);
+  _FakeUnfinishedFiles(this.bytes, {this.undeletable = 0});
 
   int bytes;
+
+  /// Bytes that [clear] cannot delete.
+  final int undeletable;
   int clearCalls = 0;
 
   @override
@@ -64,7 +77,7 @@ class _FakeUnfinishedFiles implements IUnfinishedFiles {
   @override
   Future<void> clear() async {
     clearCalls++;
-    bytes = 0;
+    bytes = undeletable;
   }
 }
 
@@ -80,13 +93,19 @@ class _FakeBrowserData implements IBrowserData {
 }
 
 class _FakeNotificationSettings implements INotificationSettings {
-  _FakeNotificationSettings({this.enabled = false});
+  _FakeNotificationSettings({this.enabled = false, this.gate});
 
   bool enabled;
+
+  /// Holds the answer of [areEnabled] back until completed.
+  final Completer<void>? gate;
   int openCalls = 0;
 
   @override
-  Future<bool> areEnabled() async => enabled;
+  Future<bool> areEnabled() async {
+    await gate?.future;
+    return enabled;
+  }
 
   @override
   Future<void> openSettings() async {
@@ -149,6 +168,8 @@ void main() {
     expect(find.text('Unfinished files'), findsOneWidget);
     expect(find.text('Browser data'), findsOneWidget);
     expect(find.text('Updates'), findsOneWidget);
+    // Only the engine is checked; an app update is not part of this screen yet.
+    expect(find.text('Video engine'), findsOneWidget);
     expect(find.text('About'), findsOneWidget);
     expect(find.text('Licenses and source code'), findsOneWidget);
 
@@ -157,6 +178,43 @@ void main() {
     expect(find.text('Playback speed'), findsNothing);
     expect(find.text('Download'), findsNothing);
     expect(find.text('Install'), findsNothing);
+  });
+
+  testWidgets('the choices of a setting share a line', (
+    WidgetTester tester,
+  ) async {
+    await pumpSettings(tester);
+
+    double top(String label) => tester.getTopLeft(find.text(label)).dy;
+    // Letters are wider in tests, so not all five qualities fit here.
+    expect(top('Great'), top('Ask'));
+    expect(top('Dark'), top('Auto'));
+    expect(top('Light'), top('Auto'));
+  });
+
+  testWidgets('a choice made while the stored ones load is kept', (
+    WidgetTester tester,
+  ) async {
+    final Completer<void> gate = Completer<void>();
+    final _MemorySettingsStore store = _MemorySettingsStore(themeGate: gate);
+    await pumpSettings(tester, store: store);
+
+    await tester.tap(find.text('Good'));
+    await tester.tap(find.text('Light'));
+    await tester.pumpAndSettle();
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(
+        '720p. If a video doesn’t have it, you get the next one down.',
+      ),
+      findsOneWidget,
+    );
+    // Choosing Dark again must not be taken for the theme in use.
+    await tester.tap(find.text('Dark'));
+    await tester.pumpAndSettle();
+    expect(store.theme, AppTheme.dark);
   });
 
   testWidgets('preferred quality is saved, shown and remembered', (
@@ -236,6 +294,61 @@ void main() {
     );
   });
 
+  testWidgets('notifications are not called off before Android answers', (
+    WidgetTester tester,
+  ) async {
+    final Completer<void> gate = Completer<void>();
+    await pumpSettings(
+      tester,
+      notifications: _FakeNotificationSettings(enabled: true, gate: gate),
+    );
+    expect(find.text('Off'), findsNothing);
+    expect(find.text('You won’t see progress or questions'), findsNothing);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('On'), findsOneWidget);
+  });
+
+  testWidgets('notifications are asked about again after coming back', (
+    WidgetTester tester,
+  ) async {
+    final _FakeNotificationSettings notifications =
+        _FakeNotificationSettings(enabled: true);
+    await pumpSettings(tester, notifications: notifications);
+    expect(find.text('On'), findsOneWidget);
+
+    notifications.enabled = false;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Off'), findsOneWidget);
+  });
+
+  testWidgets('only what was really deleted is called cleared', (
+    WidgetTester tester,
+  ) async {
+    const int megabyte = 1024 * 1024;
+    await pumpSettings(
+      tester,
+      unfinished: _FakeUnfinishedFiles(
+        84 * megabyte,
+        undeletable: 80 * megabyte,
+      ),
+    );
+
+    await tester.tap(find.byKey(const Key('clear-unfinished')));
+    await tester.pumpAndSettle();
+    expect(find.text('4 MB cleared'), findsOneWidget);
+    expect(find.text('80 MB from downloads that failed'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('clear-unfinished')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('cleared'), findsNothing);
+  });
+
   testWidgets('unfinished files show their size and clear them', (
     WidgetTester tester,
   ) async {
@@ -307,6 +420,33 @@ void main() {
     expect(browserData.clearCalls, 1);
     expect(cleared, 1);
     expect(find.text('Browser data cleared'), findsOneWidget);
+  });
+
+  testWidgets('browser data that was not cleared is not called cleared', (
+    WidgetTester tester,
+  ) async {
+    int refreshed = 0;
+    await pumpSettings(
+      tester,
+      browserData: _FakeBrowserData()..fail = true,
+      onBrowserDataCleared: () => refreshed++,
+    );
+
+    await tester.tap(find.byKey(const Key('clear-browser-data')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm-clear-browser-data')));
+    await tester.pumpAndSettle();
+    expect(find.text('Browser data cleared'), findsNothing);
+    // Part of it may be gone, such as the recent sites.
+    expect(refreshed, 1);
+  });
+
+  testWidgets('says when the engine cannot run', (WidgetTester tester) async {
+    await pumpSettings(tester, updater: _FakeUpdater()..broken = true);
+    expect(
+      find.text('yt-dlp is not available on this device'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('check for updates says when the engine is up to date', (

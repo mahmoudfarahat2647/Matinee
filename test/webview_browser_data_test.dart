@@ -39,7 +39,7 @@ void main() {
     expect(siteData, 1);
   });
 
-  test('still clears the rest when one step fails', () async {
+  test('clears the rest when one step fails, and then says so', () async {
     final _FakeRecentSites sites = _FakeRecentSites()..fail = true;
     int cookies = 0;
     int siteData = 0;
@@ -52,7 +52,7 @@ void main() {
       deleteSiteData: () async => siteData++,
     );
 
-    await data.clear();
+    await expectLater(data.clear(), throwsStateError);
 
     expect(sites.clearCalls, 1);
     expect(cookies, 1);

@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
+import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
@@ -88,11 +90,23 @@ class _FakeExtractor implements IMediaExtractor {
 }
 
 class _FakeUpdater implements IEngineUpdater {
+  bool busy = false;
+  int updateCalls = 0;
+
   @override
   Future<String> version() async => '2026.12.12';
 
   @override
-  Future<EngineUpdate> update() async => EngineUpdate.alreadyLatest;
+  Future<EngineUpdate> update() async {
+    updateCalls++;
+    if (busy) throw const EngineBusyException();
+    return EngineUpdate.alreadyLatest;
+  }
+}
+
+class _FakeBrowserData implements IBrowserData {
+  @override
+  Future<void> clear() async {}
 }
 
 class _UnusedDownloader implements IFileDownloader {
@@ -319,6 +333,7 @@ void main() {
     late FakeShareGateway share;
     late _FakeExtractor extractor;
     late InProcessDownloadQueue queue;
+    late _FakeUpdater updater;
     String? clipboardText;
 
     Future<void> pumpHome(WidgetTester tester) async {
@@ -326,6 +341,7 @@ void main() {
       InAppWebViewPlatform.instance = platform;
       share = FakeShareGateway();
       extractor = _FakeExtractor();
+      updater = _FakeUpdater();
       clipboardText = null;
       final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
       final _UnusedStorage storage = _UnusedStorage();
@@ -343,7 +359,8 @@ void main() {
             detectUseCase: DetectVideoUseCase(sniffer),
             downloadQueue: queue,
             receiveShareGateway: share,
-            engineUpdater: _FakeUpdater(),
+            engineUpdater: updater,
+            browserData: _FakeBrowserData(),
             mediaExtractor: extractor,
             readClipboard: () async => clipboardText,
           ),
@@ -614,6 +631,111 @@ void main() {
       );
       expect(find.text('yt-dlp 2026.12.12'), findsOneWidget);
       expect(find.text('Check for updates'), findsOneWidget);
+      await tearDownHome(tester);
+    });
+
+    /// Shows all of Settings at once, so that nothing has to be scrolled.
+    Future<void> openTallSettings(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(800, 2200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Preferred quality'), findsOneWidget);
+    }
+
+    testWidgets('a shared link closes Settings', (WidgetTester tester) async {
+      await pumpHome(tester);
+      await openTallSettings(tester);
+      await tester.tap(find.text('Licenses and source code'));
+      await tester.pumpAndSettle();
+
+      share.ctrl.add('https://example.com/watch/1');
+      await tester.pumpAndSettle();
+      expect(extractor.urls, <String>['https://example.com/watch/1']);
+      expect(find.text('Clip title'), findsOneWidget);
+
+      // Settings must not wait behind the qualities of the link either.
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Preferred quality'), findsNothing);
+      expect(find.text('Videos'), findsOneWidget);
+      await tearDownHome(tester);
+    });
+
+    testWidgets('a message in Settings does not lose a Retry offer', (
+      WidgetTester tester,
+    ) async {
+      await pumpHome(tester);
+      queue.publish(
+        DownloadSnapshot(
+          jobId: 'old',
+          name: 'old.mp4',
+          phase: DownloadPhase.failed,
+          message: 'broken',
+          job: DirectDownloadJob(
+            id: 'old',
+            request: DownloadRequest(
+              url: 'https://cdn.example.com/old.mp4',
+              suggestedFileName: 'old.mp4',
+              detectedAt: DateTime(2026),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Download failed: broken'), findsOneWidget);
+
+      await openTallSettings(tester);
+      await tester.tap(find.byKey(const Key('clear-browser-data')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-clear-browser-data')));
+      await tester.pumpAndSettle();
+      expect(find.text('Browser data cleared'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Browser data cleared'), findsNothing);
+      expect(find.text('Download failed: broken'), findsOneWidget);
+      await tearDownHome(tester);
+    });
+
+    testWidgets('an update waits for the running download without asking on', (
+      WidgetTester tester,
+    ) async {
+      await pumpHome(tester);
+      await openTallSettings(tester);
+      queue.publish(
+        const DownloadSnapshot(
+          jobId: 'running',
+          name: 'running.mp4',
+          phase: DownloadPhase.downloading,
+        ),
+      );
+      updater.busy = true;
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('check-for-updates')));
+      for (int second = 0; second < 10; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      // Every question downloads the new engine before it hears it is in use.
+      expect(updater.updateCalls, 1);
+      expect(find.text('Checking…'), findsOneWidget);
+
+      updater.busy = false;
+      queue.publish(
+        const DownloadSnapshot(
+          jobId: 'running',
+          name: 'running.mp4',
+          phase: DownloadPhase.cancelled,
+        ),
+      );
+      for (int second = 0; second < 4; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(updater.updateCalls, 2);
+      expect(find.text('Up to date'), findsOneWidget);
       await tearDownHome(tester);
     });
   });
