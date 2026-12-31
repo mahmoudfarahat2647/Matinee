@@ -40,6 +40,8 @@ FILES_DIR = f"/data/data/{PACKAGE}/files"
 FILES_MEDIA = f"{FILES_DIR}/media"
 FILES_DOWNLOADS = f"{FILES_DIR}/downloads"
 FILES_THUMBNAILS = f"{FILES_DIR}/thumbnails"
+NO_BACKUP_ENGINE = f"/data/data/{PACKAGE}/no_backup/youtubedl-android"
+ENGINE_PREFS = f"/data/data/{PACKAGE}/shared_prefs/youtubedl-android.xml"
 TITLE = "Smoke clip فيديو"
 YTDLP_VERSION = "2026.12.12"
 _rooted = False
@@ -1224,6 +1226,121 @@ def check_update_install(
     )
 
 
+def engine_is_prepared():
+    """Returns True once yt-dlp, Python and FFmpeg have all finished unpacking."""
+    ensure_root()
+    script = (
+        f"test -f {shlex.quote(NO_BACKUP_ENGINE + '/yt-dlp/yt-dlp/__main__.py')} "
+        f"&& grep -q pythonLibVersion {shlex.quote(ENGINE_PREFS)} 2>/dev/null "
+        f"&& grep -q ffmpegLibVersion {shlex.quote(ENGINE_PREFS)} 2>/dev/null "
+        "&& echo ready"
+    )
+    return adb("shell", script, check=False).strip() == "ready"
+
+
+def freeze_while_engine_prepares():
+    """Opens the app and stops its process halfway through preparing the engine.
+
+    Returns the process id. While it is stopped the engine cannot finish, so what
+    follows does not race with it; the caller ends the process or lets it go on.
+    """
+    ensure_root()
+    opened_at = adb("shell", "date +%s.%3N").strip()
+    reopen()
+    # Android writes this event once the first screen is drawn. A screen that
+    # waited for the engine would be drawn only after the engine is done.
+    drawn = (
+        f"logcat -d -b events -T {opened_at} "
+        f"| grep wm_activity_launch_time | grep -qF {shlex.quote(ACTIVITY)}"
+    )
+    poll = (
+        "i=0; "
+        f"until [ -d {shlex.quote(NO_BACKUP_ENGINE)} ] && {drawn}; do "
+        "[ $i -lt 300 ] || { echo NOT_STARTED; exit 0; }; "
+        "sleep 0.1; i=$((i + 1)); "
+        "done; "
+        f"pid=$(pidof {PACKAGE}); kill -STOP $pid; "
+        f"if grep -q ffmpegLibVersion {shlex.quote(ENGINE_PREFS)} 2>/dev/null; then "
+        "kill -CONT $pid; echo ALREADY_DONE; "
+        "else "
+        "echo IN_PROGRESS $pid; "
+        "fi"
+    )
+    state, _, pid = adb("shell", poll).strip().partition(" ")
+    assert state == "IN_PROGRESS" and pid.isdigit(), (
+        f"expected a drawn screen with the engine still preparing, got {state!r} {pid!r}"
+    )
+    print("ok: first screen is drawn while the video engine is still preparing", flush=True)
+    return pid
+
+
+def share_while_engine_prepares(url):
+    """Opens a freshly cleared app and shares [url] while the engine is still unpacking."""
+    ensure_root()
+    adb("shell", "input keyevent KEYCODE_HOME")
+    adb("shell", f"am force-stop {PACKAGE}")
+    adb("shell", f"pm clear {PACKAGE}")
+    adb("shell", f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+    assert not list_dir(NO_BACKUP_ENGINE), (
+        f"engine files survived pm clear: {list_dir(NO_BACKUP_ENGINE)}"
+    )
+    time.sleep(1.5)
+    pid = freeze_while_engine_prepares()
+    adb(
+        "shell",
+        "am start -f 0x18000000 -a android.intent.action.SEND -t text/plain "
+        f"--es android.intent.extra.TEXT {shlex.quote(url)} -n {ACTIVITY}",
+    )
+    adb("shell", f"kill -CONT {pid}")
+    print("ok: shared link while video engine was still preparing", flush=True)
+
+
+def check_engine_prepare(server):
+    """Checks that the engine is prepared on open, also after a kill, and sharing mid-prepare."""
+    base = f"http://10.0.2.2:{server.server_port}"
+    ensure_root()
+    assert not list_dir(NO_BACKUP_ENGINE), (
+        f"engine already unpacked before first launch: {list_dir(NO_BACKUP_ENGINE)}"
+    )
+    adb("shell", f"kill -9 {freeze_while_engine_prepares()}")
+    wait_for(
+        "app is killed while the video engine is preparing",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
+    )
+    assert not engine_is_prepared(), "engine was complete before the app was killed"
+    reopen()
+    wait_for("first screen opens after the kill", lambda: on_screen("Paste video URL"))
+    wait_for(
+        "video engine finishes preparing in background",
+        engine_is_prepared,
+        timeout=60,
+    )
+
+    share_while_engine_prepares(f"{base}/watch.html")
+    wait_for(
+        "link shared during prepare shows title",
+        lambda: on_screen(TITLE),
+        timeout=90,
+    )
+    wait_for(
+        "link shared during prepare shows qualities",
+        lambda: on_screen("720p ·"),
+        timeout=30,
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+    adb("shell", f"am force-stop {PACKAGE}")
+    wait_for(
+        "app stops before cold-start share checks",
+        lambda: not adb("shell", f"pidof {PACKAGE}", check=False).strip(),
+        timeout=20,
+    )
+    print(
+        "ok: video engine prepares in background and reads links shared mid-prepare",
+        flush=True,
+    )
+
+
 def check_sharing_and_saving(server, folder, clip_size, expected):
     """Shares links into the app and saves the same direct video twice."""
     share("Look https://example.com/cold-start")
@@ -1341,6 +1458,7 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
         adb("shell", f"printf 'keep-me' > {existing_file}")
 
         if part in (None, "sharing"):
+            check_engine_prepare(server)
             check_sharing_and_saving(server, folder, len(clip), expected)
 
         if part in (None, "downloads"):

@@ -36,6 +36,7 @@ class MainActivity : FlutterActivity() {
         uiReady = true
         earlyIntents.forEach { super.onNewIntent(it) }
         earlyIntents.clear()
+        ytDlp?.prepareInBackground()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
