@@ -202,7 +202,10 @@ def assert_single_instance():
 
 def open_picker():
     """Opens the list of videos and returns its first Save button."""
-    button = on_screen("Download video")
+    button = next(
+        (n for n in nodes() if re.fullmatch(r"\d+ videos?", n[0])),
+        None,
+    )
     # A hidden button is still listed, with no size.
     if button is None or button[1][0] >= button[1][2]:
         return None
@@ -1432,15 +1435,23 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         adb("shell", "input keyevent KEYCODE_BACK")
     print("ok: link box rejects invalid text with the approved message", flush=True)
 
-    # Opening Browser loads on demand, and phone Back returns to Videos.
+    # Opening Browser loads on demand on the Matinee start page with recent sites,
+    # and phone Back returns to Videos.
     tap(wait_for("Browser tab is shown", lambda: on_screen("Browser")))
-    wait_for("Browser tab opens with address bar", lambda: on_screen("google.com"))
+    wait_for(
+        "Browser tab opens on Matinee start page",
+        lambda: on_screen("Find a video on the web") and on_screen("Go"),
+    )
+    wait_for(
+        "previously visited site is persisted on start page",
+        lambda: on_screen("example.com"),
+    )
     adb("shell", "input keyevent KEYCODE_BACK")
     wait_for(
         "phone Back returns from Browser root to Videos",
         lambda: on_screen("Save your first video"),
     )
-    print("ok: Browser opens on demand and Back returns to Videos", flush=True)
+    print("ok: Browser opens on Matinee start page with recent sites and Back returns to Videos", flush=True)
 
     kill_in_background()
     share("Look https://example.com/after-kill")
@@ -1502,33 +1513,6 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     remove_saved_row(first_row)
 
 
-def check_browser_start_page():
-    """Verifies the Browser tab opens on the Matinee start page and returns on Back."""
-    adb("shell", f"am force-stop {PACKAGE}")
-    reopen()
-    wait_for("opening Videos screen", on_opening_screen, timeout=30)
-    browser_tab = wait_for("Browser tab button", lambda: on_screen("Browser"), timeout=20)
-    tap(browser_tab)
-    wait_for(
-        "Browser start page heading",
-        lambda: on_screen("Find a video on the web"),
-        timeout=30,
-    )
-    wait_for(
-        "Browser address box hint",
-        lambda: on_screen("Search or type an address"),
-        timeout=15,
-    )
-    wait_for(
-        "Browser empty recent sites message",
-        lambda: on_screen("Sites you visit will show up here."),
-        timeout=15,
-    )
-    adb("shell", "input keyevent KEYCODE_BACK")
-    wait_for("Back returns to Videos", on_opening_screen, timeout=20)
-    print("ok: Browser start page shown and Back returns to Videos", flush=True)
-
-
 def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
     """Runs every check, or one of PARTS. CI runs the parts side by side."""
     if update_apk:
@@ -1565,7 +1549,6 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
         if part in (None, "sharing"):
             check_engine_prepare(server)
             check_sharing_and_saving(server, folder, len(clip), expected)
-            check_browser_start_page()
 
         if part in (None, "downloads"):
             kept_thumb = check_ytdlp(server, folder)

@@ -125,7 +125,9 @@ void main() {
         for (int i = 1; i <= 9; i++) {
           final String url = 'https://www.site$i.example/page';
           platform.showPage(url);
-          await platform.finishPage(url, title: 'Site $i Title');
+          platform.finishPage(url, title: 'Site $i Title');
+          await tester.pump();
+          await tester.pump();
         }
         await tester.pumpAndSettle();
         expect(find.byType(MatineeTicket), findsNothing);
@@ -176,7 +178,8 @@ void main() {
       const String searchUrl =
           'https://www.google.com/search?q=funny+cat+videos';
       expect(platform.loadedUrls, <String>[searchUrl]);
-      await platform.finishPage(searchUrl, title: 'funny cat videos - Google');
+      platform.finishPage(searchUrl, title: 'funny cat videos - Google');
+      await tester.pump();
       expect(await recentSites.list(), isEmpty);
       await tearDownApp(tester);
     });
