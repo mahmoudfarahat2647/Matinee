@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'bundled_licenses.dart';
+
 /// Shows the source code link and the third-party licenses.
 class LicensesPage extends StatelessWidget {
   /// Creates the page; [openUrl] opens the link instead of the in-app browser.
@@ -51,12 +53,15 @@ class LicensesPage extends StatelessWidget {
             title: const Text('Third-party licenses'),
             subtitle: const Text('Matinee is free software under GPL-3.0.'),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => showLicensePage(
-              context: context,
-              applicationName: 'Matinee',
-              applicationLegalese: 'Matinee is free software under GPL-3.0.',
-              applicationVersion: 'Source: $sourceUrl',
-            ),
+            onTap: () {
+              registerBundledLicenses();
+              showLicensePage(
+                context: context,
+                applicationName: 'Matinee',
+                applicationLegalese: 'Matinee is free software under GPL-3.0.',
+                applicationVersion: 'Source: $sourceUrl',
+              );
+            },
           ),
         ],
       ),
