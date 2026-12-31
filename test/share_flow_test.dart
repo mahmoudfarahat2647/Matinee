@@ -208,7 +208,7 @@ void main() {
         await platform.request('https://cdn.example.com/first.mp4');
         await tester.pump(const Duration(seconds: 26));
         await tester.pumpAndSettle();
-        expect(find.text('No downloadable video found'), findsNothing);
+        expect(find.text('No videos here yet. Play the video, then look again.'), findsNothing);
         expect(fabScale(tester), 1.0);
       }
       await tearDownPage(tester);
@@ -299,7 +299,7 @@ void main() {
       await tester.pump(const Duration(seconds: 26));
       await tester.pumpAndSettle();
 
-      expect(find.text('No downloadable video found'), findsOneWidget);
+      expect(find.text('No videos here yet. Play the video, then look again.'), findsOneWidget);
       await tearDownPage(tester);
     });
 
@@ -469,7 +469,7 @@ void main() {
       platform.showPage('https://site.example.com/article');
       await tester.pump(const Duration(seconds: 26));
       await tester.pumpAndSettle();
-      expect(find.text('No downloadable video found'), findsOneWidget);
+      expect(find.text('No videos here yet. Play the video, then look again.'), findsOneWidget);
       await tearDownPage(tester);
     });
 
@@ -547,7 +547,7 @@ void main() {
       await tester.pump(const Duration(seconds: 26));
       await tester.pumpAndSettle();
       expect(fabScale(tester), 0.0);
-      expect(find.text('No downloadable video found'), findsOneWidget);
+      expect(find.text('No videos here yet. Play the video, then look again.'), findsOneWidget);
       await tearDownPage(tester);
     });
 

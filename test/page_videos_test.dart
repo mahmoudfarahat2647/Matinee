@@ -273,6 +273,53 @@ void main() {
     });
   });
 
+  group('PageVideos — a new page', () {
+    const String old = 'https://cdn.example.com/old.mp4';
+
+    test('drops the videos of the page it replaces', () {
+      final PageVideos videos = PageVideos();
+      videos.recordUrl(old);
+      videos.onDetected(_req(old));
+      expect(videos.count, 1);
+      videos.onPageStarted();
+      expect(videos.count, 0);
+
+      videos.recordUrl(old);
+      expect(videos.reofferIfKnown(old), isTrue);
+      expect(videos.count, 1);
+    });
+
+    test('is not given a video of the old page that is recognised late', () {
+      const String late = 'https://cdn.example.com/v/12345';
+      final PageVideos videos = PageVideos();
+      videos.recordUrl(late);
+      videos.onPageStarted();
+      videos.onDetected(_req(late));
+      expect(videos.isEmpty, isTrue);
+    });
+
+    test('keeps a shared video link the user has yet to download', () {
+      final PageVideos videos = PageVideos();
+      videos.beginLink();
+      expect(videos.openDirectLink(old), isTrue);
+      videos.onDetected(_req(old));
+      expect(videos.hasOpenedLink, isTrue);
+      videos.onPageStarted();
+      expect(videos.count, 1);
+      expect(videos.hasOpenedLink, isTrue);
+    });
+
+    test('keeps its own address when that proved to be a video', () {
+      final PageVideos videos = PageVideos();
+      videos.recordUrl(old, isMainFrame: true);
+      videos.onDetected(_req(old, contentType: 'video/mp4'));
+      expect(videos.count, 1);
+      videos.onPageStarted();
+      expect(videos.count, 1);
+      expect(videos.hasOpenedLink, isFalse);
+    });
+  });
+
   group('PageVideos — offered again', () {
     test('re-opening a known direct video link offers it once', () {
       const String url = 'https://cdn.example.com/movie.mp4';

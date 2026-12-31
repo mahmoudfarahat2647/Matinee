@@ -16,13 +16,16 @@ class DownloadsDatabase {
        _path = path ?? _defaultPath;
 
   /// Current schema version for `downloads.db`.
-  static const int schemaVersion = 2;
+  static const int schemaVersion = 3;
 
   /// Name of the downloads table.
   static const String downloadsTable = 'downloads';
 
   /// Name of the settings table.
   static const String settingsTable = 'settings';
+
+  /// Name of the recent sites table.
+  static const String sitesTable = 'sites';
 
   /// Busy timeout in milliseconds shared across both engines.
   static const int busyTimeoutMs = 5000;
@@ -67,10 +70,14 @@ class DownloadsDatabase {
     onCreate: (Database db, int _) async {
       await _createDownloadsTable(db);
       await _createSettingsTable(db);
+      await _createSitesTable(db);
     },
     onUpgrade: (Database db, int oldVersion, int _) async {
       if (oldVersion < 2) {
         await _createSettingsTable(db);
+      }
+      if (oldVersion < 3) {
+        await _createSitesTable(db);
       }
     },
   );
@@ -114,6 +121,23 @@ class DownloadsDatabase {
         value TEXT NOT NULL
       )
     ''');
+  }
+
+  static Future<void> _createSitesTable(Database db) async {
+    // An earlier version of the app sets the version back to 2 (or 1) but
+    // leaves this table, so it can be there already when upgrading again.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $sitesTable (
+        host TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        last_visited_ms INTEGER NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sites_last_visited '
+      'ON $sitesTable (last_visited_ms DESC)',
+    );
   }
 
   /// Retries `SQLITE_BUSY` for up to [busyTimeoutMs] ms.

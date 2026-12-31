@@ -5,6 +5,7 @@ ffmpeg. With a link, only downloads that page's video in 360p.
 """
 
 import argparse
+import base64
 from dataclasses import dataclass
 import functools
 import hashlib
@@ -27,6 +28,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from compare_speed_and_size import find_aapt2
 from verify_apk_signature import extract_cert_sha256_digests, find_apksigner
+import webview_devtools
 
 PACKAGE = "io.github.mahmoudfarahat2647.matinee"
 OLD_PACKAGE = "com.example.downloader"
@@ -233,7 +235,10 @@ def assert_single_instance():
 
 def open_picker():
     """Opens the list of videos and returns its first Save button."""
-    button = on_screen("Download video")
+    button = next(
+        (n for n in nodes() if re.fullmatch(r"\d+ videos?", n[0])),
+        None,
+    )
     # A hidden button is still listed, with no size.
     if button is None or button[1][0] >= button[1][2]:
         return None
@@ -349,6 +354,143 @@ def make_hls_clip(folder):
     )
 
 
+def make_loop_clip(folder):
+    """Returns a small video with sound, as text to put inside a page."""
+    path = os.path.join(folder, "loop.mp4")
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=8",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+            "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+            "-b:v", "40k", "-c:a", "aac", "-b:a", "32k",
+            "-movflags", "+faststart", path,
+        ],
+        check=True,
+    )
+    with open(path, "rb") as clip:
+        return "data:video/mp4;base64," + base64.b64encode(clip.read()).decode()
+
+
+# Players a page may have: `own` in the page, `loose` a sound that is not in it,
+# and `embedded` in a frame of another origin, as an embedded YouTube player is.
+# `positions` asks where each one is; one that plays moves on.
+PLAYERS_JS = r"""
+(() => {
+  const clip = CLIP;
+  const players = window.smokePlayers = {};
+  window.smokePlay = (name, element) => {
+    players[name] = element;
+    element.loop = true;
+    element.src = clip;
+    element.play().catch((e) => { element.smokeError = String(e); });
+  };
+  smokePlay('own', document.body.appendChild(document.createElement('video')));
+  smokePlay('loose', new Audio());
+  const frame = document.createElement('iframe');
+  frame.sandbox = 'allow-scripts';
+  frame.allow = 'autoplay';
+  frame.srcdoc = `<video loop playsinline></video><script>
+    const player = document.querySelector('video');
+    const positions = () => {
+      const all = { embedded: player.currentTime };
+      if (window.lateSound) all.embeddedLate = lateSound.currentTime;
+      if (window.lateVideo) all.embeddedAutoplay = lateVideo.currentTime;
+      return all;
+    };
+    onmessage = (e) => {
+      if (e.data.clip) { player.src = e.data.clip; player.play(); }
+      if (e.data.late) {
+        window.lateSound = new Audio(player.src);
+        lateSound.loop = true;
+        lateSound.play().catch(() => {});
+        window.lateVideo = document.createElement('video');
+        lateVideo.loop = lateVideo.autoplay = true;
+        lateVideo.src = player.src;
+        document.body.appendChild(lateVideo);
+      }
+      if (e.data.ask) parent.postMessage(positions(), '*');
+    };
+  <\/script>`;
+  frame.onload = () => frame.contentWindow.postMessage({ clip }, '*');
+  document.body.appendChild(frame);
+  window.smokePositions = () => new Promise((resolve) => {
+    onmessage = (e) => {
+      const positions = e.data;
+      for (const name in players) positions[name] = players[name].currentTime;
+      resolve(positions);
+    };
+    frame.contentWindow.postMessage({ ask: true }, '*');
+  });
+  window.smokePlayLate = () => {
+    smokePlay('late', new Audio());
+    frame.contentWindow.postMessage({ late: true }, '*');
+  };
+  return frame.contentDocument === null;
+})()
+"""
+
+
+def check_leaving_browser_stops_media(folder):
+    """Plays in every way a page can, and leaves the Browser tab.
+
+    Only a real WebView shows whether a player of another site stops.
+    """
+    pid = adb("shell", f"pidof {PACKAGE}").split()[0]
+    port = int(
+        adb("forward", "tcp:0", f"localabstract:webview_devtools_remote_{pid}")
+    )
+
+    def run(script):
+        return webview_devtools.evaluate(port, "example.com", script)
+
+    def playing():
+        before = run("smokePositions()")
+        time.sleep(1.5)
+        after = run("smokePositions()")
+        return {name for name in after if after[name] != before.get(name)}
+
+    def is_loaded():
+        try:
+            return run("document.readyState") == "complete"
+        except (LookupError, OSError):
+            return False
+
+    try:
+        wait_for("the page is loaded", is_loaded, timeout=30)
+        run(PLAYERS_JS.replace("CLIP", json.dumps(make_loop_clip(folder)), 1))
+        wait_for(
+            "a page plays in itself, beside itself and in a frame of another site",
+            lambda: playing() == {"own", "loose", "embedded"},
+            timeout=30,
+        )
+        tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
+        wait_for(
+            "Browser is left",
+            lambda: on_screen("Save your first video"),
+        )
+        # A page still loading may start to play only now.
+        run("smokePlayLate()")
+        time.sleep(2)
+        still_playing = playing()
+        assert not still_playing, f"still playing on Videos: {still_playing}"
+        print("ok: leaving Browser stops everything the page plays", flush=True)
+
+        tap(wait_for("Browser tab is shown again", lambda: on_screen("Browser")))
+        wait_for(
+            "the same page is still open",
+            lambda: on_screen("example.com/after-kill"),
+        )
+        run("smokePlay('again', new Audio())")
+        wait_for(
+            "the page can play again after coming back",
+            lambda: "again" in playing(),
+            timeout=30,
+        )
+    finally:
+        adb("forward", "--remove", f"tcp:{port}", check=False)
+
+
 def ensure_root():
     global _rooted
     if _rooted:
@@ -398,7 +540,12 @@ def saved_rows(folder):
 
 
 def all_rows(folder):
-    """Returns all rows from downloads.db on the emulator."""
+    """Returns all download rows from downloads.db on the emulator."""
+    return query_rows(folder, "SELECT * FROM downloads ORDER BY position ASC")
+
+
+def query_rows(folder, query):
+    """Returns what [query] finds in downloads.db on the emulator."""
     ensure_root()
     # The app makes the database at its first download.
     if adb("shell", f"test -f {DB_PATH} && echo yes", check=False).strip() != "yes":
@@ -413,10 +560,7 @@ def all_rows(folder):
         conn = sqlite3.connect(local_db)
         conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute(
-                "SELECT * FROM downloads ORDER BY position ASC"
-            ).fetchall()
-            return [dict(row) for row in rows]
+            return [dict(row) for row in conn.execute(query).fetchall()]
         finally:
             conn.close()
 
@@ -1417,7 +1561,11 @@ def check_engine_prepare(server):
 def check_play(newest_row):
     """Plays the large picture on the Videos tab, which shows [newest_row]."""
     tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
-    play_button = wait_for("Play button is shown on Home", lambda: on_screen("Play"))
+    # Texts of the Browser tab have the word "play" in them too.
+    play_button = wait_for(
+        "Play button is shown on Home",
+        lambda: next((n for n in nodes() if n[0] == "Play"), None),
+    )
     assert on_screen("Just saved") or on_screen("Latest"), (
         "Home hero card missing Just saved/Latest label"
     )
@@ -1457,12 +1605,21 @@ def check_play(newest_row):
 
 def check_sharing_and_saving(server, folder, clip_size, expected):
     """Shares links into the app and saves the same direct video twice."""
-    share("Look https://example.com/cold-start")
+    share("Look https://example.com/?cold-start")
     wait_for(
         "a share that launches the app opens the link",
-        lambda: on_screen("example.com/cold-start"),
+        lambda: on_screen("example.com/?cold-start"),
     )
     assert_recent_apps_label()
+
+    def sites():
+        return [row["url"] for row in query_rows(folder, "SELECT url FROM sites")]
+
+    wait_for(
+        "the visited site is stored",
+        lambda: sites() == ["https://example.com/?cold-start"],
+        timeout=30,
+    )
 
     share("Look https://example.com/while-running")
     wait_for(
@@ -1470,6 +1627,15 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         lambda: on_screen("example.com/while-running"),
     )
     assert_single_instance()
+    # The site has no such page and answers 404.
+    wait_for(
+        "a page that failed says so",
+        lambda: on_screen("This page didn’t load.") and on_screen("Retry"),
+        timeout=30,
+    )
+    assert sites() == ["https://example.com/?cold-start"], (
+        f"a failed page was stored as visited: {sites()}"
+    )
 
     kill_in_background()
     reopen()
@@ -1504,15 +1670,23 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         adb("shell", "input keyevent KEYCODE_BACK")
     print("ok: link box rejects invalid text with the approved message", flush=True)
 
-    # Opening Browser loads on demand, and phone Back returns to Videos.
+    # Opening Browser loads on demand on the Matinee start page with recent sites,
+    # and phone Back returns to Videos.
     tap(wait_for("Browser tab is shown", lambda: on_screen("Browser")))
-    wait_for("Browser tab opens with address bar", lambda: on_screen("google.com"))
+    wait_for(
+        "Browser tab opens on Matinee start page",
+        lambda: on_screen("Find a video on the web") and on_screen("Go"),
+    )
+    wait_for(
+        "previously visited site is persisted on start page",
+        lambda: on_screen("example.com"),
+    )
     adb("shell", "input keyevent KEYCODE_BACK")
     wait_for(
         "phone Back returns from Browser root to Videos",
         lambda: on_screen("Save your first video"),
     )
-    print("ok: Browser opens on demand and Back returns to Videos", flush=True)
+    print("ok: Browser opens on Matinee start page with recent sites and Back returns to Videos", flush=True)
 
     kill_in_background()
     share("Look https://example.com/after-kill")
@@ -1521,6 +1695,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         lambda: on_screen("example.com/after-kill"),
     )
     assert_single_instance()
+    check_leaving_browser_stops_media(folder)
 
     # Proves that Python and yt-dlp really run on Android.
     tap(wait_for("Settings button is shown", lambda: on_screen("Settings")))

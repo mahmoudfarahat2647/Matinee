@@ -8,6 +8,7 @@ import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_video_detector.dart';
@@ -16,6 +17,7 @@ import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
+import 'package:downloader/infrastructure/sqflite_recent_sites.dart';
 import 'package:downloader/infrastructure/sqflite_settings_store.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
@@ -41,6 +43,9 @@ void main() {
   final SqfliteSettingsStore settingsStore = SqfliteSettingsStore(
     database: database,
   );
+  final SqfliteRecentSites recentSites = SqfliteRecentSites(
+    database: database,
+  );
   final MediaStoreGateway mediaStore = MediaStoreGateway();
 
   runApp(VideoDownloaderApp(
@@ -51,6 +56,7 @@ void main() {
     downloadStore: downloadStore,
     savedFiles: mediaStore,
     settingsStore: settingsStore,
+    recentSites: recentSites,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
     mediaExtractor: YtDlpMediaExtractor(
       ChannelYtDlpProcess(),
@@ -69,6 +75,7 @@ class VideoDownloaderApp extends StatefulWidget {
     this.downloadStore,
     this.savedFiles,
     this.settingsStore,
+    this.recentSites,
     this.engineUpdater,
     this.mediaExtractor,
   });
@@ -80,6 +87,7 @@ class VideoDownloaderApp extends StatefulWidget {
   final IDownloadStore? downloadStore;
   final ISavedFiles? savedFiles;
   final ISettingsStore? settingsStore;
+  final IRecentSites? recentSites;
   final IEngineUpdater? engineUpdater;
   final IMediaExtractor? mediaExtractor;
 
@@ -146,6 +154,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         detectUseCase: widget.detectUseCase,
         downloadQueue: widget.downloadQueue,
         receiveShareGateway: widget.receiveShareGateway,
+        recentSites: widget.recentSites,
         downloadStore: widget.downloadStore,
         savedFiles: widget.savedFiles,
         engineUpdater: widget.engineUpdater,

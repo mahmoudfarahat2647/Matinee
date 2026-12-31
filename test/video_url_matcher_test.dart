@@ -512,4 +512,119 @@ void main() {
       );
     });
   });
+
+  group('browserDestinationFromInput and recent site helpers', () {
+    test('returns null for blank input', () {
+      expect(VideoUrlMatcher.browserDestinationFromInput('   '), isNull);
+    });
+
+    test('keeps https URLs and upgrades http URLs', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('https://example.com/v'),
+        'https://example.com/v',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('http://example.com/v'),
+        'https://example.com/v',
+      );
+    });
+
+    test('adds https to bare addresses', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('youtube.com/watch?v=1'),
+        'https://youtube.com/watch?v=1',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('example.org'),
+        'https://example.org',
+      );
+    });
+
+    test('searches Google for words that are not addresses', () {
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('cats'),
+        'https://www.google.com/search?q=cats',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('funny cat videos'),
+        'https://www.google.com/search?q=funny+cat+videos',
+      );
+      expect(
+        VideoUrlMatcher.browserDestinationFromInput('clip.mp4'),
+        'https://www.google.com/search?q=clip.mp4',
+      );
+    });
+
+    test('normalizes site hosts and detects Google search URLs', () {
+      expect(
+        VideoUrlMatcher.siteHostFromUrl('https://WWW.Example.com/watch/1'),
+        'example.com',
+      );
+      expect(VideoUrlMatcher.siteHostFromUrl('about:blank'), isNull);
+      expect(
+        VideoUrlMatcher.isGoogleSearchUrl(
+          'https://www.google.com/search?q=cats',
+        ),
+        isTrue,
+      );
+      expect(
+        VideoUrlMatcher.isGoogleSearchUrl('https://www.google.com/'),
+        isFalse,
+      );
+    });
+
+    for (final (String input, String expected) in <(String, String)>[
+      ('192.168.1.5', 'https://192.168.1.5'),
+      ('192.168.1.5:8080/tv', 'https://192.168.1.5:8080/tv'),
+      ('localhost:3000', 'https://localhost:3000'),
+      ('example.com:8443/v', 'https://example.com:8443/v'),
+      ('موقع.مصر', 'https://موقع.مصر'),
+      ('مثال.com/فيديو', 'https://مثال.com/فيديو'),
+      ('https://مثال.com/v', 'https://مثال.com/v'),
+      ('münchen.de', 'https://münchen.de'),
+      ('site.mov/watch', 'https://site.mov/watch'),
+      ('https://example.com/my clip', 'https://example.com/my clip'),
+    ]) {
+      test('opens "$input" as an address', () {
+        expect(VideoUrlMatcher.browserDestinationFromInput(input), expected);
+      });
+    }
+
+    for (final String input in <String>[
+      'قطط',
+      'فيديو قطط مضحكة',
+      'جميل.شكرا',
+      '1.5',
+      '999.1.1.1',
+      'localhost tutorial',
+      'https://example.com is down',
+      'C++ & C#',
+      'about:blank',
+      'javascript:alert(1)',
+    ]) {
+      test('searches for "$input"', () {
+        final Uri uri = Uri.parse(
+          VideoUrlMatcher.browserDestinationFromInput(input)!,
+        );
+        expect(uri.host, 'www.google.com');
+        expect(uri.path, '/search');
+        expect(uri.queryParameters['q'], input);
+      });
+    }
+
+    for (final (String url, bool isSearch) in <(String, bool)>[
+      ('https://www.google.com.eg/search?q=cats', true),
+      ('https://www.google.co.uk/search?q=cats', true),
+      ('https://google.de/search?q=cats', true),
+      ('https://www.google.com/sorry/index?continue=x', true),
+      ('https://consent.google.com/ml?continue=x', true),
+      ('https://www.google.com.eg/', false),
+      ('https://google.example.com/search?q=cats', false),
+      ('https://notgoogle.com/search?q=cats', false),
+    ]) {
+      test('$url is ${isSearch ? 'part of' : 'not'} a Google search', () {
+        expect(VideoUrlMatcher.isGoogleSearchUrl(url), isSearch);
+      });
+    }
+  });
 }

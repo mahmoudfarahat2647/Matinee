@@ -355,7 +355,8 @@ void main() {
     await tester.enterText(
       find.byWidgetPredicate(
         (Widget w) =>
-            w is TextField && w.decoration?.hintText == 'Enter URL…',
+            w is TextField &&
+            w.decoration?.hintText == 'Search or type an address',
       ),
       'https://example.com/x',
     );
