@@ -252,6 +252,21 @@ void main() {
     );
   });
 
+  testWidgets('a preferred sound says the choices show without it', (
+    WidgetTester tester,
+  ) async {
+    await pumpSettings(tester, store: _MemorySettingsStore());
+
+    await tester.tap(find.text('Sound'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Sound. If a video doesn’t have it, Matinee shows the choices.',
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('theme is saved and applied immediately', (
     WidgetTester tester,
   ) async {
