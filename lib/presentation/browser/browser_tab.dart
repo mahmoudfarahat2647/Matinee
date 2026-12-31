@@ -68,6 +68,21 @@ class BrowserTabController {
   void clearFallbacks() {
     _state?._followedFallbacks.clear();
   }
+
+  /// Navigates back in the WebView history when possible.
+  ///
+  /// Returns true when the browser moved to a previous page, false otherwise.
+  Future<bool> goBackIfPossible() async {
+    final InAppWebViewController? ctrl = _state?._webCtrl;
+    if (ctrl == null) return false;
+    try {
+      if (await ctrl.canGoBack()) {
+        await ctrl.goBack();
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
 }
 
 /// Address bar, progress bar, error banner, and WebView with page scanning.
@@ -83,7 +98,6 @@ class BrowserTab extends StatefulWidget {
     required this.onPageStarted,
     required this.onFragmentNavigation,
     this.onPageUrlChanged,
-    this.onSettings,
     this.noticeBanner,
   });
 
@@ -110,9 +124,6 @@ class BrowserTab extends StatefulWidget {
 
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
-
-  /// Opens downloader settings when non-null.
-  final VoidCallback? onSettings;
 
   /// Optional banner rendered under the address bar and load progress bar.
   final Widget? noticeBanner;
@@ -378,7 +389,6 @@ class _BrowserTabState extends State<BrowserTab> {
           onSubmitted: _onAddressSubmitted,
           canGoBack: _canGoBack,
           canGoForward: _canGoForward,
-          onSettings: widget.onSettings,
         ),
         if (_pageProgress < 1) LinearProgressIndicator(value: _pageProgress),
         ?noticeBanner,

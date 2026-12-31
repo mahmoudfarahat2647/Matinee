@@ -347,6 +347,70 @@ class VideoUrlMatcher {
     }
   }
 
+  static final RegExp _firstUrlRe = RegExp(r'https?://\S+');
+
+  /// Extracts the first HTTP(S) URL from [text], or returns null when none
+  /// is present. Surrounding share text and trailing prose punctuation
+  /// (`.,;:!?)]}>'"`) are stripped so `"Title https://x/y."` yields a
+  /// loadable URL.
+  static String? extractFirstUrl(String text) {
+    final RegExpMatch? match = _firstUrlRe.firstMatch(text);
+    if (match == null) return null;
+    return _stripTrailingPunct(match.group(0)!);
+  }
+
+  /// A host, then an optional port and the rest of an address.
+  static final RegExp _bareAddressRe = RegExp(
+    r'^((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]+))'
+    r'(?::\d+)?([/?#]\S*)?$',
+    caseSensitive: false,
+  );
+
+  /// Endings of file names, some of which are also real domain endings.
+  static const Set<String> _fileEndings = <String>{
+    'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'flv', 'wmv', 'ts', 'm3u8', //
+    'mpd', 'mp3', 'm4a', 'wav', 'ogg', 'opus', 'aac', 'flac', 'jpg', 'jpeg',
+    'png', 'gif', 'webp', 'txt', 'pdf', 'doc', 'docx', 'zip', 'rar', 'apk',
+    'html', 'htm', 'json', 'srt', 'vtt',
+  };
+
+  /// Returns the link in text typed or pasted by the user, or null when there
+  /// is none.
+  ///
+  /// An address without a scheme (`youtube.com/watch`) is read as `https://`.
+  /// Within other words it needs a path or `www.`, because a missing space
+  /// after a full stop looks like a host too.
+  static String? linkFromInput(String text) {
+    final List<String> words = text.trim().split(RegExp(r'\s+'));
+    // Uri.parse encodes spaces, so only a single word can be a whole link.
+    if (words.length == 1 && isPageUrl(words.single)) return words.single;
+    final String? link = extractFirstUrl(text);
+    if (link != null && isPageUrl(link)) return link;
+    for (final String word in words) {
+      final String address = _stripTrailingPunct(
+        word.replaceFirst(RegExp(r'''^[(\[{<"']+'''), ''),
+      );
+      final RegExpMatch? match = _bareAddressRe.firstMatch(address);
+      if (match == null) continue;
+      final String host = match.group(1)!.toLowerCase();
+      if (_fileEndings.contains(host.split('.').last)) continue;
+      if (words.length == 1 ||
+          match.group(2) != null ||
+          host.startsWith('www.')) {
+        return 'https://$address';
+      }
+    }
+    return null;
+  }
+
+  static String _stripTrailingPunct(String url) {
+    var end = url.length;
+    while (end > 0 && '.,;:!?)]}>\'"'.contains(url[end - 1])) {
+      end--;
+    }
+    return url.substring(0, end);
+  }
+
   /// Returns true when [url] uses an app-only scheme (`intent://`, `fb://`,
   /// `market://`, ...) that a WebView cannot load.
   ///

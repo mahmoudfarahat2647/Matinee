@@ -30,9 +30,13 @@ class DownloadProgressBar extends StatelessWidget {
       DownloadPhase.saving => 'Saving…',
       _ => '${(progress * 100).toStringAsFixed(0)}%',
     };
+    final ColorScheme colors = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.all(8),
-      color: Theme.of(context).colorScheme.surface,
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 10),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        border: Border(top: BorderSide(color: colors.outlineVariant)),
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [

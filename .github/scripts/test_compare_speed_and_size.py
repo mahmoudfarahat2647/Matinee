@@ -571,6 +571,8 @@ class AlternatingRunsTest(unittest.TestCase):
             package="io.github.mahmoudfarahat2647.matinee",
             activity="io.github.mahmoudfarahat2647.matinee/com.example.downloader.MainActivity",
             watch_url="http://10.0.2.2:8080/watch.html",
+            # The released v1.1.0 opens on the old screen.
+            launch_indicators=cmp_tool.LEGACY_LAUNCH_INDICATOR_TEXTS,
             launch_ref=b"L",
             launch_slices=[(0, 1)],
             qual_ref=b"Q",
@@ -579,7 +581,7 @@ class AlternatingRunsTest(unittest.TestCase):
         with (
             mock.patch.object(cmp_tool, "adb", side_effect=fake_adb),
             mock.patch.object(cmp_tool.time, "sleep", side_effect=sleeps.append),
-            mock.patch.object(cmp_tool, "wait_for_ui_texts", return_value=[]),
+            mock.patch.object(cmp_tool, "wait_for_ui_texts", return_value=[]) as wait_mock,
             mock.patch.object(cmp_tool, "_wait_until_differs", return_value=20.0),
             mock.patch.object(
                 cmp_tool, "_measure_event_on_device", return_value=(6500.0, 150.0, 0.0)
@@ -589,6 +591,10 @@ class AlternatingRunsTest(unittest.TestCase):
             elapsed, err = cmp_tool.time_first_link(prepared, 1)
 
         self.assertEqual((elapsed, err), (6500.0, 150.0))
+        self.assertEqual(
+            [call.args[0] for call in wait_mock.call_args_list],
+            [cmp_tool.LEGACY_LAUNCH_INDICATOR_TEXTS, cmp_tool.QUALITIES_INDICATOR_TEXTS],
+        )
         shell_cmds = [c[-1] for c in adb_calls]
         force_stop_idx = next(i for i, cmd in enumerate(shell_cmds) if "am force-stop" in cmd)
         clear_idx = next(i for i, cmd in enumerate(shell_cmds) if "pm clear" in cmd)
@@ -648,6 +654,40 @@ class ScreencapHelpersTest(unittest.TestCase):
             self.assertEqual(extracted[0], 2)
             self.assertEqual(extracted[2], 7)
             self.assertEqual(extracted[3], 255)
+
+
+class LaunchScreenMatchingTest(unittest.TestCase):
+    def test_matches_new_videos_tab_screen(self):
+        nodes = [
+            ("Videos", (0, 0, 200, 100)),
+            ("Browser", (220, 0, 420, 100)),
+            ("Save your first video.", (100, 600, 980, 720)),
+            ("Paste", (800, 1800, 1040, 1940)),
+        ]
+        matched = cmp_tool.match_launch_screen(nodes)
+        self.assertEqual(
+            matched,
+            (cmp_tool.LAUNCH_INDICATOR_TEXTS, cmp_tool.LAUNCH_ANCHOR_TEXTS),
+        )
+
+    def test_matches_legacy_v1_1_0_screen(self):
+        nodes = [
+            ("Paste video URL", (800, 1600, 950, 1750)),
+            ("Downloader settings", (950, 50, 1050, 150)),
+            ("Go", (850, 50, 940, 150)),
+        ]
+        matched = cmp_tool.match_launch_screen(nodes)
+        self.assertEqual(
+            matched,
+            (
+                cmp_tool.LEGACY_LAUNCH_INDICATOR_TEXTS,
+                cmp_tool.LEGACY_LAUNCH_ANCHOR_TEXTS,
+            ),
+        )
+
+    def test_returns_none_when_home_screen_is_shown(self):
+        nodes = [("Launcher", (0, 0, 1080, 2400))]
+        self.assertIsNone(cmp_tool.match_launch_screen(nodes))
 
 
 if __name__ == "__main__":

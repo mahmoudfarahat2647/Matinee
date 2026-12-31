@@ -13,6 +13,15 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   late final InAppWebViewController controller =
       InAppWebViewController.fromPlatform(platform: _platformController);
 
+  /// Whether [createPlatformInAppWebViewWidget] has been called.
+  bool created = false;
+
+  /// Number of history entries available for [canGoBack] / [goBack].
+  int historyDepth = 0;
+
+  /// How many times the app navigated back inside the WebView.
+  int goBackCalls = 0;
+
   /// Simulates the native platform view becoming ready.
   void completeCreation() => params.onWebViewCreated?.call(controller);
 
@@ -53,6 +62,7 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   PlatformInAppWebViewWidget createPlatformInAppWebViewWidget(
     PlatformInAppWebViewWidgetCreationParams params,
   ) {
+    created = true;
     this.params = params;
     return _FakeWebViewWidget(params);
   }
@@ -93,6 +103,15 @@ class _FakeController extends PlatformInAppWebViewController {
     WebUri? allowingReadAccessTo,
   }) async {
     _platform.loadedUrls.add(urlRequest.url.toString());
+  }
+
+  @override
+  Future<bool> canGoBack() async => _platform.historyDepth > 0;
+
+  @override
+  Future<void> goBack() async {
+    _platform.goBackCalls++;
+    if (_platform.historyDepth > 0) _platform.historyDepth--;
   }
 }
 

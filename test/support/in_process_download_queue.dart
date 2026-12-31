@@ -262,6 +262,9 @@ class InProcessDownloadQueue implements IDownloadQueue {
   /// Every job handed over, in order.
   final List<DownloadJob> enqueued = <DownloadJob>[];
 
+  /// Every job id passed to [cancel], in order.
+  final List<String> cancelled = <String>[];
+
   /// Answer of [takeUnseenFailures].
   List<DownloadRecord> unseenFailures = <DownloadRecord>[];
 
@@ -295,7 +298,10 @@ class InProcessDownloadQueue implements IDownloadQueue {
   }
 
   @override
-  Future<void> cancel(String jobId) async => _worker.cancel(jobId);
+  Future<void> cancel(String jobId) async {
+    cancelled.add(jobId);
+    _worker.cancel(jobId);
+  }
 
   @override
   Future<void> resumeUnfinished() async {

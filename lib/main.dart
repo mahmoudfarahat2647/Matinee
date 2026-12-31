@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
@@ -5,15 +7,19 @@ import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_video_detector.dart';
+import 'package:downloader/infrastructure/downloads_database.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
 import 'package:downloader/infrastructure/service_download_queue.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
+import 'package:downloader/infrastructure/sqflite_settings_store.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/infrastructure/ytdlp_media_extractor.dart';
 import 'package:downloader/infrastructure/ytdlp_process.dart';
 import 'package:downloader/infrastructure/ytdlp_updater.dart';
 import 'package:downloader/presentation/browser_page.dart';
+import 'package:downloader/presentation/theme/matinee_theme.dart';
 
 // Compiled into the app because Android starts it by name.
 export 'package:downloader/download_service_main.dart';
@@ -25,13 +31,20 @@ void main() {
   final WebViewVideoSniffer sniffer = WebViewVideoSniffer();
   final DetectVideoUseCase detectUseCase = DetectVideoUseCase(sniffer);
   final ReceiveShareGateway receiveShareGateway = ReceiveShareGateway();
-  final SqfliteDownloadStore downloadStore = SqfliteDownloadStore();
+  final DownloadsDatabase database = DownloadsDatabase();
+  final SqfliteDownloadStore downloadStore = SqfliteDownloadStore(
+    database: database,
+  );
+  final SqfliteSettingsStore settingsStore = SqfliteSettingsStore(
+    database: database,
+  );
 
   runApp(VideoDownloaderApp(
     detector: sniffer,
     detectUseCase: detectUseCase,
     downloadQueue: ServiceDownloadQueue(downloadStore),
     receiveShareGateway: receiveShareGateway,
+    settingsStore: settingsStore,
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
     mediaExtractor: YtDlpMediaExtractor(
       ChannelYtDlpProcess(),
@@ -47,6 +60,7 @@ class VideoDownloaderApp extends StatefulWidget {
     required this.detectUseCase,
     required this.downloadQueue,
     required this.receiveShareGateway,
+    this.settingsStore,
     this.engineUpdater,
     this.mediaExtractor,
   });
@@ -55,6 +69,7 @@ class VideoDownloaderApp extends StatefulWidget {
   final DetectVideoUseCase detectUseCase;
   final IDownloadQueue downloadQueue;
   final IReceiveShareGateway receiveShareGateway;
+  final ISettingsStore? settingsStore;
   final IEngineUpdater? engineUpdater;
   final IMediaExtractor? mediaExtractor;
 
@@ -63,8 +78,46 @@ class VideoDownloaderApp extends StatefulWidget {
 }
 
 class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
+  /// How long the first frame waits for the stored theme.
+  static const Duration _themeWait = Duration(milliseconds: 500);
+
+  ThemeMode _themeMode = ThemeMode.dark;
+
+  /// Shows the first frame without the stored theme; null once it is shown.
+  Timer? _firstFrameTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    final ISettingsStore? store = widget.settingsStore;
+    if (store == null) return;
+    // The app is built meanwhile, but not shown in a theme that may be wrong.
+    WidgetsBinding.instance.deferFirstFrame();
+    _firstFrameTimer = Timer(_themeWait, _showFirstFrame);
+    unawaited(_loadTheme(store).whenComplete(_showFirstFrame));
+  }
+
+  void _showFirstFrame() {
+    final Timer? timer = _firstFrameTimer;
+    if (timer == null) return;
+    timer.cancel();
+    _firstFrameTimer = null;
+    WidgetsBinding.instance.allowFirstFrame();
+  }
+
+  Future<void> _loadTheme(ISettingsStore store) async {
+    try {
+      final AppTheme theme = await store.getTheme();
+      final ThemeMode mode = MatineeTheme.themeModeFor(theme);
+      if (mounted && mode != _themeMode) {
+        setState(() => _themeMode = mode);
+      }
+    } catch (_) {}
+  }
+
   @override
   void dispose() {
+    _showFirstFrame();
     widget.receiveShareGateway.dispose();
     super.dispose();
   }
@@ -73,10 +126,11 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Matinee',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
-        useMaterial3: true,
-      ),
+      theme: MatineeTheme.light(),
+      darkTheme: MatineeTheme.dark(),
+      themeMode: _themeMode,
+      // Fading from dark would show the wrong theme at launch.
+      themeAnimationStyle: AnimationStyle.noAnimation,
       home: BrowserPage(
         detector: widget.detector,
         detectUseCase: widget.detectUseCase,

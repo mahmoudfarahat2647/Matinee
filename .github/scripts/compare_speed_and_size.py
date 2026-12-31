@@ -44,8 +44,15 @@ FIRST_LINK_OPEN_WAIT_SECONDS = 10.0
 ARM64_ASSET_NAME = "app-arm64-v8a-release.apk"
 X86_64_ASSET_NAME = "app-x86_64-release.apk"
 
-LAUNCH_INDICATOR_TEXTS = ("Paste video URL",)
-LAUNCH_ANCHOR_TEXTS = ("Paste video URL", "Downloader settings", "Go")
+# New Videos tab screen (1.2+) and legacy single-screen browser (<= 1.1.0).
+LAUNCH_INDICATOR_TEXTS = ("Videos", "Browser", "Save your first video", "Paste")
+LAUNCH_ANCHOR_TEXTS = ("Videos", "Browser", "Save your first video", "Paste")
+LEGACY_LAUNCH_INDICATOR_TEXTS = ("Paste video URL",)
+LEGACY_LAUNCH_ANCHOR_TEXTS = ("Paste video URL", "Downloader settings", "Go")
+LAUNCH_SCREEN_SPECS = (
+    (LAUNCH_INDICATOR_TEXTS, LAUNCH_ANCHOR_TEXTS),
+    (LEGACY_LAUNCH_INDICATOR_TEXTS, LEGACY_LAUNCH_ANCHOR_TEXTS),
+)
 QUALITIES_INDICATOR_TEXTS = ("720p ·", "Audio only")
 SAMPLE_TITLE = "Bench clip فيديو"
 
@@ -91,6 +98,7 @@ class PreparedBuild:
     package: str
     activity: str
     watch_url: str
+    launch_indicators: tuple[str, ...]
     launch_ref: bytes
     launch_slices: list[tuple[int, int]]
     qual_ref: bytes
@@ -662,6 +670,35 @@ def wait_for_ui_texts(
     )
 
 
+def match_launch_screen(
+    nodes: list[tuple[str, tuple[int, int, int, int]]],
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Returns (indicators, anchors) for whichever opening screen is shown."""
+    for indicators, anchors in LAUNCH_SCREEN_SPECS:
+        if all(any(req in label for label, _ in nodes) for req in indicators):
+            return indicators, anchors
+    return None
+
+
+def wait_for_launch_screen(
+    description: str,
+    timeout: float = 120.0,
+) -> tuple[tuple[str, ...], tuple[str, ...], list[tuple[str, tuple[int, int, int, int]]]]:
+    """Polls uiautomator dump until either the new or legacy opening screen appears."""
+    deadline = time.monotonic() + timeout
+    last_nodes: list[tuple[str, tuple[int, int, int, int]]] = []
+    while time.monotonic() < deadline:
+        last_nodes = dump_nodes()
+        matched = match_launch_screen(last_nodes)
+        if matched is not None:
+            indicators, anchors = matched
+            return indicators, anchors, last_nodes
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Timed out waiting for {description} ({LAUNCH_SCREEN_SPECS}). On screen: {[n[0] for n in last_nodes if n[0]]}"
+    )
+
+
 def _capture_slice_reference(
     boxes: list[tuple[int, int, int, int]],
 ) -> tuple[bytes, list[tuple[int, int]]]:
@@ -817,9 +854,11 @@ def prepare_build(
     time.sleep(1.0)
     print(f"[{label}] warm-up launch (not counted)...", flush=True)
     _dispatch_launch(meta.activity)
-    launch_nodes = wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{label} warm-up launch", timeout=120.0)
+    launch_indicators, launch_anchors, launch_nodes = wait_for_launch_screen(
+        f"{label} warm-up launch", timeout=120.0
+    )
     time.sleep(0.5)
-    launch_boxes = find_boxes(launch_nodes, LAUNCH_ANCHOR_TEXTS)
+    launch_boxes = find_boxes(launch_nodes, launch_anchors)
     if not launch_boxes:
         raise RuntimeError(f"No launch anchor boxes found for {label}: {launch_nodes}")
     launch_ref, launch_slices = _capture_slice_reference(launch_boxes)
@@ -857,6 +896,7 @@ def prepare_build(
         package=meta.package,
         activity=meta.activity,
         watch_url=watch_url,
+        launch_indicators=launch_indicators,
         launch_ref=launch_ref,
         launch_slices=launch_slices,
         qual_ref=qual_ref,
@@ -874,7 +914,7 @@ def time_launch(build: PreparedBuild, number: int) -> tuple[float, float]:
         _launch_cmd(build.activity), build.launch_ref, build.launch_slices, timeout=90.0
     )
     # Confirm outside the timer that the real accessibility node is present.
-    wait_for_ui_texts(LAUNCH_INDICATOR_TEXTS, f"{build.label} launch #{number} confirm", timeout=15.0)
+    wait_for_ui_texts(build.launch_indicators, f"{build.label} launch #{number} confirm", timeout=15.0)
     print(
         f"[{build.label}] launch {number}: {elapsed_ms / 1000:.2f} s (±{err_ms / 1000:.2f} s, diff={score:.1f})",
         flush=True,
@@ -923,7 +963,7 @@ def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
     time.sleep(1.5)
     _dispatch_launch(build.activity)
     wait_for_ui_texts(
-        LAUNCH_INDICATOR_TEXTS,
+        build.launch_indicators,
         f"{build.label} first-link open #{number}",
         timeout=120.0,
     )

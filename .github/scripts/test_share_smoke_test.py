@@ -539,6 +539,42 @@ class PartsTest(unittest.TestCase):
         self.assertIn("--part ${{ matrix.part }}", workflow)
 
 
+class OpeningScreenTest(unittest.TestCase):
+    def test_accepts_new_videos_tab(self):
+        screen = [
+            ("Videos", (0, 0, 10, 10), True),
+            ("Browser", (0, 0, 10, 10), True),
+            ("Save your first video.", (0, 0, 10, 10), False),
+            ("Paste", (0, 0, 10, 10), True),
+        ]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertTrue(smoke.on_opening_screen())
+
+    def test_accepts_legacy_v1_1_0_screen(self):
+        screen = [("Paste video URL", (0, 0, 10, 10), True)]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertTrue(smoke.on_opening_screen())
+
+    def test_rejects_unrelated_screen(self):
+        screen = [("Launcher", (0, 0, 10, 10), False)]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertFalse(smoke.on_opening_screen())
+
+
+class FindEditTextTest(unittest.TestCase):
+    def test_finds_visible_edit_text_without_hint(self):
+        xml = smoke.ET.fromstring(
+            '<hierarchy><node class="android.widget.EditText" '
+            'text="" content-desc="" hint="" bounds="[12,580][222,628]" '
+            'clickable="true" /></hierarchy>'
+        )
+        with mock.patch.object(smoke, "_dump_ui_root", return_value=xml):
+            self.assertEqual(
+                smoke.find_edit_text(),
+                ("EditText", (12, 580, 222, 628), True),
+            )
+
+
 class EnginePrepareHelpersTest(unittest.TestCase):
     def test_engine_is_prepared_checks_ytdlp_python_and_ffmpeg(self):
         seen = []
