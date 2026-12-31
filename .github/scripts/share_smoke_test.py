@@ -925,8 +925,9 @@ def check_cache_clear(server, folder, expected):
     share(f"{base}/slow/smoke_clip.mp4?cache-direct")
     tap(wait_for("a slow direct video is offered for cache clear", open_picker))
     wait_for("direct download shows progress before cache clear", is_downloading)
-    assert any("vd_" in p for p in list_dir(FILES_DOWNLOADS)), (
-        f"direct temp file not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    wait_for(
+        "direct temp file is created in files/downloads",
+        lambda: any("vd_" in p for p in list_dir(FILES_DOWNLOADS)),
     )
     assert not any("vd_" in p for p in list_dir(CACHE_DIR)), (
         f"direct temp file unexpectedly in cache: {list_dir(CACHE_DIR)}"

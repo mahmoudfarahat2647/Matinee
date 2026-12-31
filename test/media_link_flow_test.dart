@@ -101,6 +101,8 @@ class _UnusedDownloader implements IFileDownloader {
 class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality preferred = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
+  int? lastAppUpdateCheckMs;
+  String? hiddenAppVersion;
 
   /// Holds [getPreferredQuality] open until completed, when set.
   Completer<void>? readGate;
@@ -127,6 +129,22 @@ class _MemorySettingsStore implements ISettingsStore {
   @override
   Future<void> setTheme(AppTheme value) async {
     theme = value;
+  }
+
+  @override
+  Future<int?> getLastAppUpdateCheckMs() async => lastAppUpdateCheckMs;
+
+  @override
+  Future<void> setLastAppUpdateCheckMs(int timestampMs) async {
+    lastAppUpdateCheckMs = timestampMs;
+  }
+
+  @override
+  Future<String?> getHiddenAppVersion() async => hiddenAppVersion;
+
+  @override
+  Future<void> setHiddenAppVersion(String version) async {
+    hiddenAppVersion = version;
   }
 }
 

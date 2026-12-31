@@ -477,7 +477,11 @@ void main() {
     );
     await screen.setPreferredQuality(PreferredQuality.sound);
     await screen.setTheme(AppTheme.light);
+    await screen.setLastAppUpdateCheckMs(1700000000000);
+    await screen.setHiddenAppVersion('1.2.0');
     expect(await screen.getPreferredQuality(), PreferredQuality.sound);
     expect(await screen.getTheme(), AppTheme.light);
+    expect(await screen.getLastAppUpdateCheckMs(), 1700000000000);
+    expect(await screen.getHiddenAppVersion(), '1.2.0');
   });
 }

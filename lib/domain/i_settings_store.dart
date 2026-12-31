@@ -29,4 +29,16 @@ abstract class ISettingsStore {
 
   /// Saves [theme] as the app theme.
   Future<void> setTheme(AppTheme theme);
+
+  /// Returns when the automatic app update check last ran (epoch ms), if ever.
+  Future<int?> getLastAppUpdateCheckMs();
+
+  /// Saves when the automatic app update check last ran (epoch ms).
+  Future<void> setLastAppUpdateCheckMs(int timestampMs);
+
+  /// Returns the app version dismissed from the Home update banner, if any.
+  Future<String?> getHiddenAppVersion();
+
+  /// Saves the app version dismissed from the Home update banner.
+  Future<void> setHiddenAppVersion(String version);
 }

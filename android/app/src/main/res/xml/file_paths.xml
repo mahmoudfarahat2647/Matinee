@@ -4,4 +4,8 @@
     <external-path
         name="matinee_downloads"
         path="Download/Matinee/" />
+    <!-- Exposes only the app-private APK update folder for Android's installer. -->
+    <files-path
+        name="app_updates"
+        path="app_updates/" />
 </paths>

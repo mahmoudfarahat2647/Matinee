@@ -24,6 +24,7 @@ class VideosTab extends StatefulWidget {
   const VideosTab({
     super.key,
     this.noticeBanner,
+    this.updateBanner,
     this.downloads,
     this.linkCards,
     this.store,
@@ -35,6 +36,10 @@ class VideosTab extends StatefulWidget {
 
   /// Optional link-reading or failure banner shown at the top.
   final Widget? noticeBanner;
+
+  /// Optional app-update notice line shown under the latest video (or above the
+  /// empty poster).
+  final Widget? updateBanner;
 
   /// Active download controller, if provided.
   final DownloadController? downloads;
@@ -668,6 +673,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     return Column(
       children: <Widget>[
         ?notice,
+        if (!hasDownloads && !hasSaved) ?widget.updateBanner,
         Expanded(
           child: !hasDownloads && !hasSaved
               ? (_loaded ? _buildEmptyPoster(context) : const SizedBox.expand())
@@ -754,6 +760,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     final bool hasCards =
         hasRunning || hasWaiting || reading.isNotEmpty || failed.isNotEmpty;
     final LinkCardsController? linkCards = widget.linkCards;
+    final Widget? updateBanner = widget.updateBanner;
 
     return CustomScrollView(
       slivers: <Widget>[
@@ -769,7 +776,12 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   onShare: () => unawaited(_shareRecord(latest)),
                   onMore: () => unawaited(_showVideoMenu(latest)),
                 ),
-              if (latest != null && hasCards) const SizedBox(height: 16),
+              if (updateBanner != null) ...<Widget>[
+                if (latest != null) const SizedBox(height: 12),
+                updateBanner,
+              ],
+              if ((latest != null || updateBanner != null) && hasCards)
+                const SizedBox(height: 16),
               for (int i = 0; i < reading.length; i++) ...<Widget>[
                 if (i > 0) const SizedBox(height: 10),
                 ReadingLinkCard(
