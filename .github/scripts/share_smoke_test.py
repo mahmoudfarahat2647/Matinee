@@ -45,6 +45,10 @@ YTDLP_VERSION = "2026.12.12"
 _rooted = False
 
 
+# Each part starts from a fresh device and runs on its own CI machine.
+PARTS = ("sharing", "downloads")
+
+
 @dataclass(frozen=True)
 class ApkInfo:
     """Identity, version, and signing certificate of an APK."""
@@ -1217,7 +1221,91 @@ def check_update_install(
     )
 
 
-def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
+def check_sharing_and_saving(server, folder, clip_size, expected):
+    """Shares links into the app and saves the same direct video twice."""
+    share("Look https://example.com/cold-start")
+    wait_for(
+        "a share that launches the app opens the link",
+        lambda: on_screen("example.com/cold-start"),
+    )
+    assert_recent_apps_label()
+
+    share("Look https://example.com/while-running")
+    wait_for(
+        "a share while running opens the link",
+        lambda: on_screen("example.com/while-running"),
+    )
+    assert_single_instance()
+
+    kill_in_background()
+    reopen()
+    wait_for("the app reopens", lambda: on_screen("Paste video URL"))
+    time.sleep(10)
+    assert on_screen("google.com"), f"unexpected page: {nodes()}"
+    print("ok: reopening does not replay an old share", flush=True)
+
+    kill_in_background()
+    share("Look https://example.com/after-kill")
+    wait_for(
+        "a share after the app was killed opens the link",
+        lambda: on_screen("example.com/after-kill"),
+    )
+    assert_single_instance()
+
+    # Proves that Python and yt-dlp really run on Android.
+    tap(on_screen("Downloader settings"))
+    wait_for(
+        "yt-dlp runs on the device",
+        lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+
+    # 10.0.2.2 is the host machine as seen from the emulator.
+    direct_url = f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4"
+    share(direct_url)
+    tap(wait_for("the shared video is offered", open_picker))
+
+    wait_for(
+        "the video is saved intact to Download/Matinee",
+        lambda: expected
+        in adb("shell", f"sha256sum {SAVED}", check=False),
+    )
+    assert_single_instance()
+    first_row = wait_for_saved_row(
+        folder,
+        "the first direct video has a saved history row",
+        lambda r: r["file_name"] == "smoke_clip.mp4",
+    )
+    assert_row_matches_file(first_row, folder)
+    assert first_row["page_url"] == direct_url, f"wrong page_url: {first_row}"
+    assert first_row["video_key"] == direct_url, f"wrong video_key: {first_row}"
+    assert first_row["duration_ms"] is None, f"expected null duration: {first_row}"
+    assert first_row["quality_label"] is None, f"expected null quality: {first_row}"
+    print("ok: direct video saved in Download/Matinee with identity and page URL", flush=True)
+
+    # Download the same filename again without deleting the first one to
+    # prove Android's renamed file name is written into the history row.
+    share(f"{direct_url}?copy=2")
+    tap(wait_for("the duplicate video is offered", open_picker))
+    renamed_row = wait_for_saved_row(
+        folder,
+        "the duplicate download stores Android's changed name",
+        lambda r: r["id"] != first_row["id"]
+        and (r["file_name"] or "").startswith("smoke_clip")
+        and r["file_name"] != "smoke_clip.mp4",
+    )
+    assert_row_matches_file(renamed_row, folder)
+    assert renamed_row["size_bytes"] == clip_size, f"wrong duplicate size: {renamed_row}"
+    assert renamed_row["file_uri"] != first_row["file_uri"], (
+        f"duplicate reused first URI: {renamed_row}"
+    )
+    print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
+    remove_saved_row(renamed_row)
+    remove_saved_row(first_row)
+
+
+def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
+    """Runs every check, or one of PARTS. CI runs the parts side by side."""
     if update_apk:
         validate_update_pair(inspect_apk_info(apk), inspect_apk_info(update_apk))
 
@@ -1236,7 +1324,7 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
         make_dash_page(folder, server.server_port)
         make_hls_clip(folder)
 
-        if latest_release_meta:
+        if latest_release_meta and part in (None, "sharing"):
             check_release_update(server, folder, apk, latest_release_meta, expected)
 
         if old_apk:
@@ -1249,94 +1337,18 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None):
         existing_file = f"{ROOT_DOWNLOADS}/already_here.txt"
         adb("shell", f"printf 'keep-me' > {existing_file}")
 
-        share("Look https://example.com/cold-start")
-        wait_for(
-            "a share that launches the app opens the link",
-            lambda: on_screen("example.com/cold-start"),
-        )
-        assert_recent_apps_label()
+        if part in (None, "sharing"):
+            check_sharing_and_saving(server, folder, len(clip), expected)
 
-        share("Look https://example.com/while-running")
-        wait_for(
-            "a share while running opens the link",
-            lambda: on_screen("example.com/while-running"),
-        )
-        assert_single_instance()
+        if part in (None, "downloads"):
+            kept_thumb = check_ytdlp(server, folder)
+            check_cache_clear(server, folder, expected)
+            check_background_downloads(server, folder, expected, kept_thumb)
 
-        kill_in_background()
-        reopen()
-        wait_for("the app reopens", lambda: on_screen("Paste video URL"))
-        time.sleep(10)
-        assert on_screen("google.com"), f"unexpected page: {nodes()}"
-        print("ok: reopening does not replay an old share", flush=True)
-
-        kill_in_background()
-        share("Look https://example.com/after-kill")
-        wait_for(
-            "a share after the app was killed opens the link",
-            lambda: on_screen("example.com/after-kill"),
-        )
-        assert_single_instance()
-
-        # Proves that Python and yt-dlp really run on Android.
-        tap(on_screen("Downloader settings"))
-        wait_for(
-            "yt-dlp runs on the device",
-            lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),
-        )
-        adb("shell", "input keyevent KEYCODE_BACK")
-
-        # 10.0.2.2 is the host machine as seen from the emulator.
-        direct_url = f"http://10.0.2.2:{server.server_port}/smoke_clip.mp4"
-        share(direct_url)
-        tap(wait_for("the shared video is offered", open_picker))
-
-        wait_for(
-            "the video is saved intact to Download/Matinee",
-            lambda: expected
-            in adb("shell", f"sha256sum {SAVED}", check=False),
-        )
-        assert_single_instance()
-        first_row = wait_for_saved_row(
-            folder,
-            "the first direct video has a saved history row",
-            lambda r: r["file_name"] == "smoke_clip.mp4",
-        )
-        assert_row_matches_file(first_row, folder)
-        assert first_row["page_url"] == direct_url, f"wrong page_url: {first_row}"
-        assert first_row["video_key"] == direct_url, f"wrong video_key: {first_row}"
-        assert first_row["duration_ms"] is None, f"expected null duration: {first_row}"
-        assert first_row["quality_label"] is None, f"expected null quality: {first_row}"
-        print("ok: direct video saved in Download/Matinee with identity and page URL", flush=True)
-
-        # Download the same filename again without deleting the first one to
-        # prove Android's renamed file name is written into the history row.
-        share(f"{direct_url}?copy=2")
-        tap(wait_for("the duplicate video is offered", open_picker))
-        renamed_row = wait_for_saved_row(
-            folder,
-            "the duplicate download stores Android's changed name",
-            lambda r: r["id"] != first_row["id"]
-            and (r["file_name"] or "").startswith("smoke_clip")
-            and r["file_name"] != "smoke_clip.mp4",
-        )
-        assert_row_matches_file(renamed_row, folder)
-        assert renamed_row["size_bytes"] == len(clip), f"wrong duplicate size: {renamed_row}"
-        assert renamed_row["file_uri"] != first_row["file_uri"], (
-            f"duplicate reused first URI: {renamed_row}"
-        )
-        print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
-        remove_saved_row(renamed_row)
-        remove_saved_row(first_row)
-
-        kept_thumb = check_ytdlp(server, folder)
-        check_cache_clear(server, folder, expected)
-        check_background_downloads(server, folder, expected, kept_thumb)
-
-        if update_apk:
-            check_update_install(
-                server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
-            )
+            if update_apk:
+                check_update_install(
+                    server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
+                )
 
         kept = adb("shell", f"cat {existing_file}", check=False)
         assert kept == "keep-me", f"existing Download file moved or changed: {kept!r}"
@@ -1383,6 +1395,9 @@ if __name__ == "__main__":
         "--latest-release-meta",
         help="Optional release.json from compare_speed_and_size.py fetch-latest",
     )
+    parser.add_argument(
+        "--part", choices=PARTS, help="Run one part of the checks; all of them by default"
+    )
     args = parser.parse_args()
     try:
         if args.link:
@@ -1393,6 +1408,7 @@ if __name__ == "__main__":
                 old_apk=args.old_apk,
                 update_apk=args.update_apk,
                 latest_release_meta=args.latest_release_meta,
+                part=args.part,
             )
     except BaseException:
         with open("smoke-screen.png", "wb") as shot:
