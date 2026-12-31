@@ -83,11 +83,62 @@ class YtDlpInfoParser {
     ];
     final String? mediaUrl = _text(entry['url']);
     if (mediaUrl != null) {
-      final String media = VideoUrlMatcher.normalizeForDedup(mediaUrl);
+      final String media = _stableMediaAddress(mediaUrl);
       if (media != address) parts.add(media);
     }
     return parts.join(' ');
   }
+
+  /// A media address without its fragment or expiring signature parameters.
+  ///
+  /// The same page hands out a new signature or expiry on every read, so those
+  /// must not change the key. Parameters that can name one video among several
+  /// on a page stay.
+  static String _stableMediaAddress(String url) {
+    final String normalized = VideoUrlMatcher.normalizeForDedup(url);
+    final int fragment = normalized.indexOf('#');
+    final String address = fragment < 0
+        ? normalized
+        : normalized.substring(0, fragment);
+    final int query = address.indexOf('?');
+    if (query < 0) return address;
+    final List<String> kept = <String>[];
+    for (final String part in address.substring(query + 1).split('&')) {
+      if (part.isEmpty) continue;
+      final String rawKey = part.split('=').first;
+      String key = rawKey.toLowerCase();
+      try {
+        key = Uri.decodeQueryComponent(rawKey).toLowerCase();
+      } catch (_) {}
+      final bool volatile =
+          key.startsWith('x-amz-') ||
+          key.startsWith('x-goog-') ||
+          key.startsWith('x-oss-') ||
+          _volatileMediaParameters.contains(key);
+      if (!volatile) kept.add(part);
+    }
+    final String base = address.substring(0, query);
+    return kept.isEmpty ? base : '$base?${kept.join('&')}';
+  }
+
+  static const Set<String> _volatileMediaParameters = <String>{
+    'auth',
+    'auth_key',
+    'authkey',
+    'exp',
+    'expire',
+    'expires',
+    'expiry',
+    'googleaccessid',
+    'hdnea',
+    'hdnts',
+    'key-pair-id',
+    'policy',
+    'sig',
+    'signature',
+    'token',
+    'ttl',
+  };
 
   static List<Map<String, dynamic>> _formatsOf(Map<String, dynamic> entry) {
     final Object? formats = entry['formats'];

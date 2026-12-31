@@ -149,6 +149,33 @@ void main() {
       expect(first, second);
     });
 
+    test('rotated media signatures do not change a generic key', () {
+      Map<String, dynamic> generic(String mediaUrl) => <String, dynamic>{
+        ..._fixture('youtube'),
+        'extractor_key': 'Generic',
+        'webpage_url': 'https://site.test/page.html',
+        'id': 'index',
+        'url': mediaUrl,
+      };
+      final String? first = _parse(
+        generic(
+          'https://cdn.test/a.mp4?id=1&expires=100&sig=old&token=one',
+        ),
+      )!.videoKey;
+      final String? second = _parse(
+        generic(
+          'https://cdn.test/a.mp4?id=1&x-amz-date=now&expires=200'
+          '&signature=new&token=two',
+        ),
+      )!.videoKey;
+      final String? third = _parse(
+        generic('https://cdn.test/a.mp4?id=1#t=10'),
+      )!.videoKey;
+      expect(first, isNotNull);
+      expect(first, second);
+      expect(first, third);
+    });
+
     test('a generic video without a page address has no key', () {
       final Map<String, dynamic> entry = <String, dynamic>{
         ..._fixture('youtube'),
