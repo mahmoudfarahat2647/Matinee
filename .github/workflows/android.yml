@@ -1,5 +1,10 @@
 name: Android
 
+# A push runs the quick checks only. The build, the emulator tests and the
+# comparison with the release run on main, and on another branch when someone
+# starts this workflow for it: once, for the reviewed commit, before a merge.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Full check of {0}', github.ref_name) || '' }}
+
 on:
   push:
     branches: ['**']
@@ -8,8 +13,8 @@ on:
   workflow_dispatch:
     inputs:
       link:
-        description: Page whose video is downloaded on the emulator
-        default: https://www.youtube.com/watch?v=aqz-KE-bpKQ
+        description: Page whose video is also downloaded on the emulator (optional)
+        default: ''
 
 permissions:
   contents: read
@@ -62,6 +67,8 @@ jobs:
 
   build:
     name: Build APK
+    # The emulator tests and the comparison need this job, so they follow it.
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -343,7 +350,9 @@ jobs:
     name: Test release signing
     # Proves the Gradle signing config and fingerprint check with a throwaway
     # key wherever the build job does not do it with the fixed one.
-    if: github.ref != 'refs/heads/main' || vars.ANDROID_CERT_SHA256 == ''
+    if: >-
+      (github.ref == 'refs/heads/main' && vars.ANDROID_CERT_SHA256 == '') ||
+      (github.ref != 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -514,7 +523,7 @@ jobs:
     name: Download from a real site
     # Sites often refuse GitHub's addresses, so a failure here does not mean
     # that phones fail too.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.link != ''
     continue-on-error: true
     needs: build
     runs-on: ubuntu-24.04
