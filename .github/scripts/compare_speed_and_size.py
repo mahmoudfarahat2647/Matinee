@@ -922,8 +922,13 @@ def measure_builds(
         build = builds[name]
         other = next((b.package for n, b in builds.items() if n != name), None)
         prepared = prepare_build(build.label, build.apk_path, watch_url, other_package=other)
-        for _ in range(count * LAUNCHES_PER_ROUND if "launch" in metrics else 0):
-            launches[name].append(time_launch(prepared, len(launches[name]) + 1))
+        if "launch" in metrics:
+            for _ in range(count * LAUNCHES_PER_ROUND):
+                launches[name].append(time_launch(prepared, len(launches[name]) + 1))
+        else:
+            # Shares are timed on an app that was just started. On the app that
+            # did the warm-up share they take about twice as long.
+            time_launch(prepared, 0)
         # The warm-up and the launches leave the app running, which the shares need.
         for _ in range(count * SHARES_PER_ROUND if "qualities" in metrics else 0):
             shares[name].append(time_share(prepared, len(shares[name]) + 1))

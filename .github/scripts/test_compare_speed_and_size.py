@@ -478,7 +478,15 @@ class AlternatingRunsTest(unittest.TestCase):
             ("qualities", "share", 3 * cmp_tool.SHARES_PER_ROUND),
         ):
             events, (base, curr) = self._measure(old, metrics=(metric,))
-            self.assertEqual(events, [e for e in both if e[0] in ("prepare", kind)])
+            expected = [e for e in both if e[0] in ("prepare", kind)]
+            if metric == "qualities":
+                # Shares are timed after a cold start, as when launches ran first.
+                expected = [
+                    step
+                    for e in expected
+                    for step in ([e, ("launch", e[1])] if e[0] == "prepare" else [e])
+                ]
+            self.assertEqual(events, expected)
             index = cmp_tool.METRICS.index(metric)
             for result in (base, curr):
                 self.assertEqual(len(result[index].samples_ms), runs)
