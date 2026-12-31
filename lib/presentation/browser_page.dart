@@ -678,6 +678,10 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _showCandidates() {
     if (_pageVideos.isEmpty) return;
+    // On Videos the list holds the link that was handed to the app, so it is
+    // checked like that link. Browser videos just download.
+    final bool fromOpenedLink = _tabIndex == 0;
+    final int generation = _linkGeneration;
     unawaited(
       showModalBottomSheet<void>(
         context: context,
@@ -778,10 +782,25 @@ class _BrowserPageState extends State<BrowserPage> {
                             request: req,
                             onDownload: () {
                               Navigator.of(sheetContext).pop();
-                              unawaited(
+                              void download() => unawaited(
                                 _downloads.startDownload(
                                   req,
                                   pageUrl: _pageVideos.pageUrlFor(req.url),
+                                ),
+                              );
+                              if (!fromOpenedLink) {
+                                download();
+                                return;
+                              }
+                              unawaited(
+                                _downloadUnlessExisting(
+                                  generation: generation,
+                                  videoKey: VideoUrlMatcher.normalizeForDedup(
+                                    req.url,
+                                  ),
+                                  option: null,
+                                  title: req.title ?? req.suggestedFileName,
+                                  download: download,
                                 ),
                               );
                             },
