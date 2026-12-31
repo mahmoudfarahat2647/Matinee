@@ -349,8 +349,8 @@ void main() {
 
     final Map<String, Object?> freshSchema = await _readSchema(freshPath);
     final Map<String, Object?> upgradedSchema = await _readSchema(upgradedPath);
-    expect(freshSchema['version'], 2);
-    expect(upgradedSchema['version'], 2);
+    expect(freshSchema['version'], 3);
+    expect(upgradedSchema['version'], 3);
     expect(upgradedSchema, equals(freshSchema));
   });
 
@@ -433,7 +433,7 @@ void main() {
 
     expect(factory.options, hasLength(2));
     for (final OpenDatabaseOptions opts in factory.options) {
-      expect(opts.version, 2);
+      expect(opts.version, 3);
       expect(opts.singleInstance, isTrue);
       // rollbackActiveTransactionOnOpen lives on SqfliteOpenDatabaseOptions
       // (sqflite_common/src/open_options.dart).

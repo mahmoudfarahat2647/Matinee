@@ -51,6 +51,9 @@ class PageVideos {
   /// something else is loaded.
   String? _openedVideoLink;
 
+  /// Key of the last address the WebView asked for as a page.
+  String? _mainFrameKey;
+
   /// Keys of every address the WebView opened as a page.
   final Set<String> _openedKeys = <String>{};
 
@@ -97,6 +100,9 @@ class PageVideos {
   /// Whether at least one video is currently offered.
   bool get isNotEmpty => _candidateOrder.isNotEmpty;
 
+  /// Whether the direct video link the user opened last is offered.
+  bool get hasOpenedLink => _candidateOrder.contains(_openedVideoLink);
+
   /// Drops offered videos from the previous page when a new link is opened.
   void beginLink() {
     _candidateOrder.clear();
@@ -132,8 +138,14 @@ class PageVideos {
   }
 
   /// Resets per-page tracking when a new page replaces the previous one.
+  ///
+  /// Its videos go too. The new page's own address stays, since that may be a
+  /// video, and so does a direct link the user has yet to download.
   void onPageStarted() {
     _awaitingPage = false;
+    bool isKept(String key) => key == _mainFrameKey || key == _openedVideoLink;
+    _staleKeys.addAll(_pageKeys.where((String key) => !isKept(key)));
+    _candidateOrder.removeWhere((String key) => !isKept(key));
     _pageKeys.clear();
   }
 
@@ -161,6 +173,7 @@ class PageVideos {
       _staleKeys.remove(key);
     }
     if (isMainFrame) {
+      _mainFrameKey = key;
       _openedKeys.add(key);
       final String trimmed = url.trim();
       setPageUrl(trimmed);

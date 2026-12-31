@@ -43,7 +43,9 @@ class VideoPickerTile extends StatelessWidget {
             : request.suggestedFileName;
 
     final String? sizeLabel = _formatSize(request.contentLength);
-    final String? qualityLabel = request.qualityLabel;
+    final String? rawQuality = request.qualityLabel?.trim();
+    final String? qualityLabel =
+        (rawQuality == null || rawQuality.isEmpty) ? null : rawQuality;
     final String? formatLabel = _formatBadge(request);
 
     final String subtitle = subtitleOverride ?? request.url;

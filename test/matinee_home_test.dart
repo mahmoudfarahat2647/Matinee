@@ -499,6 +499,12 @@ void main() {
 
       await tester.tap(find.text('Browser'));
       await tester.pumpAndSettle();
+      expect(find.text('Go'), findsOneWidget);
+      expectLargeTargets();
+
+      platform.completeCreation();
+      platform.showPage('https://site.example/');
+      await tester.pumpAndSettle();
       expect(find.byTooltip('Reload'), findsOneWidget);
       expectLargeTargets();
       await tearDownHome(tester);
@@ -541,7 +547,7 @@ void main() {
       await nav.maybePop();
       await tester.pumpAndSettle();
       expect(platform.goBackCalls, 1);
-      expect(find.text('Enter URL…'), findsOneWidget);
+      expect(find.text('Search or type an address'), findsOneWidget);
 
       await nav.maybePop();
       await tester.pumpAndSettle();

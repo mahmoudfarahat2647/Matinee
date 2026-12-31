@@ -9,6 +9,7 @@ import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
@@ -47,6 +48,7 @@ class BrowserPage extends StatefulWidget {
     this.savedFiles,
     this.engineUpdater,
     this.mediaExtractor,
+    this.recentSites,
     this.readClipboard,
   });
 
@@ -76,6 +78,9 @@ class BrowserPage extends StatefulWidget {
   /// Null opens such links in the browser straight away, which is also what
   /// happens when it finds nothing.
   final IMediaExtractor? mediaExtractor;
+
+  /// Persistent recent sites store passed through to the Browser tab.
+  final IRecentSites? recentSites;
 
   /// Optional clipboard reader passed through to the Videos link box for tests.
   final Future<String?> Function()? readClipboard;
@@ -380,6 +385,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _selectTab(int index) {
     if (_tabIndex == index && (index != 1 || _browserCreated)) return;
+    index == 1 ? _browserCtrl.resume() : _browserCtrl.pauseMedia();
     setState(() {
       _tabIndex = index;
       if (index == 1) _browserCreated = true;
@@ -389,7 +395,7 @@ class _BrowserPageState extends State<BrowserPage> {
   Future<void> _onBackPressed() async {
     final bool wentBack = await _browserCtrl.goBackIfPossible();
     if (wentBack || !mounted || _tabIndex != 1) return;
-    setState(() => _tabIndex = 0);
+    _selectTab(0);
   }
 
   void _openPage(String url) {
@@ -404,7 +410,9 @@ class _BrowserPageState extends State<BrowserPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('No downloadable video found'),
+          content: const Text(
+            'No videos here yet. Play the video, then look again.',
+          ),
           action: SnackBarAction(label: 'Dismiss', onPressed: () {}),
         ),
       );
@@ -587,8 +595,12 @@ class _BrowserPageState extends State<BrowserPage> {
             notice: notice,
             onDismiss: () => setState(() => _linkNotice = null),
           );
+    // Videos of a page belong to Browser; an opened video link is offered on
+    // Videos too, where it was pasted. There it has a place of its own, so it
+    // covers no video.
+    final bool offersLinkOnVideos = _tabIndex == 0 && _pageVideos.hasOpenedLink;
     final Widget downloadFab = AnimatedDownloadFab(
-      visible: _pageVideos.isNotEmpty,
+      visible: _pageVideos.isNotEmpty && (_tabIndex == 1 || offersLinkOnVideos),
       count: _pageVideos.count,
       onPressed: _showCandidates,
     );
@@ -633,10 +645,12 @@ class _BrowserPageState extends State<BrowserPage> {
                         onReportUrl: _reportUrl,
                         onBeforeLoad: _pageVideos.startPageNavigation,
                         onAddressSubmitted: (_) => _leaveLink(),
-                        onPageStarted: _pageVideos.onPageStarted,
+                        onPageStarted: () =>
+                            setState(_pageVideos.onPageStarted),
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
+                        recentSites: widget.recentSites,
                       )
                     else
                       const SizedBox.shrink(),
@@ -646,7 +660,7 @@ class _BrowserPageState extends State<BrowserPage> {
             ],
           ),
         ),
-        floatingActionButton: downloadFab,
+        floatingActionButton: offersLinkOnVideos ? null : downloadFab,
         bottomNavigationBar: SafeArea(
           top: false,
           child: Padding(
@@ -656,6 +670,15 @@ class _BrowserPageState extends State<BrowserPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
+                if (offersLinkOnVideos)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      heightFactor: 1,
+                      child: downloadFab,
+                    ),
+                  ),
                 if (_tabIndex == 1) downloadBar,
                 Visibility(
                   visible: _tabIndex == 0,

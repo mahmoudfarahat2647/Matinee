@@ -374,6 +374,32 @@ class VideoUrlMatcher {
     'html', 'htm', 'json', 'srt', 'vtt',
   };
 
+  /// A host that may use any alphabet, then an optional port and the rest.
+  static final RegExp _browserAddressRe = RegExp(
+    r'^((?:[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?\.)+'
+    r'(?:[a-z]{2,}|xn--[a-z0-9-]+|[\p{L}\p{M}]+))'
+    r'(?::\d+)?([/?#]\S*)?$',
+    caseSensitive: false,
+    unicode: true,
+  );
+
+  /// `localhost` or an IPv4 address, then an optional port and the rest.
+  static final RegExp _localAddressRe = RegExp(
+    r'^(?:localhost|(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?!$|[:/?#])|(?=$|[:/?#]))){4})'
+    r'(?::\d+)?(?:[/?#]\S*)?$',
+    caseSensitive: false,
+  );
+
+  /// Domain endings in Arabic letters. Others are read as words, because a
+  /// missing space after a full stop looks like a host too.
+  static const Set<String> _arabicEndings = <String>{
+    'مصر', 'السعودية', 'امارات', 'الاردن', 'المغرب', 'الجزائر', 'تونس', //
+    'قطر', 'عمان', 'عراق', 'سورية', 'فلسطين', 'سودان', 'اليمن', 'البحرين',
+    'موريتانيا', 'ابوظبي', 'موقع', 'شبكة', 'كوم', 'بازار', 'عرب',
+  };
+
+  static final RegExp _asciiRe = RegExp(r'^[\x00-\x7f]*$');
+
   /// Returns the link in text typed or pasted by the user, or null when there
   /// is none.
   ///
@@ -401,6 +427,63 @@ class VideoUrlMatcher {
       }
     }
     return null;
+  }
+
+  /// Resolves text typed in the Browser address box into a loadable HTTPS URL.
+  ///
+  /// Returns null for blank input. An `http://` address is upgraded to
+  /// `https://`, a bare domain (`youtube.com/watch`) gets `https://`, and
+  /// anything else (such as search words) is searched on Google.
+  static String? browserDestinationFromInput(String text) {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty) return null;
+    // A pasted address may have a space in its path, never in its host.
+    if (isPageUrl(trimmed) && !Uri.parse(trimmed).host.contains('%20')) {
+      return trimmed.toLowerCase().startsWith('http://')
+          ? 'https://${trimmed.substring('http://'.length)}'
+          : trimmed;
+    }
+    if (_isBareAddress(trimmed)) return 'https://$trimmed';
+    return 'https://www.google.com/search?q=${Uri.encodeQueryComponent(trimmed)}';
+  }
+
+  static bool _isBareAddress(String text) {
+    if (_localAddressRe.hasMatch(text)) return true;
+    final RegExpMatch? match = _browserAddressRe.firstMatch(text);
+    if (match == null) return false;
+    final String ending = match.group(1)!.toLowerCase().split('.').last;
+    if (_fileEndings.contains(ending)) return match.group(2) != null;
+    return _asciiRe.hasMatch(ending) || _arabicEndings.contains(ending);
+  }
+
+  static final RegExp _googleHostRe = RegExp(
+    r'^(?:www\.)?google\.(?:com|[a-z]{2}|com?\.[a-z]{2})$',
+  );
+
+  /// Returns true when [url] is a Google search results page, on any country's
+  /// Google, or a page Google shows on the way there (consent, robot check).
+  static bool isGoogleSearchUrl(String url) {
+    try {
+      final Uri uri = Uri.parse(url.trim());
+      final String host = uri.host.toLowerCase();
+      if (host.startsWith('consent.google.')) return true;
+      return _googleHostRe.hasMatch(host) &&
+          (uri.path == '/search' || uri.path.startsWith('/sorry/'));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Returns the normalized site host for [url] (lowercase, without leading
+  /// `www.`), or null when [url] is not an `http`/`https` page URL.
+  static String? siteHostFromUrl(String url) {
+    if (!isPageUrl(url)) return null;
+    try {
+      final String host = Uri.parse(url.trim()).host.toLowerCase();
+      return host.startsWith('www.') ? host.substring(4) : host;
+    } catch (_) {
+      return null;
+    }
   }
 
   static String _stripTrailingPunct(String url) {
