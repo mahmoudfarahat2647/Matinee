@@ -463,6 +463,7 @@ class PartsTest(unittest.TestCase):
         "check_release_update",
         "install_alongside_old",
         "assert_launcher_activity",
+        "check_engine_prepare",
         "check_sharing_and_saving",
         "check_ytdlp",
         "check_cache_clear",
@@ -520,6 +521,12 @@ class PartsTest(unittest.TestCase):
             self.assertIn("install_alongside_old", ran)
             self.assertEqual(ran[-1], "assert_both_installed")
 
+    def test_engine_prepare_runs_in_the_sharing_part_before_sharing_checks(self):
+        ran = self._run("sharing")
+        self.assertLess(
+            ran.index("check_engine_prepare"), ran.index("check_sharing_and_saving")
+        )
+
     def test_the_update_runs_after_the_thumbnail_it_must_keep(self):
         ran = self._run("downloads")
         self.assertLess(ran.index("check_ytdlp"), ran.index("check_update_install"))
@@ -566,6 +573,77 @@ class FindEditTextTest(unittest.TestCase):
                 smoke.find_edit_text(),
                 ("EditText", (12, 580, 222, 628), True),
             )
+
+
+class EnginePrepareHelpersTest(unittest.TestCase):
+    def test_engine_is_prepared_checks_ytdlp_python_and_ffmpeg(self):
+        seen = []
+
+        def fake_adb(*args, check=True):
+            seen.append(args)
+            return "ready\n"
+
+        with mock.patch.object(smoke, "adb", fake_adb), mock.patch.object(smoke, "ensure_root"):
+            self.assertTrue(smoke.engine_is_prepared())
+
+        cmd = seen[0][-1]
+        self.assertIn("__main__.py", cmd)
+        self.assertIn("pythonLibVersion", cmd)
+        self.assertIn("ffmpegLibVersion", cmd)
+
+    def test_engine_is_prepared_returns_false_when_not_ready(self):
+        with (
+            mock.patch.object(smoke, "adb", return_value=""),
+            mock.patch.object(smoke, "ensure_root"),
+        ):
+            self.assertFalse(smoke.engine_is_prepared())
+
+    def _run(self, function, state, *args):
+        """Runs [function] on a device whose engine is in [state]; returns the commands."""
+        commands = []
+
+        def fake_adb(*args, check=True):
+            commands.append(args[-1])
+            if "IN_PROGRESS" in args[-1]:
+                return f"{state}\n"
+            return "1767174858.123\n" if args[-1].startswith("date ") else ""
+
+        with (
+            mock.patch.object(smoke, "adb", fake_adb),
+            mock.patch.object(smoke, "ensure_root"),
+            mock.patch.object(smoke, "list_dir", return_value=[]),
+            mock.patch.object(smoke.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            function(*args)
+        return commands
+
+    def test_freeze_needs_a_screen_drawn_since_this_opening(self):
+        commands = self._run(smoke.freeze_while_engine_prepares, "IN_PROGRESS 4321")
+        date, opened, poll = commands
+        self.assertTrue(date.startswith("date "))
+        self.assertIn("category.LAUNCHER", opened)
+        self.assertIn("-T 1767174858.123", poll)
+        self.assertIn("wm_activity_launch_time", poll)
+        # The state is read only once nothing can change it any more.
+        self.assertLess(poll.index("kill -STOP"), poll.index("ffmpegLibVersion"))
+
+    def test_the_link_arrives_while_the_engine_cannot_finish(self):
+        commands = self._run(
+            smoke.share_while_engine_prepares,
+            "IN_PROGRESS 4321",
+            "http://10.0.2.2:1234/watch.html",
+        )
+        order = [
+            next(i for i, command in enumerate(commands) if part in command)
+            for part in ("am force-stop", "pm clear", "kill -STOP", "action.SEND", "kill -CONT 4321")
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_freeze_fails_if_already_done_or_not_started(self):
+        for state in ("ALREADY_DONE", "NOT_STARTED", "IN_PROGRESS"):
+            with self.assertRaisesRegex(AssertionError, state):
+                self._run(smoke.freeze_while_engine_prepares, state)
 
 
 if __name__ == "__main__":

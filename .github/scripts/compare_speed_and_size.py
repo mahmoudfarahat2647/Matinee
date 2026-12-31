@@ -33,10 +33,13 @@ SLOWDOWN_WARN_DENOMINATOR = 5
 MIN_RUNS = 3
 DEFAULT_ROUNDS = 3
 # The speeds that can be measured, each on its own CI machine.
-METRICS = ("launch", "qualities")
+METRICS = ("launch", "qualities", "first_link")
 # Launches are short and vary the most, so they get more runs.
 LAUNCHES_PER_ROUND = 3
 SHARES_PER_ROUND = 2
+FIRST_LINKS_PER_ROUND = 1
+# Fixed open time after fresh install / clear before timing the first shared link.
+FIRST_LINK_OPEN_WAIT_SECONDS = 10.0
 
 ARM64_ASSET_NAME = "app-arm64-v8a-release.apk"
 X86_64_ASSET_NAME = "app-x86_64-release.apk"
@@ -134,6 +137,8 @@ class ComparisonReport:
     qualities_current: TimingResult | None
     arm64_baseline_bytes: int | None
     arm64_current_bytes: int
+    first_link_baseline: TimingResult | None = None
+    first_link_current: TimingResult | None = None
 
 
 def _emit_annotation(level: str, message: str) -> None:
@@ -938,25 +943,92 @@ def time_share(build: PreparedBuild, number: int) -> tuple[float, float]:
     return elapsed_ms, err_ms
 
 
+def engine_is_unpacked(package: str) -> bool:
+    """Whether FFmpeg, the last part of the video engine, is unpacked. Needs root."""
+    prefs = shlex.quote(f"/data/data/{package}/shared_prefs/youtubedl-android.xml")
+    count = adb("shell", f"grep -c ffmpegLibVersion {prefs} 2>/dev/null", check=False).strip()
+    return count not in ("", "0")
+
+
+def time_first_link(build: PreparedBuild, number: int) -> tuple[float, float]:
+    """Resets app data, keeps the app open for a fixed time, then times the first share."""
+    adb("shell", "input keyevent KEYCODE_HOME")
+    adb("shell", f"am force-stop {shlex.quote(build.package)}")
+    adb("shell", f"pm clear {shlex.quote(build.package)}")
+    adb(
+        "shell",
+        f"pm grant {shlex.quote(build.package)} android.permission.POST_NOTIFICATIONS",
+        check=False,
+    )
+    time.sleep(1.5)
+    _dispatch_launch(build.activity)
+    wait_for_ui_texts(
+        build.launch_indicators,
+        f"{build.label} first-link open #{number}",
+        timeout=120.0,
+    )
+    time.sleep(FIRST_LINK_OPEN_WAIT_SECONDS)
+    # Shows in the log what was timed: only a build that prepares the engine has it by now.
+    unpacked = "yes" if engine_is_unpacked(build.package) else "no"
+    adb("shell", "input keyevent KEYCODE_HOME")
+    time.sleep(0.8)
+    pid = adb("shell", f"pidof {shlex.quote(build.package)}", check=False).strip()
+    if not pid:
+        raise RuntimeError(f"[{build.label}] app process died before first-link run #{number}")
+    _wait_until_differs(build.qual_ref, build.qual_slices, f"{build.label} pre-first-link #{number}")
+    elapsed_ms, err_ms, score = _measure_event_on_device(
+        _share_cmd(build.activity, build.watch_url),
+        build.qual_ref,
+        build.qual_slices,
+        timeout=180.0,
+    )
+    wait_for_ui_texts(
+        QUALITIES_INDICATOR_TEXTS,
+        f"{build.label} first-link #{number} confirm",
+        timeout=15.0,
+    )
+    print(
+        f"[{build.label}] first link {number}: {elapsed_ms / 1000:.2f} s "
+        f"(±{err_ms / 1000:.2f} s, diff={score:.1f}, engine unpacked before the share: {unpacked})",
+        flush=True,
+    )
+    adb("shell", "input keyevent KEYCODE_BACK")
+    _wait_until_differs(build.qual_ref, build.qual_slices, f"{build.label} post-first-link #{number}")
+    return elapsed_ms, err_ms
+
+
 def measure_builds(
     baseline: Build | None,
     current: Build,
     watch_url: str,
     rounds: int = DEFAULT_ROUNDS,
     metrics: tuple[str, ...] = METRICS,
-) -> tuple[tuple[TimingResult | None, TimingResult | None] | None, tuple[TimingResult | None, TimingResult | None]]:
-    """Measures both builds in turns and returns (launch, qualities) for each.
+) -> tuple[
+    tuple[TimingResult | None, TimingResult | None, TimingResult | None] | None,
+    tuple[TimingResult | None, TimingResult | None, TimingResult | None],
+]:
+    """Measures both builds in turns and returns (launch, qualities, first_link) for each.
 
     A metric left out of metrics is returned as None.
     """
-    if rounds * min(LAUNCHES_PER_ROUND, SHARES_PER_ROUND) < MIN_RUNS:
+    per_round = {
+        "launch": LAUNCHES_PER_ROUND,
+        "qualities": SHARES_PER_ROUND,
+        "first_link": FIRST_LINKS_PER_ROUND,
+    }
+    if rounds * min(per_round[m] for m in metrics) < MIN_RUNS:
         raise ValueError(f"{rounds} round(s) give fewer than {MIN_RUNS} runs")
+
+    if "first_link" in metrics:
+        adb("root", check=False)
+        adb("wait-for-device")
 
     builds = {"current": current}
     if baseline is not None:
         builds["baseline"] = baseline
     launches: dict[str, list[tuple[float, float]]] = {name: [] for name in builds}
     shares: dict[str, list[tuple[float, float]]] = {name: [] for name in builds}
+    first_links: dict[str, list[tuple[float, float]]] = {name: [] for name in builds}
 
     for name, count in build_schedule(rounds, has_baseline=baseline is not None):
         build = builds[name]
@@ -965,13 +1037,15 @@ def measure_builds(
         if "launch" in metrics:
             for _ in range(count * LAUNCHES_PER_ROUND):
                 launches[name].append(time_launch(prepared, len(launches[name]) + 1))
-        else:
+        elif "qualities" in metrics:
             # Shares are timed on an app that was just started. On the app that
             # did the warm-up share they take about twice as long.
             time_launch(prepared, 0)
         # The warm-up and the launches leave the app running, which the shares need.
         for _ in range(count * SHARES_PER_ROUND if "qualities" in metrics else 0):
             shares[name].append(time_share(prepared, len(shares[name]) + 1))
+        for _ in range(count * FIRST_LINKS_PER_ROUND if "first_link" in metrics else 0):
+            first_links[name].append(time_first_link(prepared, len(first_links[name]) + 1))
 
     def result(runs: list[tuple[float, float]]) -> TimingResult | None:
         if not runs:
@@ -982,8 +1056,18 @@ def measure_builds(
         )
 
     return (
-        (result(launches["baseline"]), result(shares["baseline"])) if baseline is not None else None,
-        (result(launches["current"]), result(shares["current"])),
+        (
+            result(launches["baseline"]),
+            result(shares["baseline"]),
+            result(first_links["baseline"]),
+        )
+        if baseline is not None
+        else None,
+        (
+            result(launches["current"]),
+            result(shares["current"]),
+            result(first_links["current"]),
+        ),
     )
 
 
@@ -1002,6 +1086,11 @@ def evaluate_report(report: ComparisonReport) -> tuple[int, list[str], list[str]
         pairs = [
             ("App launch to usable screen", report.launch_baseline, report.launch_current),
             ("Share link to qualities visible", report.qualities_baseline, report.qualities_current),
+            (
+                "First link after open to qualities visible",
+                report.first_link_baseline,
+                report.first_link_current,
+            ),
         ]
         for metric_name, base, curr in pairs:
             if base is None or curr is None:
@@ -1077,6 +1166,11 @@ def format_summary_markdown(
         report.qualities_baseline,
         report.qualities_current,
     )
+    add_time_row(
+        "First link after open to qualities visible",
+        report.first_link_baseline,
+        report.first_link_current,
+    )
 
     size_ok = check_arm64_size(report.arm64_current_bytes)
     size_curr = f"{report.arm64_current_bytes:,} B ({report.arm64_current_bytes / 1_000_000:.2f} MB)"
@@ -1097,14 +1191,20 @@ def format_summary_markdown(
         for timing, runs in (
             (report.launch_current, "launches"),
             (report.qualities_current, "shares"),
+            (report.first_link_current, "first links"),
         )
         if timing is not None
+    )
+    first_link_note = (
+        f"Each first-link run clears app data, keeps the app open for {FIRST_LINK_OPEN_WAIT_SECONDS:g} s, then shares the first link. "
+        if report.first_link_current is not None
+        else "An uncounted warm-up (unpacks yt-dlp) follows every install. "
     )
     lines.append(
         f"Measured on the same emulator: median of {counts} per build. "
         + ("" if report.no_release else "The builds take turns, so a slow moment hits both. ")
-        + "An uncounted warm-up (unpacks yt-dlp) follows every install. "
-        "Slowdown over 20% warns only; arm64 APK over 70,000,000 bytes fails."
+        + first_link_note
+        + "Slowdown over 20% warns only; arm64 APK over 70,000,000 bytes fails."
     )
     lines.append("")
     lines.append("All runs (seconds):")
@@ -1127,6 +1227,16 @@ def format_summary_markdown(
         lines.append(
             "- This build qualities: "
             + ", ".join(_fmt_sec(s) for s in report.qualities_current.samples_ms)
+        )
+    if report.first_link_baseline:
+        lines.append(
+            "- Release first link: "
+            + ", ".join(_fmt_sec(s) for s in report.first_link_baseline.samples_ms)
+        )
+    if report.first_link_current:
+        lines.append(
+            "- This build first link: "
+            + ", ".join(_fmt_sec(s) for s in report.first_link_current.samples_ms)
         )
 
     if warnings:
@@ -1160,6 +1270,8 @@ def _report_to_dict(report: ComparisonReport, warnings: list[str], errors: list[
         "launch_current": timing_dict(report.launch_current),
         "qualities_baseline": timing_dict(report.qualities_baseline),
         "qualities_current": timing_dict(report.qualities_current),
+        "first_link_baseline": timing_dict(report.first_link_baseline),
+        "first_link_current": timing_dict(report.first_link_current),
         "arm64_baseline_bytes": report.arm64_baseline_bytes,
         "arm64_current_bytes": report.arm64_current_bytes,
         "max_arm64_bytes": MAX_ARM64_BYTES,
@@ -1275,7 +1387,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         watch_url = f"http://10.0.2.2:{server.server_port}/watch.html"
 
         try:
-            base_result, (launch_curr, qual_curr) = measure_builds(
+            base_result, (launch_curr, qual_curr, first_link_curr) = measure_builds(
                 Build(f"latest release ({baseline_tag})", baseline_apk, baseline_meta.package)
                 if baseline_apk and baseline_meta
                 else None,
@@ -1284,7 +1396,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                 rounds=args.rounds,
                 metrics=(args.metric,) if args.metric else METRICS,
             )
-            launch_base, qual_base = base_result or (None, None)
+            launch_base, qual_base, first_link_base = base_result or (None, None, None)
         except BaseException:
             with open("compare-screen.png", "wb") as shot:
                 subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=shot)
@@ -1301,6 +1413,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         launch_current=launch_curr,
         qualities_baseline=qual_base,
         qualities_current=qual_curr,
+        first_link_baseline=first_link_base,
+        first_link_current=first_link_curr,
         arm64_baseline_bytes=baseline_arm64_bytes,
         arm64_current_bytes=os.path.getsize(args.arm64_apk),
     )
@@ -1342,7 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--arm64-apk", required=True, help="Path to this build's arm64 APK")
     p_cmp.add_argument("--baseline-meta", help="Path to release.json produced by fetch-latest")
     p_cmp.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
-    p_cmp.add_argument("--metric", choices=METRICS, help="Measure one speed only; both by default")
+    p_cmp.add_argument("--metric", choices=METRICS, help="Measure one speed only; all by default")
     p_cmp.add_argument("--summary-out", help="Optional path to write Markdown summary")
     p_cmp.add_argument("--json-out", help="Optional path to write JSON report")
 
