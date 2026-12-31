@@ -589,6 +589,7 @@ void main() {
   testWidgets(
     'Play returning missing turns the newest video missing and promotes the next one',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles()
         ..result = OpenFileResult.missing;
       store.rows.addAll(<DownloadRecord>[
@@ -636,6 +637,7 @@ void main() {
   testWidgets(
     'Share button and More menu share the saved file',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles();
       store.rows.add(
         _savedRow(
@@ -673,6 +675,7 @@ void main() {
   testWidgets(
     'Delete asks first, cancels safely, then removes file and row with no Undo',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles();
       final List<String> messages = <String>[];
       store.rows.add(
@@ -734,6 +737,7 @@ void main() {
   testWidgets(
     'Delete returning notDeleted is not reported as success and keeps row',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles()
         ..deleteResult = DeleteFileResult.notDeleted;
       final List<String> messages = <String>[];
@@ -776,6 +780,7 @@ void main() {
   testWidgets(
     'missing file shows File missing, offers Download again or Remove from list, and unknown is not missing',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles()
         ..checks = <String, SavedFileCheck>{
           'content://media/external/downloads/100': SavedFileCheck.missing,
@@ -842,6 +847,7 @@ void main() {
   testWidgets(
     'checkAll does not block Home and persists renamed file metadata',
     (WidgetTester tester) async {
+      final _FakeDownloadStore store = _FakeDownloadStore();
       final Completer<Map<String, SavedFileCheck>> completer =
           Completer<Map<String, SavedFileCheck>>();
       final _FakeSavedFiles savedFiles = _FakeSavedFiles()
