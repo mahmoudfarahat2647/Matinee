@@ -839,12 +839,16 @@ void main() {
       extractor.answers.last.complete(<MediaInfo>[multiQualityInfo()]);
       await settle(tester);
 
+      final Finder sheetPlay = find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.text('Play'),
+      );
       expect(find.text('Already downloaded'), findsOneWidget);
-      expect(find.text('Play'), findsOneWidget);
+      expect(sheetPlay, findsOneWidget);
       expect(find.text('Download again'), findsOneWidget);
       expect(queue.enqueued, isEmpty);
 
-      await tester.tap(find.text('Play'));
+      await tester.tap(sheetPlay);
       await settle(tester);
       expect(savedFiles.opened, <String>['content://media/1']);
 

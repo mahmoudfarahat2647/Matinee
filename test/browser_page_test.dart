@@ -80,9 +80,7 @@ void main() {
       share.ctrl.add(url);
       await tester.pumpAndSettle();
       expect(platform.created, isFalse);
-      await tester.tap(find.byIcon(Icons.download));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save').first);
+      await tester.tap(find.text('Original'));
       await tester.pump(const Duration(seconds: 1));
 
       // The background probe answers while the download is still running.
