@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_request.dart';
+import 'package:downloader/domain/download_snapshot.dart';
 import 'package:downloader/domain/download_video_use_case.dart';
 import 'package:downloader/domain/i_file_downloader.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
@@ -12,7 +13,9 @@ import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser/browser_start_page.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser_page.dart';
+import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
+import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/widgets/matinee_ticket.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -105,6 +108,7 @@ void main() {
     late FakeShareGateway share;
     late WebViewVideoSniffer sniffer;
     late _MemoryRecentSites recentSites;
+    late InProcessDownloadQueue queue;
 
     Future<void> pumpApp(
       WidgetTester tester, {
@@ -117,16 +121,17 @@ void main() {
       sniffer = WebViewVideoSniffer();
       recentSites = sites ?? _MemoryRecentSites();
       final _UnusedStorage storage = _UnusedStorage();
+      queue = InProcessDownloadQueue(
+        direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
+        storage: storage,
+      );
       await tester.pumpWidget(
         MaterialApp(
           theme: MatineeTheme.dark(),
           home: BrowserPage(
             detector: sniffer,
             detectUseCase: DetectVideoUseCase(sniffer),
-            downloadQueue: InProcessDownloadQueue(
-              direct: DownloadVideoUseCase(_UnusedDownloader(), storage),
-              storage: storage,
-            ),
+            downloadQueue: queue,
             receiveShareGateway: share,
             recentSites: recentSites,
             mediaExtractor: extractor,
@@ -561,6 +566,38 @@ void main() {
       await tester.tap(find.text('Browser'));
       await tester.pumpAndSettle();
       expect(find.text('1 video').hitTestable(), findsOneWidget);
+      await tearDownApp(tester);
+    });
+
+    testWidgets('the button covers no video on Videos and no running download', (
+      WidgetTester tester,
+    ) async {
+      await pumpApp(tester);
+      share.ctrl.add('https://cdn.example/movie.mp4');
+      await tester.pumpAndSettle();
+      final Finder button = find.text('1 video').hitTestable();
+      expect(button, findsOneWidget);
+      Rect buttonRect() => tester.getRect(find.byType(FloatingActionButton));
+      expect(
+        buttonRect().overlaps(tester.getRect(find.byType(VideosTab))),
+        isFalse,
+      );
+
+      queue.publish(
+        const DownloadSnapshot(
+          jobId: 'job-1',
+          name: 'other.mp4',
+          phase: DownloadPhase.downloading,
+          progress: 0.5,
+        ),
+      );
+      await openBrowser(tester);
+      expect(button, findsOneWidget);
+      expect(find.byTooltip('Cancel download'), findsOneWidget);
+      expect(
+        buttonRect().overlaps(tester.getRect(find.byType(DownloadBar))),
+        isFalse,
+      );
       await tearDownApp(tester);
     });
 

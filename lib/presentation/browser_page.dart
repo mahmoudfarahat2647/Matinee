@@ -2,12 +2,15 @@ import 'dart:async';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
+import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_download_queue.dart';
+import 'package:downloader/domain/i_download_store.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
 import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_recent_sites.dart';
+import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
@@ -41,6 +44,8 @@ class BrowserPage extends StatefulWidget {
     required this.detectUseCase,
     required this.downloadQueue,
     required this.receiveShareGateway,
+    this.downloadStore,
+    this.savedFiles,
     this.engineUpdater,
     this.mediaExtractor,
     this.recentSites,
@@ -58,6 +63,12 @@ class BrowserPage extends StatefulWidget {
 
   /// Gateway that surfaces URLs shared into the app from external apps.
   final IReceiveShareGateway receiveShareGateway;
+
+  /// Persistent store supplying saved and queued downloads on Videos.
+  final IDownloadStore? downloadStore;
+
+  /// Opens saved files in another app on Android 7–14.
+  final ISavedFiles? savedFiles;
 
   /// Reports and updates yt-dlp; null hides the downloader settings.
   final IEngineUpdater? engineUpdater;
@@ -433,6 +444,16 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
+  Future<void> _playVideo(DownloadRecord record) async {
+    final OpenFileResult? result = await widget.savedFiles?.open(
+      record.fileUri ?? '',
+      fileName: record.fileName,
+    );
+    // Other failures, such as a missing file, are not for lack of an app.
+    if (!mounted || result != OpenFileResult.noApp) return;
+    _showMessage('No app on this phone can play this file.');
+  }
+
   // ---------------------------------------------------------------------------
   // Video picker bottom-sheet
   // ---------------------------------------------------------------------------
@@ -574,11 +595,12 @@ class _BrowserPageState extends State<BrowserPage> {
             notice: notice,
             onDismiss: () => setState(() => _linkNotice = null),
           );
+    // Videos of a page belong to Browser; an opened video link is offered on
+    // Videos too, where it was pasted. There it has a place of its own, so it
+    // covers no video.
+    final bool offersLinkOnVideos = _tabIndex == 0 && _pageVideos.hasOpenedLink;
     final Widget downloadFab = AnimatedDownloadFab(
-      // Videos of a page belong to Browser; an opened video link is offered on
-      // Videos too, where it was pasted.
-      visible: _pageVideos.isNotEmpty &&
-          (_tabIndex == 1 || _pageVideos.hasOpenedLink),
+      visible: _pageVideos.isNotEmpty && (_tabIndex == 1 || offersLinkOnVideos),
       count: _pageVideos.count,
       onPressed: _showCandidates,
     );
@@ -611,6 +633,10 @@ class _BrowserPageState extends State<BrowserPage> {
                   children: <Widget>[
                     VideosTab(
                       noticeBanner: _tabIndex == 0 ? noticeBanner : null,
+                      downloads: _downloads,
+                      store: widget.downloadStore,
+                      onPlay: (DownloadRecord record) =>
+                          unawaited(_playVideo(record)),
                     ),
                     if (_browserCreated)
                       BrowserTab(
@@ -634,7 +660,7 @@ class _BrowserPageState extends State<BrowserPage> {
             ],
           ),
         ),
-        floatingActionButton: downloadFab,
+        floatingActionButton: offersLinkOnVideos ? null : downloadFab,
         bottomNavigationBar: SafeArea(
           top: false,
           child: Padding(
@@ -644,7 +670,16 @@ class _BrowserPageState extends State<BrowserPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                downloadBar,
+                if (offersLinkOnVideos)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      heightFactor: 1,
+                      child: downloadFab,
+                    ),
+                  ),
+                if (_tabIndex == 1) downloadBar,
                 Visibility(
                   visible: _tabIndex == 0,
                   // Keeps a half-typed link while the Browser tab is open.

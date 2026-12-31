@@ -637,12 +637,12 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
 
-      expect(find.text('Saving…'), findsOneWidget);
+      expect(find.text('Saving to your phone…'), findsOneWidget);
       expect(find.byTooltip('Cancel download'), findsNothing);
 
       storage.gate!.complete();
       await tester.pumpAndSettle();
-      expect(find.text('Saving…'), findsNothing);
+      expect(find.text('Saving to your phone…'), findsNothing);
       await tearDownPage(tester);
     });
 
@@ -674,6 +674,10 @@ void main() {
       );
       await tester.pump();
       await tester.pump();
+      expect(find.text('Putting it together…'), findsOneWidget);
+      expect(find.text('1 more waiting'), findsOneWidget);
+
+      await openBrowser(tester);
       expect(find.text('Merging… · 1 waiting'), findsOneWidget);
       await tearDownPage(tester);
     });

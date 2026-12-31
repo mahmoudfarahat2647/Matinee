@@ -1,8 +1,11 @@
 package com.example.downloader
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -15,6 +18,7 @@ import android.provider.OpenableColumns
 import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -28,6 +32,9 @@ import java.util.concurrent.TimeUnit
 object MediaStoreHelper {
 
     const val DOWNLOAD_SUBFOLDER = "Matinee"
+    const val OPEN_OPENED = "opened"
+    const val OPEN_NO_APP = "no_app"
+    const val OPEN_FAILED = "failed"
     private const val THUMBNAIL_DIR = "thumbnails"
     private const val MAX_THUMBNAIL_PX = 480
     private const val THUMBNAIL_QUALITY = 80
@@ -106,6 +113,71 @@ object MediaStoreHelper {
         } finally {
             scaled?.recycle()
             source?.recycle()
+        }
+    }
+
+    /**
+     * Builds an ACTION_VIEW intent for a saved MediaStore URI or Android 7-9
+     * file path (wrapped via FileProvider). Runs off the main thread because
+     * FileProvider and ContentResolver.getType touch storage/binder.
+     */
+    fun prepareOpenIntent(
+        context: Context,
+        uriString: String,
+        fileName: String?,
+        mimeType: String?
+    ): Intent? {
+        return try {
+            val uri = if (uriString.startsWith("content://")) {
+                Uri.parse(uriString)
+            } else {
+                val path = uriString.removePrefix("file://")
+                val file = File(path)
+                if (!file.exists()) return null
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+            }
+            val mime = mimeType?.takeIf { it.isNotBlank() }
+                ?: if (uriString.startsWith("content://")) {
+                    try {
+                        context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                ?: mimeFromName(fileName?.takeIf { it.isNotBlank() } ?: uriString)
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Launches an ACTION_VIEW intent prepared by [prepareOpenIntent].
+     *
+     * Calls startActivity directly instead of resolveActivity so Android 11+
+     * package visibility rules cannot falsely report no player app.
+     */
+    fun startOpenIntent(context: Context, intent: Intent?): String {
+        if (intent == null) return OPEN_FAILED
+        return try {
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            OPEN_OPENED
+        } catch (_: ActivityNotFoundException) {
+            OPEN_NO_APP
+        } catch (_: Exception) {
+            OPEN_FAILED
         }
     }
 

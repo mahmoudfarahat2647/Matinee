@@ -10,6 +10,8 @@ import 'package:downloader/domain/preferred_quality.dart';
 import 'package:downloader/infrastructure/sqflite_download_store.dart';
 import 'package:downloader/infrastructure/sqflite_recent_sites.dart';
 import 'package:downloader/infrastructure/sqflite_settings_store.dart';
+import 'package:downloader/presentation/videos/videos_tab.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -363,6 +365,31 @@ void main() {
     expect(saved.title, 'Saved Clip');
     expect(saved.state, DownloadState.saved);
     expect((await sites.list()).single.host, 'example.com');
+  });
+
+  testWidgets('Videos shows what a v1 (1.1) database had saved', (
+    WidgetTester tester,
+  ) async {
+    final SqfliteDownloadStore store = SqfliteDownloadStore(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await tester.runAsync(() async {
+      await _createV1DatabaseWithRows(dbPath);
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: VideosTab(store: store))),
+      );
+      final Stopwatch waited = Stopwatch()..start();
+      while (find.text('Saved Clip').evaluate().isEmpty &&
+          waited.elapsed < const Duration(seconds: 10)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+    });
+    expect(find.text('Saved Clip'), findsOneWidget);
+    expect(find.text('Play'), findsOneWidget);
+    expect((await tester.runAsync(() => _readSchema(dbPath)))!['version'], 3);
+    await tester.pumpWidget(const SizedBox());
   });
 
   test('upgrades a v2 database to v3 and keeps downloads and settings', () async {

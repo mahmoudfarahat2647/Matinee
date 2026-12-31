@@ -175,12 +175,43 @@ def on_screen(text):
 def on_opening_screen():
     """Matches either the new Videos tab (1.2+) or the legacy v1.1.0 screen."""
     screen = nodes()
-    if all(
+    has_chrome = all(
         any(target in n[0] for n in screen)
-        for target in ("Videos", "Browser", "Save your first video", "Paste")
+        for target in ("Videos", "Browser", "Paste")
+    )
+    if has_chrome and any(
+        any(marker in n[0] for marker in ("Save your first video", "Play", "Cancel download"))
+        for n in screen
     ):
         return True
     return any("Paste video URL" in n[0] for n in screen)
+
+
+def video_app_packages(uri):
+    """Returns the apps that Android would offer to open a video at [uri]."""
+    output = adb(
+        "shell",
+        "cmd package query-activities --components -a android.intent.action.VIEW "
+        f"-c android.intent.category.DEFAULT -d {shlex.quote(uri)} -t video/mp4",
+        check=False,
+    )
+    return set(re.findall(r"^\s*([\w.]+)/[\w.$]+\s*$", output, re.MULTILINE))
+
+
+def opened_video_app(windows, packages):
+    """Returns which of [packages] is on screen in a `dumpsys window` dump, or None.
+
+    Only the app itself counts: the home screen, a crash message and the moment
+    without any focus also mean that Matinee is no longer in front.
+    """
+    if re.search(r"mCurrentFocus=.*(Application Error|Not Responding)", windows):
+        return None
+    allowed = set(packages)
+    if len(allowed) > 1:
+        # Android asks which one to use.
+        allowed |= {"android", "com.android.intentresolver"}
+    focused = re.search(r"mFocusedApp=ActivityRecord\{\S+ u\d+ ([\w.]+)/", windows)
+    return focused.group(1) if focused and focused.group(1) in allowed else None
 
 
 def tap(node):
@@ -1527,6 +1558,51 @@ def check_engine_prepare(server):
     )
 
 
+def check_play(newest_row):
+    """Plays the large picture on the Videos tab, which shows [newest_row]."""
+    tap(wait_for("Videos tab is shown", lambda: on_screen("Videos")))
+    # Texts of the Browser tab have the word "play" in them too.
+    play_button = wait_for(
+        "Play button is shown on Home",
+        lambda: next((n for n in nodes() if n[0] == "Play"), None),
+    )
+    assert on_screen("Just saved") or on_screen("Latest"), (
+        "Home hero card missing Just saved/Latest label"
+    )
+    print("ok: Videos tab shows saved video hero card with Play", flush=True)
+
+    video_apps = video_app_packages(newest_row["file_uri"])
+    print(f"apps that open a video here: {sorted(video_apps)}", flush=True)
+    pid = adb("shell", f"pidof {PACKAGE}", check=False).strip()
+    tap(play_button)
+    if video_apps:
+        opened = wait_for(
+            "Play opens the video in another app",
+            lambda: opened_video_app(
+                adb(
+                    "shell",
+                    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+                    check=False,
+                ),
+                video_apps,
+            ),
+            timeout=20,
+        )
+        print(f"ok: Play opened {opened}", flush=True)
+    else:
+        wait_for(
+            "Play says that no app can play the file",
+            lambda: on_screen("No app on this phone can play this file."),
+            timeout=20,
+        )
+    assert pid and adb("shell", f"pidof {PACKAGE}", check=False).strip() == pid, (
+        "Matinee did not survive Play"
+    )
+    if video_apps:
+        reopen()
+        wait_for("returned to Matinee Videos tab", lambda: on_screen("Play"), timeout=20)
+
+
 def check_sharing_and_saving(server, folder, clip_size, expected):
     """Shares links into the app and saves the same direct video twice."""
     share("Look https://example.com/?cold-start")
@@ -1669,6 +1745,9 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
         f"duplicate reused first URI: {renamed_row}"
     )
     print(f"ok: duplicate saved as {renamed_row['file_name']}", flush=True)
+
+    check_play(renamed_row)
+
     remove_saved_row(renamed_row)
     remove_saved_row(first_row)
 
