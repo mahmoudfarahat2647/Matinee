@@ -65,7 +65,6 @@ void main() {
           ),
         ),
       );
-      platform.completeCreation();
     }
 
     /// Unmounts the page (cancelling its timers) and drains pending probes.
@@ -80,6 +79,7 @@ void main() {
       await pumpPage(tester);
       share.ctrl.add(url);
       await tester.pumpAndSettle();
+      expect(platform.created, isFalse);
       await tester.tap(find.byIcon(Icons.download));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Save').first);
@@ -87,6 +87,9 @@ void main() {
 
       // The background probe answers while the download is still running.
       sniffer.handleUrl(url, contentType: 'text/html');
+      await tester.pump();
+      expect(platform.created, isTrue);
+      platform.completeCreation();
       await tester.pump(const Duration(seconds: 1));
       expect(platform.loadedUrls, <String>[url]);
       downloader.failure.complete(kWebPageInsteadOfVideo);
@@ -109,6 +112,9 @@ void main() {
         'reported again', (WidgetTester tester) async {
       const String url = 'https://cdn.example.com/clip.mp4';
       await pumpPage(tester);
+      await tester.tap(find.text('Browser'));
+      await tester.pumpAndSettle();
+      platform.completeCreation();
       platform.showPage('https://site.example.com/watch/1');
       await platform.request(url);
       await tester.pumpAndSettle();

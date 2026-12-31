@@ -118,7 +118,15 @@ def nodes():
         return []
     found = []
     for node in root.iter("node"):
-        label = f"{node.get('text', '')} {node.get('content-desc', '')}".strip()
+        label = " ".join(
+            part
+            for part in (
+                node.get("text", ""),
+                node.get("content-desc", ""),
+                node.get("hint", ""),
+            )
+            if part
+        ).strip()
         bounds = tuple(map(int, re.findall(r"\d+", node.get("bounds", ""))))
         if len(bounds) == 4:
             found.append((label, bounds, node.get("clickable") == "true"))
@@ -138,6 +146,17 @@ def wait_for(what, probe, timeout=90):
 
 def on_screen(text):
     return next((n for n in nodes() if text in n[0]), None)
+
+
+def on_opening_screen():
+    """Matches either the new Videos tab (1.2+) or the legacy v1.1.0 screen."""
+    screen = nodes()
+    if all(
+        any(target in n[0] for n in screen)
+        for target in ("Videos", "Browser", "Save your first video", "Paste")
+    ):
+        return True
+    return any("Paste video URL" in n[0] for n in screen)
 
 
 def tap(node):
@@ -1114,7 +1133,7 @@ def update_and_check_history(
         require_higher_version=require_higher_version,
     )
     reopen()
-    wait_for("the updated app opens", lambda: on_screen("Paste video URL"))
+    wait_for("the updated app opens", on_opening_screen)
     # The screen can show before the database is opened and upgraded. A new
     # download needs the database, so the old row is checked after one.
     new_row = save_direct_video(
@@ -1242,10 +1261,46 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
 
     kill_in_background()
     reopen()
-    wait_for("the app reopens", lambda: on_screen("Paste video URL"))
+    wait_for(
+        "the app reopens on the Videos tab",
+        lambda: on_screen("Save your first video"),
+    )
     time.sleep(10)
-    assert on_screen("google.com"), f"unexpected page: {nodes()}"
-    print("ok: reopening does not replay an old share", flush=True)
+    assert on_screen("Save your first video"), f"unexpected screen: {nodes()}"
+    assert not on_screen("example.com/while-running"), (
+        f"replayed old share: {nodes()}"
+    )
+    assert on_screen("Videos") and on_screen("Browser") and on_screen("Paste"), (
+        f"missing Videos tab chrome: {nodes()}"
+    )
+    print("ok: reopening shows Videos tab and does not replay an old share", flush=True)
+
+    # Invalid link typed into the link box shows the approved error message.
+    link_box = wait_for(
+        "the link box is shown",
+        lambda: on_screen("Paste a link"),
+    )
+    tap(link_box)
+    time.sleep(0.5)
+    adb("shell", "input text not-a-link")
+    adb("shell", "input keyevent KEYCODE_ENTER")
+    wait_for(
+        "invalid link error is shown",
+        lambda: on_screen("That’s not a link"),
+    )
+    if "mInputShown=true" in adb("shell", "dumpsys input_method", check=False):
+        adb("shell", "input keyevent KEYCODE_BACK")
+    print("ok: link box rejects invalid text with the approved message", flush=True)
+
+    # Opening Browser loads on demand, and phone Back returns to Videos.
+    tap(wait_for("Browser tab is shown", lambda: on_screen("Browser")))
+    wait_for("Browser tab opens with address bar", lambda: on_screen("google.com"))
+    adb("shell", "input keyevent KEYCODE_BACK")
+    wait_for(
+        "phone Back returns from Browser root to Videos",
+        lambda: on_screen("Save your first video"),
+    )
+    print("ok: Browser opens on demand and Back returns to Videos", flush=True)
 
     kill_in_background()
     share("Look https://example.com/after-kill")
@@ -1256,7 +1311,7 @@ def check_sharing_and_saving(server, folder, clip_size, expected):
     assert_single_instance()
 
     # Proves that Python and yt-dlp really run on Android.
-    tap(on_screen("Downloader settings"))
+    tap(wait_for("Settings button is shown", lambda: on_screen("Settings")))
     wait_for(
         "yt-dlp runs on the device",
         lambda: on_screen(f"yt-dlp {YTDLP_VERSION}"),

@@ -532,5 +532,27 @@ class PartsTest(unittest.TestCase):
         self.assertIn("--part ${{ matrix.part }}", workflow)
 
 
+class OpeningScreenTest(unittest.TestCase):
+    def test_accepts_new_videos_tab(self):
+        screen = [
+            ("Videos", (0, 0, 10, 10), True),
+            ("Browser", (0, 0, 10, 10), True),
+            ("Save your first video.", (0, 0, 10, 10), False),
+            ("Paste", (0, 0, 10, 10), True),
+        ]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertTrue(smoke.on_opening_screen())
+
+    def test_accepts_legacy_v1_1_0_screen(self):
+        screen = [("Paste video URL", (0, 0, 10, 10), True)]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertTrue(smoke.on_opening_screen())
+
+    def test_rejects_unrelated_screen(self):
+        screen = [("Launcher", (0, 0, 10, 10), False)]
+        with mock.patch.object(smoke, "nodes", return_value=screen):
+            self.assertFalse(smoke.on_opening_screen())
+
+
 if __name__ == "__main__":
     unittest.main()

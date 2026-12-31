@@ -10,15 +10,16 @@ import 'package:downloader/domain/i_receive_share_gateway.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
-import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
+import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/widgets/animated_download_fab.dart';
 import 'package:downloader/presentation/widgets/downloader_settings_sheet.dart';
+import 'package:downloader/presentation/widgets/link_input_bar.dart';
 import 'package:downloader/presentation/widgets/link_notice_banner.dart';
-import 'package:downloader/presentation/widgets/manual_url_dialog.dart';
+import 'package:downloader/presentation/widgets/matinee_top_bar.dart';
 import 'package:downloader/presentation/widgets/media_options_sheet.dart';
 import 'package:downloader/presentation/widgets/video_picker_tile.dart';
 import 'package:flutter/material.dart';
@@ -27,7 +28,7 @@ export 'package:downloader/domain/browser_user_agent.dart';
 export 'package:downloader/presentation/browser/browser_tab.dart'
     show facebookMobileFallback;
 
-/// Single-screen in-app browser with best-effort video detection + download.
+/// Two-tab app frame opening on `Videos` with a lazy in-app `Browser` tab.
 ///
 /// Follows Clean Architecture: depends only on domain abstractions
 /// ([IVideoDetector], [DetectVideoUseCase], [IDownloadQueue],
@@ -41,6 +42,7 @@ class BrowserPage extends StatefulWidget {
     required this.receiveShareGateway,
     this.engineUpdater,
     this.mediaExtractor,
+    this.readClipboard,
   });
 
   /// Abstraction for detecting video candidates from web events.
@@ -64,6 +66,9 @@ class BrowserPage extends StatefulWidget {
   /// happens when it finds nothing.
   final IMediaExtractor? mediaExtractor;
 
+  /// Optional clipboard reader passed through to the Videos link box for tests.
+  final Future<String?> Function()? readClipboard;
+
   @override
   State<BrowserPage> createState() => _BrowserPageState();
 }
@@ -77,6 +82,12 @@ class _BrowserPageState extends State<BrowserPage> {
 
   StreamSubscription<DownloadRequest>? _detectSub;
   StreamSubscription<String>? _shareSub;
+
+  /// Active tab: `0` for Videos, `1` for Browser.
+  int _tabIndex = 0;
+
+  /// Whether the Browser tab (and its WebView) has been created yet.
+  bool _browserCreated = false;
 
   /// State of the last opened page link, shown as a banner.
   LinkNotice? _linkNotice;
@@ -355,9 +366,24 @@ class _BrowserPageState extends State<BrowserPage> {
     return true;
   }
 
+  void _selectTab(int index) {
+    if (_tabIndex == index && (index != 1 || _browserCreated)) return;
+    setState(() {
+      _tabIndex = index;
+      if (index == 1) _browserCreated = true;
+    });
+  }
+
+  Future<void> _onBackPressed() async {
+    final bool wentBack = await _browserCtrl.goBackIfPossible();
+    if (wentBack || !mounted || _tabIndex != 1) return;
+    setState(() => _tabIndex = 0);
+  }
+
   void _openPage(String url) {
     _pageVideos.setPageUrl(url);
     _pageVideos.awaitPage();
+    _selectTab(1);
     _browserCtrl.openPage(url);
     _showMessage('Scanning page for videos...');
     _pasteScanTimeout = Timer(const Duration(seconds: 25), () {
@@ -396,23 +422,6 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
       ),
     );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Manual paste
-  // ---------------------------------------------------------------------------
-
-  Future<void> _onManualPaste() async {
-    final String? pasted = await ManualUrlDialog.show(
-      context,
-      validator: VideoUrlMatcher.isPageUrl,
-      errorMessage: 'Enter a valid http(s) link',
-    );
-    if (pasted == null) return;
-    final String url = pasted.trim();
-    if (url.isEmpty) return;
-    if (!mounted) return;
-    _openLink(url);
   }
 
   // ---------------------------------------------------------------------------
@@ -550,20 +559,31 @@ class _BrowserPageState extends State<BrowserPage> {
   Widget build(BuildContext context) {
     final IEngineUpdater? updater = widget.engineUpdater;
     final LinkNotice? notice = _linkNotice;
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            Expanded(
-              child: BrowserTab(
-                controller: _browserCtrl,
-                detector: widget.detector,
-                onReportUrl: _reportUrl,
-                onBeforeLoad: _pageVideos.startPageNavigation,
-                onAddressSubmitted: (_) => _leaveLink(),
-                onPageStarted: _pageVideos.onPageStarted,
-                onFragmentNavigation: _pageVideos.onFragmentNavigation,
-                onPageUrlChanged: _pageVideos.setPageUrl,
+    final Widget? noticeBanner = notice == null
+        ? null
+        : LinkNoticeBanner(
+            notice: notice,
+            onDismiss: () => setState(() => _linkNotice = null),
+          );
+    final Widget downloadFab = AnimatedDownloadFab(
+      visible: _pageVideos.isNotEmpty,
+      count: _pageVideos.count,
+      onPressed: _showCandidates,
+    );
+    final Widget downloadBar = DownloadBar(controller: _downloads);
+    return PopScope(
+      canPop: _tabIndex == 0,
+      onPopInvokedWithResult: (bool didPop, Object? _) {
+        if (!didPop) unawaited(_onBackPressed());
+      },
+      child: Scaffold(
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            children: <Widget>[
+              MatineeTopBar(
+                selectedIndex: _tabIndex,
+                onSelect: _selectTab,
                 onSettings: updater == null
                     ? null
                     : () => unawaited(
@@ -572,34 +592,54 @@ class _BrowserPageState extends State<BrowserPage> {
                           updater: updater,
                         ),
                       ),
-                noticeBanner: notice == null
-                    ? null
-                    : LinkNoticeBanner(
-                        notice: notice,
-                        onDismiss: () => setState(() => _linkNotice = null),
-                      ),
               ),
-            ),
-            DownloadBar(controller: _downloads),
-          ],
+              Expanded(
+                child: IndexedStack(
+                  index: _tabIndex,
+                  children: <Widget>[
+                    VideosTab(
+                      noticeBanner: _tabIndex == 0 ? noticeBanner : null,
+                    ),
+                    if (_browserCreated)
+                      BrowserTab(
+                        controller: _browserCtrl,
+                        detector: widget.detector,
+                        onReportUrl: _reportUrl,
+                        onBeforeLoad: _pageVideos.startPageNavigation,
+                        onAddressSubmitted: (_) => _leaveLink(),
+                        onPageStarted: _pageVideos.onPageStarted,
+                        onFragmentNavigation: _pageVideos.onFragmentNavigation,
+                        onPageUrlChanged: _pageVideos.setPageUrl,
+                        noticeBanner: _tabIndex == 1 ? noticeBanner : null,
+                      )
+                    else
+                      const SizedBox.shrink(),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
-      ),
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          FloatingActionButton.small(
-            heroTag: 'manualUrl',
-            onPressed: () => unawaited(_onManualPaste()),
-            tooltip: 'Paste video URL',
-            child: const Icon(Icons.attach_file),
+        floatingActionButton: downloadFab,
+        bottomNavigationBar: SafeArea(
+          top: false,
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                downloadBar,
+                if (_tabIndex == 0)
+                  LinkInputBar(
+                    onSubmitted: _openLink,
+                    readClipboard: widget.readClipboard,
+                  ),
+              ],
+            ),
           ),
-          const SizedBox(height: 12),
-          AnimatedDownloadFab(
-            visible: _pageVideos.isNotEmpty,
-            count: _pageVideos.count,
-            onPressed: _showCandidates,
-          ),
-        ],
+        ),
       ),
     );
   }

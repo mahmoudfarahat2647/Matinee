@@ -131,7 +131,6 @@ void main() {
         ),
       ),
     );
-    platform.completeCreation();
   }
 
   Future<void> tearDownPage(WidgetTester tester) async {
@@ -146,6 +145,10 @@ void main() {
     }
   }
 
+  void ensureBrowserCreated() {
+    if (platform.created) platform.completeCreation();
+  }
+
   Future<void> shareLink(WidgetTester tester, String url) async {
     share.ctrl.add(url);
     await settle(tester);
@@ -158,6 +161,8 @@ void main() {
 
   Future<void> fail(WidgetTester tester, MediaFailure failure) async {
     extractor.answers.last.completeError(MediaExtractionException(failure));
+    await settle(tester);
+    ensureBrowserCreated();
     await settle(tester);
   }
 
@@ -208,6 +213,8 @@ void main() {
     await pumpPage(tester);
     await shareLink(tester, _link);
     await tester.tap(find.text('Open in browser'));
+    await settle(tester);
+    ensureBrowserCreated();
     await settle(tester);
     expect(extractor.cancels, greaterThan(0));
     expect(platform.loadedUrls, <String>[_link]);
@@ -341,7 +348,17 @@ void main() {
   testWidgets('typing an address only browses', (WidgetTester tester) async {
     await pumpPage(tester);
     await shareLink(tester, _link);
-    await tester.enterText(find.byType(TextField), 'https://example.com/x');
+    await tester.tap(find.text('Browser'));
+    await settle(tester);
+    ensureBrowserCreated();
+    await settle(tester);
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (Widget w) =>
+            w is TextField && w.decoration?.hintText == 'Enter URL…',
+      ),
+      'https://example.com/x',
+    );
     await tester.tap(find.text('Go'));
     await settle(tester);
     expect(extractor.urls, hasLength(1));

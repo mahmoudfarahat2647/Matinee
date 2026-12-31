@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 import 'package:downloader/domain/i_receive_share_gateway.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 
 /// Adapts `receive_sharing_intent` to the [IReceiveShareGateway] contract.
 ///
@@ -39,25 +40,13 @@ class ReceiveShareGateway implements IReceiveShareGateway {
 
   StreamSubscription<List<SharedMediaFile>>? _liveSub;
 
-  static final RegExp _urlRe = RegExp(r'https?://\S+');
-
   /// Extracts the first HTTP(S) URL from [text], or returns null when none
   /// is present. Surrounding share text and trailing prose punctuation
   /// (`.,;:!?)]}>'"`) are stripped so `"Title https://x/y."` yields a
   /// loadable URL.
-  static String? extractFirstUrl(String text) {
-    final RegExpMatch? m = _urlRe.firstMatch(text);
-    if (m == null) return null;
-    return _stripTrailingPunct(m.group(0)!);
-  }
+  static String? extractFirstUrl(String text) =>
+      VideoUrlMatcher.extractFirstUrl(text);
 
-  static String _stripTrailingPunct(String url) {
-    var end = url.length;
-    while (end > 0 && '.,;:!?)]}>\'"'.contains(url[end - 1])) {
-      end--;
-    }
-    return url.substring(0, end);
-  }
 
   @override
   Stream<String> get incomingUrls => _ctrl.stream;

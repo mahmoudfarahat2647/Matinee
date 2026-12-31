@@ -347,6 +347,26 @@ class VideoUrlMatcher {
     }
   }
 
+  static final RegExp _firstUrlRe = RegExp(r'https?://\S+');
+
+  /// Extracts the first HTTP(S) URL from [text], or returns null when none
+  /// is present. Surrounding share text and trailing prose punctuation
+  /// (`.,;:!?)]}>'"`) are stripped so `"Title https://x/y."` yields a
+  /// loadable URL.
+  static String? extractFirstUrl(String text) {
+    final RegExpMatch? match = _firstUrlRe.firstMatch(text);
+    if (match == null) return null;
+    return _stripTrailingPunct(match.group(0)!);
+  }
+
+  static String _stripTrailingPunct(String url) {
+    var end = url.length;
+    while (end > 0 && '.,;:!?)]}>\'"'.contains(url[end - 1])) {
+      end--;
+    }
+    return url.substring(0, end);
+  }
+
   /// Returns true when [url] uses an app-only scheme (`intent://`, `fb://`,
   /// `market://`, ...) that a WebView cannot load.
   ///

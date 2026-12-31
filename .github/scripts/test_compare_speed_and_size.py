@@ -559,5 +559,39 @@ class ScreencapHelpersTest(unittest.TestCase):
             self.assertEqual(extracted[3], 255)
 
 
+class LaunchScreenMatchingTest(unittest.TestCase):
+    def test_matches_new_videos_tab_screen(self):
+        nodes = [
+            ("Videos", (0, 0, 200, 100)),
+            ("Browser", (220, 0, 420, 100)),
+            ("Save your first video.", (100, 600, 980, 720)),
+            ("Paste", (800, 1800, 1040, 1940)),
+        ]
+        matched = cmp_tool.match_launch_screen(nodes)
+        self.assertEqual(
+            matched,
+            (cmp_tool.LAUNCH_INDICATOR_TEXTS, cmp_tool.LAUNCH_ANCHOR_TEXTS),
+        )
+
+    def test_matches_legacy_v1_1_0_screen(self):
+        nodes = [
+            ("Paste video URL", (800, 1600, 950, 1750)),
+            ("Downloader settings", (950, 50, 1050, 150)),
+            ("Go", (850, 50, 940, 150)),
+        ]
+        matched = cmp_tool.match_launch_screen(nodes)
+        self.assertEqual(
+            matched,
+            (
+                cmp_tool.LEGACY_LAUNCH_INDICATOR_TEXTS,
+                cmp_tool.LEGACY_LAUNCH_ANCHOR_TEXTS,
+            ),
+        )
+
+    def test_returns_none_when_home_screen_is_shown(self):
+        nodes = [("Launcher", (0, 0, 1080, 2400))]
+        self.assertIsNone(cmp_tool.match_launch_screen(nodes))
+
+
 if __name__ == "__main__":
     unittest.main()

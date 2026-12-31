@@ -68,6 +68,21 @@ class BrowserTabController {
   void clearFallbacks() {
     _state?._followedFallbacks.clear();
   }
+
+  /// Navigates back in the WebView history when possible.
+  ///
+  /// Returns true when the browser moved to a previous page, false otherwise.
+  Future<bool> goBackIfPossible() async {
+    final InAppWebViewController? ctrl = _state?._webCtrl;
+    if (ctrl == null) return false;
+    try {
+      if (await ctrl.canGoBack()) {
+        await ctrl.goBack();
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
 }
 
 /// Address bar, progress bar, error banner, and WebView with page scanning.

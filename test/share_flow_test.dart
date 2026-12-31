@@ -149,6 +149,14 @@ void main() {
       await tester.pump();
     }
 
+    Future<void> openBrowser(WidgetTester tester) async {
+      await tester.tap(find.text('Browser'));
+      await tester.pump();
+      await tester.pump();
+      platform.completeCreation();
+      await tester.pump();
+    }
+
     Future<void> downloadFirst(WidgetTester tester) async {
       await tester.tap(find.byIcon(Icons.download));
       await tester.pumpAndSettle();
@@ -180,6 +188,7 @@ void main() {
       final ReceiveShareGateway gateway = ReceiveShareGateway();
       await tester.pump(const Duration(milliseconds: 5));
       await pumpPage(tester, gateway: gateway);
+      await tester.pump();
       platform.completeCreation();
       await tester.pump();
 
@@ -192,7 +201,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       for (int i = 0; i < 2; i++) {
         await shareLink(tester, 'https://site.example.com/watch/1');
         platform.showPage('https://site.example.com/watch/1');
@@ -223,7 +232,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://site.example.com/watch/2');
 
       expect(platform.loadedUrls, <String>['https://site.example.com/watch/2']);
@@ -234,7 +243,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'http://site.example.com/v/3?a=1');
 
       expect(platform.loadedUrls, <String>['https://site.example.com/v/3?a=1']);
@@ -245,9 +254,9 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
+      expect(platform.created, isFalse);
       await downloadFirst(tester);
 
       expect(
@@ -263,7 +272,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://site.example.com/watch/42');
       platform.showPage('https://site.example.com/watch/42');
       await platform.request(
@@ -284,7 +293,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://site.example.com/article');
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 26));
@@ -298,7 +307,6 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
       await downloadFirst(tester);
@@ -316,7 +324,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://site.example.com/watch/1');
       platform.showPage('https://site.example.com/watch/1');
       await platform.request('https://cdn.example.com/first.mp4');
@@ -341,7 +349,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await platform.request(
         'https://cdn.example.com/hot.mp4',
         headers: <String, String>{
@@ -364,7 +372,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
 
       expect(
         await platform.navigate('snssdk1233://aweme/detail/1'),
@@ -382,7 +390,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
 
       expect(
         await platform.navigate(
@@ -401,10 +409,13 @@ void main() {
     ) async {
       const String url = 'https://files.example.com/s/clip.mp4?dl=0';
       await pumpPage(tester);
-      platform.completeCreation();
       await shareLink(tester, url);
+      expect(platform.created, isFalse);
       // The background probe learns what the server really sends.
       sniffer.handleUrl(url, contentType: 'text/html; charset=utf-8');
+      await tester.pump();
+      expect(platform.created, isTrue);
+      platform.completeCreation();
       await tester.pumpAndSettle();
 
       expect(platform.loadedUrls, <String>[url]);
@@ -424,11 +435,13 @@ void main() {
     ) async {
       const String url = 'https://files.example.com/s/clip.mp4?dl=0';
       await pumpPage(tester);
-      platform.completeCreation();
       await shareLink(tester, url);
       await tester.pumpAndSettle();
       downloader.error = 'The server returned a web page instead of the video';
       await downloadFirst(tester);
+      expect(platform.created, isTrue);
+      platform.completeCreation();
+      await tester.pump();
 
       expect(platform.loadedUrls, <String>[url]);
       expect(find.textContaining('Download failed'), findsNothing);
@@ -442,7 +455,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       platform.showPage('https://site.example.com/watch/1');
       await platform.request('https://cdn.example.com/first.mp4');
       await tester.pumpAndSettle();
@@ -465,7 +478,7 @@ void main() {
     ) async {
       const String url = 'https://cdn.example.com/v/12345';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       platform.showPage('https://site.example.com/watch/1');
       await platform.request(url);
       await shareLink(tester, 'https://site.example.com/article');
@@ -481,7 +494,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       platform.showPage('https://site.example.com/watch/1');
       await platform.request('https://cdn.example.com/first.mp4');
       await tester.pumpAndSettle();
@@ -500,7 +513,7 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://site.example.com/get/1');
       await platform.request(
         'https://cdn.example.com/movie.mp4',
@@ -521,7 +534,7 @@ void main() {
     ) async {
       const String url = 'https://files.example.com/scl/clip.mp4?key=1';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await shareLink(tester, 'https://files.example.com/s/1');
       await platform.request(url, isForMainFrame: true);
       platform.showPage(url);
@@ -543,7 +556,7 @@ void main() {
     ) async {
       const String url = 'https://files.example.com/scl/clip.mp4?key=1';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await platform.request(url, isForMainFrame: true);
       platform.showPage(url);
       await platform.request(url);
@@ -559,7 +572,7 @@ void main() {
     ) async {
       const String url = 'https://files.example.com/scl/clip.mp4?key=1';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       sniffer.handleUrl(url, contentType: 'text/html');
       await tester.pumpAndSettle();
       await shareLink(tester, 'https://files.example.com/s/1');
@@ -576,7 +589,7 @@ void main() {
     ) async {
       const String url = 'https://cdn.example.com/movie.mp4';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
       await platform.request(url, isForMainFrame: true);
       platform.showPage(url);
       await tester.pumpAndSettle();
@@ -596,7 +609,7 @@ void main() {
           'S.browser_fallback_url=https%3A%2F%2Fsite.example.com%2Fv%2F1;end';
       const String page = 'https://site.example.com/v/1';
       await pumpPage(tester);
-      platform.completeCreation();
+      await openBrowser(tester);
 
       await platform.navigate(intent, isRedirect: true);
       await platform.navigate(intent, isRedirect: true);
@@ -615,7 +628,6 @@ void main() {
       WidgetTester tester,
     ) async {
       await pumpPage(tester);
-      platform.completeCreation();
       storage.gate = Completer<void>();
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
@@ -671,7 +683,7 @@ void main() {
     ) async {
       await pumpPage(tester);
       storage.gate = Completer<void>();
-      platform.completeCreation();
+      await openBrowser(tester);
       await platform.request('https://cdn.example.com/one.mp4');
       await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.download));
@@ -762,7 +774,6 @@ void main() {
         setUpQueue: (InProcessDownloadQueue queue) =>
             queue.refusal = StateError('Storage permission denied'),
       );
-      platform.completeCreation();
       await shareLink(tester, 'https://cdn.example.com/movie.mp4');
       await tester.pumpAndSettle();
       await downloadFirst(tester);
