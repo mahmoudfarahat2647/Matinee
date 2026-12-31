@@ -256,6 +256,11 @@ void main() {
     expect(find.text('Small'), findsNothing);
     expect(find.text('Sound'), findsOneWidget);
     expect(find.text('M4A. No picture.'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('All qualities'),
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(find.text('Always use what I pick'), findsOneWidget);
     expect(find.text('Next time it saves without asking.'), findsOneWidget);
     expect(find.text('All qualities'), findsOneWidget);
@@ -810,7 +815,12 @@ void main() {
         videoKey: 'youtube multi',
         qualityLabel: '720p',
       );
-      await store.addWaiting(existingJob, pageUrl: _link);
+      await store.addWaiting(
+        existingJob,
+        pageUrl: _link,
+        videoKey: existingJob.videoKey,
+        qualityLabel: existingJob.qualityLabel,
+      );
       await store.transition(
         jobId: 'old',
         from: DownloadState.waiting,
@@ -863,7 +873,12 @@ void main() {
         videoKey: 'youtube multi',
         qualityLabel: '720p',
       );
-      await store.addWaiting(runningJob, pageUrl: _link);
+      await store.addWaiting(
+        runningJob,
+        pageUrl: _link,
+        videoKey: runningJob.videoKey,
+        qualityLabel: runningJob.qualityLabel,
+      );
       await store.transition(
         jobId: 'run1',
         from: DownloadState.waiting,

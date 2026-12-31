@@ -785,10 +785,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Original'));
       await tester.pumpAndSettle();
-      ScaffoldMessenger.of(
-        tester.element(find.byType(BrowserPage)),
-      ).removeCurrentSnackBar();
-      await tester.pumpAndSettle();
       expect(
         find.text('Download failed: Storage permission denied'),
         findsOneWidget,

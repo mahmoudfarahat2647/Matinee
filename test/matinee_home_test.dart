@@ -446,6 +446,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(extractor.urls, <String>['https://example.com/watch/4']);
       expect(find.text('Clip title'), findsOneWidget);
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
       expect(find.text('Save your first video.'), findsOneWidget);
       await tearDownHome(tester);
     });

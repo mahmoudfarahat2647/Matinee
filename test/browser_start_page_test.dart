@@ -575,6 +575,8 @@ void main() {
       await pumpApp(tester);
       share.ctrl.add('https://cdn.example/movie.mp4');
       await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
       final Finder button = find.text('1 video').hitTestable();
       expect(button, findsOneWidget);
       Rect buttonRect() => tester.getRect(find.byType(FloatingActionButton));

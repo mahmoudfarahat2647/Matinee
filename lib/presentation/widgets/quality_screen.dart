@@ -260,18 +260,21 @@ class _MediaHeader extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           if (thumbnail != null)
-            AspectRatio(
-              aspectRatio: 16 / 9,
-              child: Image.network(
-                thumbnail,
-                fit: BoxFit.cover,
-                excludeFromSemantics: true,
-                errorBuilder: (_, _, _) => Container(
-                  color: colors.surfaceContainerHighest,
-                  child: Icon(
-                    Icons.movie_outlined,
-                    size: 40,
-                    color: colors.onSurfaceVariant,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 200),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Image.network(
+                  thumbnail,
+                  fit: BoxFit.cover,
+                  excludeFromSemantics: true,
+                  errorBuilder: (_, _, _) => Container(
+                    color: colors.surfaceContainerHighest,
+                    child: Icon(
+                      Icons.movie_outlined,
+                      size: 40,
+                      color: colors.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ),

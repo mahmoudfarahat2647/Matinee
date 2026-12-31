@@ -75,6 +75,7 @@ class _AnimatedDownloadFabState extends State<AnimatedDownloadFab>
       child: ScaleTransition(
         scale: _scale,
         child: FloatingActionButton.extended(
+          heroTag: null,
           onPressed: widget.onPressed,
           tooltip: 'Download video',
           icon: const Icon(Icons.download),
