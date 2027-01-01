@@ -436,4 +436,169 @@ void main() {
       },
     );
   });
+
+  group('PageVideos — video on screen', () {
+    const String one = 'https://cdn.example.com/one.mp4';
+    const String two = 'https://cdn.example.com/two.mp4';
+    const String three = 'https://cdn.example.com/three.mp4';
+
+    PagePlayer player(
+      String url, {
+      double area = 1000,
+      double fraction = 1,
+      bool isPlaying = false,
+    }) => PagePlayer(
+      urls: <String>[url],
+      visibleArea: area,
+      visibleFraction: fraction,
+      isPlaying: isPlaying,
+    );
+
+    /// A page that reported [urls].
+    PageVideos pageWith(List<String> urls) {
+      final PageVideos videos = PageVideos()..onPageStarted();
+      for (final String url in urls) {
+        videos.recordUrl(url);
+        videos.onDetected(_req(url));
+      }
+      return videos;
+    }
+
+    List<String> suggested(PageVideos videos) =>
+        videos.suggested.map((DownloadRequest r) => r.url).toList();
+
+    test('offers everything until a video is seen on screen', () {
+      final PageVideos videos = pageWith(<String>[one, two]);
+      expect(videos.onScreen, isNull);
+      expect(suggested(videos), <String>[one, two]);
+      expect(videos.updatePlayers(const <PagePlayer>[]), isFalse);
+      expect(suggested(videos), <String>[one, two]);
+    });
+
+    test('offers the one video on screen among many', () {
+      final PageVideos videos = pageWith(<String>[one, two, three]);
+      expect(videos.updatePlayers(<PagePlayer>[player(two)]), isTrue);
+      expect(suggested(videos), <String>[two]);
+      expect(videos.offered, hasLength(3));
+      expect(videos.updatePlayers(<PagePlayer>[player(two)]), isFalse);
+    });
+
+    test('prefers a playing video over a larger one that is not', () {
+      final PageVideos videos = pageWith(<String>[one, two, three]);
+      videos.updatePlayers(<PagePlayer>[
+        player(one, area: 5000),
+        player(two, area: 300, fraction: 0.3, isPlaying: true),
+        player(three, area: 200, fraction: 0.2, isPlaying: true),
+      ]);
+      expect(suggested(videos), <String>[two]);
+    });
+
+    test('takes the largest when none plays, if half of it is visible', () {
+      final PageVideos videos = pageWith(<String>[one, two, three]);
+      videos.updatePlayers(<PagePlayer>[
+        player(one, area: 900, fraction: 0.49),
+        player(two, area: 500, fraction: 0.5),
+        player(three, area: 400),
+      ]);
+      expect(suggested(videos), <String>[two]);
+    });
+
+    test('follows scrolling and keeps the last video in between', () {
+      final PageVideos videos = pageWith(<String>[one, two]);
+      videos.updatePlayers(<PagePlayer>[player(one)]);
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          player(one, fraction: 0.3),
+          player(two, fraction: 0.4),
+        ]),
+        isFalse,
+      );
+      expect(videos.updatePlayers(const <PagePlayer>[]), isFalse);
+      expect(suggested(videos), <String>[one]);
+
+      expect(videos.updatePlayers(<PagePlayer>[player(two)]), isTrue);
+      expect(suggested(videos), <String>[two]);
+    });
+
+    test('stays the same while the page preloads more videos', () {
+      final PageVideos videos = pageWith(<String>[one]);
+      videos.updatePlayers(<PagePlayer>[player(one)]);
+      videos.recordUrl(two);
+      videos.onDetected(_req(two));
+      expect(suggested(videos), <String>[one]);
+    });
+
+    test('a video without an address of its own brings the full list', () {
+      for (final List<String> urls in const <List<String>>[
+        <String>['blob:https://site.example.com/1'],
+        <String>[],
+      ]) {
+        final PageVideos videos = pageWith(<String>[one, two]);
+        videos.updatePlayers(<PagePlayer>[player(one)]);
+        expect(
+          videos.updatePlayers(<PagePlayer>[
+            player(one, area: 100),
+            PagePlayer(urls: urls, visibleArea: 900, visibleFraction: 1),
+          ]),
+          isTrue,
+        );
+        expect(videos.onScreen, isNull);
+        expect(suggested(videos), <String>[one, two]);
+      }
+    });
+
+    test('is offered as soon as its address is detected', () {
+      final PageVideos videos = pageWith(<String>[one, two]);
+      videos.updatePlayers(<PagePlayer>[player(three)]);
+      expect(suggested(videos), <String>[one, two]);
+      videos.recordUrl(three);
+      videos.onDetected(_req(three));
+      expect(suggested(videos), <String>[three]);
+    });
+
+    test('is found when only the player names a part of it', () {
+      final PageVideos videos = pageWith(<String>[one, two]);
+      videos.updatePlayers(<PagePlayer>[player('$two#t=0.1')]);
+      expect(suggested(videos), <String>[two]);
+    });
+
+    test('is forgotten when a new page starts or a link is opened', () {
+      for (final void Function(PageVideos) leave
+          in <void Function(PageVideos)>[
+            (PageVideos v) => v.onPageStarted(),
+            (PageVideos v) => v.beginLink(),
+          ]) {
+        final PageVideos videos = pageWith(<String>[one, two]);
+        videos.updatePlayers(<PagePlayer>[player(one)]);
+        leave(videos);
+        expect(videos.onScreen, isNull);
+        expect(videos.suggested, isEmpty);
+        videos.recordUrl(three, isMainFrame: true);
+        videos.onDetected(_req(three, contentType: 'video/mp4'));
+        expect(suggested(videos), <String>[three]);
+      }
+    });
+
+    test('ignores the page being left', () {
+      final PageVideos videos = pageWith(<String>[one, two]);
+      videos.beginLink();
+      videos.awaitPage();
+      expect(videos.updatePlayers(<PagePlayer>[player(one)]), isFalse);
+      expect(videos.onScreen, isNull);
+      videos.onPageStarted();
+      videos.recordUrl(one);
+      videos.reofferIfKnown(one);
+      videos.recordUrl(three);
+      videos.onDetected(_req(three));
+      expect(suggested(videos), <String>[one, three]);
+    });
+
+    test('finds the latest details of a video', () {
+      final PageVideos videos = pageWith(<String>[one]);
+      videos.onDetected(_req(one, contentLength: 5));
+      expect(videos.latest(_req(one)).contentLength, 5);
+      final DownloadRequest unknown = _req(two);
+      expect(videos.latest(unknown), same(unknown));
+    });
+  });
 }

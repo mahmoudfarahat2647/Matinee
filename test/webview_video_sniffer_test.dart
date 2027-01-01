@@ -45,23 +45,76 @@ void main() {
       sniffer.dispose();
     });
 
-    test('probes extensionless delivery URLs and media URLs', () async {
+    /// Reports to a new sniffer, and returns the addresses it probed.
+    Future<List<String>> probesOf(
+      void Function(WebViewVideoSniffer sniffer) report,
+    ) async {
       final _RecordingAdapter adapter = _RecordingAdapter();
-      final Dio dio = Dio()..httpClientAdapter = adapter;
-      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
-
-      sniffer.handleUrl('https://video.fbcn1.fbcdn.net/v/12345?token=abc');
-      sniffer.handleUrl('https://cdn.example.com/movie.mp4');
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-
-      expect(
-        adapter.requests,
-        containsAll(<String>[
-          'https://video.fbcn1.fbcdn.net/v/12345?token=abc',
-          'https://cdn.example.com/movie.mp4',
-        ]),
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(
+        dio: Dio()..httpClientAdapter = adapter,
       );
+      report(sniffer);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
       sniffer.dispose();
+      return adapter.requests;
+    }
+
+    const String movie = 'https://cdn.example.com/movie.mp4';
+
+    test('probes extensionless delivery URLs at once', () async {
+      const String url = 'https://video.fbcn1.fbcdn.net/v/12345?token=abc';
+      expect(
+        await probesOf((WebViewVideoSniffer s) => s.handleUrl(url)),
+        <String>[url],
+      );
+    });
+
+    test('does not probe a URL named like a video until it is shown', () async {
+      expect(
+        await probesOf((WebViewVideoSniffer s) {
+          s.handleUrl(movie);
+          s.handleUrl(movie, source: 'dom-scan', title: 'Movie');
+          s.handleUrl('https://cdn.example.com/live.m3u8', source: 'js');
+        }),
+        isEmpty,
+      );
+    });
+
+    test('probes a URL named like a video once when it is shown', () async {
+      expect(
+        await probesOf((WebViewVideoSniffer s) {
+          s.handleUrl(movie);
+          s.handleUrl('https://cdn.example.com/other.mp4');
+          s.handleUrl(movie, source: 'shown');
+          s.handleUrl(movie, source: 'shown');
+        }),
+        <String>[movie],
+      );
+    });
+
+    test('probes an opened link named like a video at once', () async {
+      for (final String source in <String>['manual', 'main-frame']) {
+        expect(
+          await probesOf(
+            (WebViewVideoSniffer s) => s.handleUrl(movie, source: source),
+          ),
+          <String>[movie],
+          reason: source,
+        );
+      }
+    });
+
+    test('probes a video of the page when it is opened itself', () async {
+      for (final String source in <String>['manual', 'main-frame']) {
+        expect(
+          await probesOf((WebViewVideoSniffer s) {
+            s.handleUrl(movie);
+            s.handleUrl(movie, source: source);
+          }),
+          <String>[movie],
+          reason: source,
+        );
+      }
     });
 
     test('blob: placeholders are never probed over HTTP', () async {

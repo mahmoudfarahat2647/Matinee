@@ -25,6 +25,12 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   /// Scripts passed to [InAppWebViewController.evaluateJavascript].
   final List<String> evaluatedScripts = <String>[];
 
+  /// What the page answers to a script; null for any script not listed.
+  final Map<String, Object?> scriptAnswers = <String, Object?>{};
+
+  /// Holds back every script's answer until completed, if set.
+  Completer<void>? scriptGate;
+
   /// Whether the native WebView is paused, as `WebView.onPause()` leaves it.
   bool isPaused = false;
 
@@ -158,7 +164,9 @@ class _FakeController extends PlatformInAppWebViewController {
     ContentWorld? contentWorld,
   }) async {
     _platform.evaluatedScripts.add(source);
-    return null;
+    final Object? answer = _platform.scriptAnswers[source];
+    await _platform.scriptGate?.future;
+    return answer;
   }
 
   @override
