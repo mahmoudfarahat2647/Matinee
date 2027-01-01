@@ -447,7 +447,7 @@ jobs:
         run: |
           mkdir -p old-apk
           curl -fsSL -o old-apk/app-x86_64-release.apk \
-            https://github.com/mahmoudfarahat2647/downloader/releases/download/v1.0.1/app-x86_64-release.apk
+            https://github.com/mahmoudfarahat2647/Matinee/releases/download/v1.0.1/app-x86_64-release.apk
           echo "0b2f20148a249bb9379926399887bde7549c7d6da07ec9ea566c7605423fa285  old-apk/app-x86_64-release.apk" | sha256sum --check --strict
       - name: Download latest published release for the in-place update test
         env:

@@ -15,7 +15,7 @@ class LicensesPage extends StatelessWidget {
 
   /// Where Matinee's source code lives.
   static const String sourceUrl =
-      'https://github.com/mahmoudfarahat2647/downloader';
+      'https://github.com/mahmoudfarahat2647/Matinee';
 
   Future<void> _openSource() async {
     final Future<void> Function(String url)? opener = openUrl;

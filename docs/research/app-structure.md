@@ -2,7 +2,7 @@
 
 Checked on 2026-12-29 against the code at commit `3786dba`, Android's documentation and Android's own source (AOSP, GitHub mirror, Android 16 unless said otherwise). The database package was tried on a throwaway copy of the app on a computer. **Nothing here was run on a phone.** "Inferred" marks a conclusion of mine that no source states.
 
-It covers what these decisions need: [preferred quality](https://github.com/mahmoudfarahat2647/downloader/issues/8), [downloads screen](https://github.com/mahmoudfarahat2647/downloader/issues/14), [player](https://github.com/mahmoudfarahat2647/downloader/issues/15) and [browser](https://github.com/mahmoudfarahat2647/downloader/issues/16).
+It covers what these decisions need: [preferred quality](https://github.com/mahmoudfarahat2647/Matinee/issues/8), [downloads screen](https://github.com/mahmoudfarahat2647/Matinee/issues/14), [player](https://github.com/mahmoudfarahat2647/Matinee/issues/15) and [browser](https://github.com/mahmoudfarahat2647/Matinee/issues/16).
 
 ## Answer
 
@@ -117,7 +117,7 @@ Up to 3 at once and pausing a download are described in [parallel-downloads.md](
 | Android's toast | No ([docs][a-toast]) | Works after the screen closed, but Android drops it when the user turned off the app's notifications ([source][a-toast-off]) |
 | Notification | Yes | Needs the notification permission from Android 13. Our channel is quiet (`IMPORTANCE_LOW`), so it does not pop up |
 
-This leaves one choice for the ticket [first run and messages](https://github.com/mahmoudfarahat2647/downloader/issues/22): does the message close after about 3 seconds and leave the result to the notification, or stay until the link is read? Staying shows errors and questions in place, but blocks the other app for as long as the reading takes. **Recommended: close early.**
+This leaves one choice for the ticket [first run and messages](https://github.com/mahmoudfarahat2647/Matinee/issues/22): does the message close after about 3 seconds and leave the result to the notification, or stay until the link is read? Staying shows errors and questions in place, but blocks the other app for as long as the reading takes. **Recommended: close early.**
 
 Because the notification then carries errors and questions, a user who refuses notifications would miss them. For that user, keep the small screen open until the link is read. It is a normal screen, so it can also ask for the permission the first time.
 
