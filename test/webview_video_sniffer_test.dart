@@ -45,22 +45,80 @@ void main() {
       sniffer.dispose();
     });
 
-    test('probes extensionless delivery URLs and media URLs', () async {
+    test('probes extensionless delivery URLs at once', () async {
       final _RecordingAdapter adapter = _RecordingAdapter();
       final Dio dio = Dio()..httpClientAdapter = adapter;
       final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
 
       sniffer.handleUrl('https://video.fbcn1.fbcdn.net/v/12345?token=abc');
-      sniffer.handleUrl('https://cdn.example.com/movie.mp4');
       await Future<void>.delayed(const Duration(milliseconds: 30));
 
-      expect(
-        adapter.requests,
-        containsAll(<String>[
-          'https://video.fbcn1.fbcdn.net/v/12345?token=abc',
-          'https://cdn.example.com/movie.mp4',
-        ]),
-      );
+      expect(adapter.requests, <String>[
+        'https://video.fbcn1.fbcdn.net/v/12345?token=abc',
+      ]);
+      sniffer.dispose();
+    });
+
+    test('does not probe media URLs reported by page discovery', () async {
+      final _RecordingAdapter adapter = _RecordingAdapter();
+      final Dio dio = Dio()..httpClientAdapter = adapter;
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
+
+      sniffer.handleUrl('https://cdn.example.com/movie.mp4', source: 'intercept');
+      sniffer.handleUrl('https://cdn.example.com/movie.mp4', source: 'dom-scan');
+      sniffer.handleUrl('https://cdn.example.com/live.m3u8', source: 'js');
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(adapter.requests, isEmpty);
+      sniffer.dispose();
+    });
+
+    test('probes a media URL once when shown', () async {
+      final _RecordingAdapter adapter = _RecordingAdapter();
+      final Dio dio = Dio()..httpClientAdapter = adapter;
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
+
+      sniffer.handleUrl('https://cdn.example.com/movie.mp4');
+      sniffer.handleUrl('https://cdn.example.com/other.mp4');
+      sniffer.handleUrl('https://cdn.example.com/movie.mp4', source: 'shown');
+      sniffer.handleUrl('https://cdn.example.com/movie.mp4', source: 'shown');
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(adapter.requests, <String>['https://cdn.example.com/movie.mp4']);
+      sniffer.dispose();
+    });
+
+    test('probes manual and main-frame media URLs at once', () async {
+      final _RecordingAdapter adapter = _RecordingAdapter();
+      final Dio dio = Dio()..httpClientAdapter = adapter;
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
+
+      sniffer.handleUrl('https://cdn.example.com/a.mp4', source: 'manual');
+      sniffer.handleUrl('https://cdn.example.com/b.mp4', source: 'main-frame');
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(adapter.requests, <String>[
+        'https://cdn.example.com/a.mp4',
+        'https://cdn.example.com/b.mp4',
+      ]);
+      sniffer.dispose();
+    });
+
+    test('probes an intercepted media URL once when opened later', () async {
+      final _RecordingAdapter adapter = _RecordingAdapter();
+      final Dio dio = Dio()..httpClientAdapter = adapter;
+      final WebViewVideoSniffer sniffer = WebViewVideoSniffer(dio: dio);
+
+      sniffer.handleUrl('https://cdn.example.com/a.mp4', source: 'intercept');
+      sniffer.handleUrl('https://cdn.example.com/a.mp4', source: 'manual');
+      sniffer.handleUrl('https://cdn.example.com/b.mp4', source: 'intercept');
+      sniffer.handleUrl('https://cdn.example.com/b.mp4', source: 'main-frame');
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(adapter.requests, <String>[
+        'https://cdn.example.com/a.mp4',
+        'https://cdn.example.com/b.mp4',
+      ]);
       sniffer.dispose();
     });
 

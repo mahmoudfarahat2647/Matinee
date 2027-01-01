@@ -474,6 +474,7 @@ void main() {
       String url, {
       String source = 'intercept',
       String? referer,
+      bool shown = false,
     }) async {
       final _FakeServer server = _FakeServer(<String, _Reply>{});
       final WebViewVideoSniffer sniffer = WebViewVideoSniffer(
@@ -484,6 +485,9 @@ void main() {
         source: source,
         headers: referer == null ? null : <String, String>{'Referer': referer},
       );
+      if (shown) {
+        sniffer.handleUrl(url, source: 'shown');
+      }
       await Future<void>.delayed(const Duration(milliseconds: 20));
       sniffer.dispose();
       return server.seenHeaders[url]!;
@@ -505,10 +509,14 @@ void main() {
       const String url = 'https://cdn.example.com/a.mp4';
 
       expect(
-        (await probe(url, referer: 'https://evil.example.net/'))['Cookie'],
+        (await probe(
+          url,
+          referer: 'https://evil.example.net/',
+          shown: true,
+        ))['Cookie'],
         isNull,
       );
-      expect((await probe(url))['Cookie'], isNull);
+      expect((await probe(url, shown: true))['Cookie'], isNull);
     });
 
     test("keeps cookies for the site's own and the user's own videos", () async {
@@ -516,7 +524,11 @@ void main() {
       const String url = 'https://cdn.example.com/a.mp4';
 
       expect(
-        (await probe(url, referer: 'https://cdn.example.com/watch'))['Cookie'],
+        (await probe(
+          url,
+          referer: 'https://cdn.example.com/watch',
+          shown: true,
+        ))['Cookie'],
         'login=secret',
       );
       expect((await probe(url, source: 'manual'))['Cookie'], 'login=secret');
