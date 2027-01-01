@@ -2039,14 +2039,7 @@ def check_play(newest_row):
     if video_apps:
         opened = wait_for(
             "Play opens the video in another app",
-            lambda: opened_video_app(
-                adb(
-                    "shell",
-                    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
-                    check=False,
-                ),
-                video_apps,
-            ),
+            lambda: opened_video_app(window_focus(), video_apps),
             timeout=20,
         )
         print(f"ok: Play opened {opened}", flush=True)
@@ -2260,11 +2253,7 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
     # 1. Share opens Android's share sheet with the file.
     tap(wait_for("Share button is shown on Home", lambda: on_screen("Share")))
     def chooser_open():
-        focus = adb(
-            "shell",
-            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
-            check=False,
-        )
+        focus = window_focus()
         return (
             "Chooser" in focus
             or "intentresolver" in focus
@@ -2391,12 +2380,35 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
     print("ok: Delete removed file from phone and row from list", flush=True)
 
 
-def focused_app():
-    """Returns Android's description of the app in front."""
+def window_focus():
+    """Returns Android's focused window and app lines from dumpsys window."""
     return adb(
         "shell",
         "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
         check=False,
+    )
+
+
+def focused_app():
+    """Returns Android's focused app line from dumpsys window."""
+    return adb("shell", "dumpsys window | grep mFocusedApp", check=False)
+
+
+def is_settings_window_focused(windows):
+    """Returns True once a real Android Settings window has focus."""
+    focus = re.search(r"mCurrentFocus=Window\{[^\n]*", windows)
+    if not focus:
+        return False
+    line = focus.group(0)
+    if "com.android.settings/" not in line:
+        return False
+    if "DeepLinkHomepageActivity" in line or "Splash Screen" in line:
+        return False
+    app = re.search(r"mFocusedApp=ActivityRecord\{[^\n]*", windows)
+    return bool(
+        app
+        and "com.android.settings/" in app.group(0)
+        and "DeepLinkHomepageActivity" not in app.group(0)
     )
 
 
@@ -2493,7 +2505,7 @@ def check_settings(folder):
     tap(settings_row("Progress, and questions that need you."))
     wait_for(
         "Notifications opens Android's settings",
-        lambda: "com.android.settings" in focused_app(),
+        lambda: is_settings_window_focused(window_focus()),
         timeout=20,
     )
     adb("shell", "input keyevent KEYCODE_BACK")
@@ -2501,13 +2513,14 @@ def check_settings(folder):
 
     def matinee_in_front():
         nonlocal last_focus
-        last_focus = focused_app()
-        return PACKAGE in last_focus
+        last_focus = window_focus()
+        app = re.search(r"mFocusedApp=ActivityRecord\{[^\n]*", last_focus)
+        return bool(app and PACKAGE in app.group(0))
 
     try:
         wait_for("Matinee is back in front", matinee_in_front, timeout=20)
     except AssertionError as error:
-        raise AssertionError(f"{error}\nfocused_app: {last_focus!r}") from error
+        raise AssertionError(f"{error}\nwindow_focus: {last_focus!r}") from error
 
     tap_clear_of("Browser data")
     wait_for("clearing asks first", lambda: on_screen("Clear browser data?"))

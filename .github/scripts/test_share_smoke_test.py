@@ -878,5 +878,62 @@ class EnginePrepareHelpersTest(unittest.TestCase):
                 self._run(smoke.freeze_while_engine_prepares, state)
 
 
+class SettingsWindowFocusTest(unittest.TestCase):
+    SETTINGS_ACTIVITY = (
+        "com.android.settings/.Settings$AppNotificationSettingsActivity"
+    )
+    SETTINGS_WINDOW = (
+        "com.android.settings/com.android.settings.Settings$AppNotificationSettingsActivity"
+    )
+    TRAMPOLINE = "com.android.settings/.homepage.DeepLinkHomepageActivity"
+
+    @staticmethod
+    def dump(window, app):
+        return (
+            f"  mCurrentFocus={window}\n"
+            f"  mFocusedApp={app}\n"
+        )
+
+    def test_accepts_focused_notification_settings_window(self):
+        windows = self.dump(
+            f"Window{{dc4f570 u0 {self.SETTINGS_WINDOW}}}",
+            f"ActivityRecord{{cb5b6f1 u0 {self.SETTINGS_ACTIVITY} t14}}",
+        )
+        self.assertTrue(smoke.is_settings_window_focused(windows))
+
+    def test_rejects_unfocused_splash_trampoline_and_matinee(self):
+        real_app = f"ActivityRecord{{cb5b6f1 u0 {self.SETTINGS_ACTIVITY} t14}}"
+        real_win = f"Window{{dc4f570 u0 {self.SETTINGS_WINDOW}}}"
+        for windows in (
+            self.dump("null", real_app),
+            self.dump("Window{2dc3250 Splash Screen com.android.settings}", real_app),
+            self.dump(f"Window{{5b3bfe3 u0 {self.TRAMPOLINE}}}", real_app),
+            self.dump(real_win, f"ActivityRecord{{2b67a6f u0 {self.TRAMPOLINE} t14}}"),
+            self.dump(real_win, "null"),
+            self.dump(
+                f"Window{{1a2b u0 {smoke.ACTIVITY}}}",
+                f"ActivityRecord{{3c4d u0 {smoke.ACTIVITY} t13}}",
+            ),
+            "",
+        ):
+            self.assertFalse(smoke.is_settings_window_focused(windows), windows)
+
+    def test_focused_app_reads_only_m_focused_app(self):
+        with mock.patch.object(smoke, "adb", return_value="") as fake_adb:
+            smoke.focused_app()
+        fake_adb.assert_called_once_with(
+            "shell", "dumpsys window | grep mFocusedApp", check=False
+        )
+
+    def test_window_focus_reads_current_focus_and_focused_app(self):
+        with mock.patch.object(smoke, "adb", return_value="") as fake_adb:
+            smoke.window_focus()
+        fake_adb.assert_called_once_with(
+            "shell",
+            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+            check=False,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
