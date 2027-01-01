@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_notification_settings.dart';
@@ -8,6 +9,7 @@ import 'package:downloader/domain/i_unfinished_files.dart';
 import 'package:downloader/domain/preferred_quality.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
+import 'package:downloader/presentation/updates/app_update_controller.dart';
 import 'package:flutter/material.dart';
 
 import 'licenses_page.dart';
@@ -19,6 +21,7 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     this.settingsStore,
     this.engineUpdater,
+    this.appUpdate,
     this.unfinishedFiles,
     this.browserData,
     this.notificationSettings,
@@ -34,6 +37,9 @@ class SettingsScreen extends StatefulWidget {
 
   /// Checks for a newer video engine and installs it.
   final IEngineUpdater? engineUpdater;
+
+  /// Shared controller for checking, downloading, and installing app updates.
+  final AppUpdateController? appUpdate;
 
   /// Measures and clears what failed downloads left.
   final IUnfinishedFiles? unfinishedFiles;
@@ -91,6 +97,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     WidgetsBinding.instance.addObserver(this);
     unawaited(_loadSettings());
     unawaited(_loadVersion());
+    unawaited(widget.appUpdate?.loadInstalledVersion());
     unawaited(_loadUnfinishedSize());
     unawaited(_loadNotifications());
   }
@@ -170,51 +177,88 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   Future<void> _checkForUpdates() async {
     final IEngineUpdater? updater = widget.engineUpdater;
-    if (updater == null || _updating) return;
+    final AppUpdateController? appUpdate = widget.appUpdate;
+    if ((updater == null && appUpdate == null) || _updating) return;
     final int generation = ++_updateGeneration;
     setState(() {
       _updating = true;
       _updateResult = null;
       _updateFailed = false;
     });
+
+    bool appOk = true;
+    if (appUpdate != null) {
+      appOk = await appUpdate.checkNow();
+      if (!mounted || generation != _updateGeneration) return;
+    }
+
+    bool engineOk = true;
+    String? engineResult;
+    if (updater != null) {
+      final (bool ok, String? message) = await _checkEngineUpdate(
+        updater,
+        generation,
+      );
+      if (!mounted || generation != _updateGeneration) return;
+      engineOk = ok;
+      engineResult = message;
+    }
+
+    final bool hasNewApp = appUpdate?.availableRelease != null;
+
+    if (!appOk || !engineOk) {
+      setState(() {
+        _updating = false;
+        _updateResult = 'Couldn’t update. Check your internet.';
+        _updateFailed = true;
+      });
+      return;
+    }
+
+    setState(() {
+      _updating = false;
+      if (hasNewApp) {
+        _updateResult = engineResult == 'Up to date' ? null : engineResult;
+      } else {
+        _updateResult = engineResult ?? 'Up to date';
+      }
+      _updateFailed = false;
+    });
+  }
+
+  Future<(bool, String?)> _checkEngineUpdate(
+    IEngineUpdater updater,
+    int generation,
+  ) async {
     while (mounted && generation == _updateGeneration) {
       try {
         final EngineUpdate outcome = await updater.update();
-        if (!mounted || generation != _updateGeneration) return;
+        if (!mounted || generation != _updateGeneration) {
+          return (false, null);
+        }
         if (outcome == EngineUpdate.updated) {
           await _loadVersion();
-          if (!mounted || generation != _updateGeneration) return;
+          if (!mounted || generation != _updateGeneration) {
+            return (false, null);
+          }
           final String? version = _version;
-          setState(() {
-            _updating = false;
-            _updateResult = version == null
-                ? 'Updated'
-                : 'Updated to $version';
-          });
-        } else {
-          setState(() {
-            _updating = false;
-            _updateResult = 'Up to date';
-          });
+          return (true, version == null ? 'Updated' : 'Updated to $version');
         }
-        return;
+        return (true, 'Up to date');
       } on EngineBusyException {
         // Every try downloads the new engine before it hears that the old one
         // is in use, so a running download is waited for.
         do {
           await Future<void>.delayed(widget.busyRetryDelay);
-          if (!mounted || generation != _updateGeneration) return;
+          if (!mounted || generation != _updateGeneration) {
+            return (false, null);
+          }
         } while (widget.isDownloadRunning?.call() ?? false);
       } catch (_) {
-        if (!mounted || generation != _updateGeneration) return;
-        setState(() {
-          _updating = false;
-          _updateResult = 'Couldn’t update. Check your internet.';
-          _updateFailed = true;
-        });
-        return;
+        return (false, null);
       }
     }
+    return (false, null);
   }
 
   Future<void> _loadUnfinishedSize() async {
@@ -349,9 +393,6 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget build(BuildContext context) {
     final TextTheme text = Theme.of(context).textTheme;
     final IEngineUpdater? updater = widget.engineUpdater;
-    final String versionText = _version != null
-        ? 'yt-dlp $_version'
-        : (_versionFailed ? 'yt-dlp is not available on this device' : 'yt-dlp …');
     return Scaffold(
       appBar: AppBar(
         title: const Text('Settings'),
@@ -469,51 +510,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             ),
           ),
           _section(text, 'Updates'),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text('Video engine', style: text.bodyLarge),
-                const SizedBox(height: 4),
-                Text(
-                  versionText,
-                  style: text.bodyMedium?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                FilledButton.tonal(
-                  key: const Key('check-for-updates'),
-                  onPressed: updater == null || _updating
-                      ? null
-                      : () => unawaited(_checkForUpdates()),
-                  child: Text(_updating ? 'Checking…' : 'Check for updates'),
-                ),
-                if (_updateResult != null) ...<Widget>[
-                  const SizedBox(height: 12),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          _updateResult!,
-                          style: text.bodyMedium,
-                        ),
-                      ),
-                      if (_updateFailed)
-                        TextButton(
-                          key: const Key('retry-update'),
-                          onPressed: _updating
-                              ? null
-                              : () => unawaited(_checkForUpdates()),
-                          child: const Text('Retry'),
-                        ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
-          ),
+          _buildUpdatesSection(text, updater),
           _section(text, 'About'),
           ListTile(
             contentPadding: const EdgeInsets.symmetric(horizontal: 20),
@@ -528,6 +525,162 @@ class _SettingsScreenState extends State<SettingsScreen>
         ],
       ),
     );
+  }
+
+  Widget _buildUpdatesSection(TextTheme text, IEngineUpdater? updater) {
+    final AppUpdateController? appUpdate = widget.appUpdate;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+      child: appUpdate == null
+          ? _buildUpdates(text, updater, null)
+          : ListenableBuilder(
+              listenable: appUpdate,
+              builder: (BuildContext context, Widget? _) =>
+                  _buildUpdates(text, updater, appUpdate),
+            ),
+    );
+  }
+
+  Widget _buildUpdates(
+    TextTheme text,
+    IEngineUpdater? updater,
+    AppUpdateController? appUpdate,
+  ) {
+    final String versionText = _version != null
+        ? 'yt-dlp $_version'
+        : (_versionFailed
+              ? 'yt-dlp is not available on this device'
+              : 'yt-dlp …');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        if (appUpdate != null) ...<Widget>[
+          Text('Matinee', style: text.bodyLarge),
+          if (appUpdate.installedVersion != null) ...<Widget>[
+            const SizedBox(height: 2),
+            Text(
+              appUpdate.installedVersion!,
+              style: text.bodyMedium?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+        ],
+        if (updater != null || appUpdate == null) ...<Widget>[
+          Text('Video engine', style: text.bodyLarge),
+          const SizedBox(height: 4),
+          Text(
+            versionText,
+            style: text.bodyMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        FilledButton.tonal(
+          key: const Key('check-for-updates'),
+          onPressed: (updater == null && appUpdate == null) || _updating
+              ? null
+              : () => unawaited(_checkForUpdates()),
+          child: Text(_updating ? 'Checking…' : 'Check for updates'),
+        ),
+        if (appUpdate != null) _buildAppUpdateStatus(text, appUpdate),
+        if (_updateResult != null) ...<Widget>[
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              Expanded(child: Text(_updateResult!, style: text.bodyMedium)),
+              if (_updateFailed)
+                TextButton(
+                  key: const Key('retry-update'),
+                  onPressed: _updating
+                      ? null
+                      : () => unawaited(_checkForUpdates()),
+                  child: const Text('Retry'),
+                ),
+            ],
+          ),
+        ],
+      ],
+    );
+
+  }
+
+  Widget _buildAppUpdateStatus(TextTheme text, AppUpdateController appUpdate) {
+    final AppUpdateInfo? release = appUpdate.availableRelease;
+    if (release == null) return const SizedBox.shrink();
+    final int percent = (appUpdate.downloadProgress * 100)
+        .clamp(0, 100)
+        .round();
+    switch (appUpdate.state) {
+      case AppUpdateState.available:
+        return Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '${release.version} is ready',
+                  style: text.bodyMedium,
+                ),
+              ),
+              TextButton(
+                key: const Key('settings-app-update-download'),
+                onPressed: () => unawaited(appUpdate.downloadUpdate()),
+                child: const Text('Download'),
+              ),
+            ],
+          ),
+        );
+      case AppUpdateState.downloading:
+        return Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                'Downloading ${release.version}, $percent%.',
+                style: text.bodyMedium,
+              ),
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  minHeight: 4,
+                  value: appUpdate.downloadProgress,
+                  backgroundColor: Theme.of(
+                    context,
+                  ).colorScheme.outlineVariant,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
+        );
+      case AppUpdateState.downloaded:
+        return Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '${release.version} is downloaded',
+                  style: text.bodyMedium,
+                ),
+              ),
+              TextButton(
+                key: const Key('settings-app-update-install'),
+                onPressed: () => unawaited(appUpdate.installUpdate()),
+                child: const Text('Install'),
+              ),
+            ],
+          ),
+        );
+      case AppUpdateState.idle:
+      case AppUpdateState.upToDate:
+        return const SizedBox.shrink();
+    }
   }
 
   Widget _section(TextTheme text, String title) => Padding(

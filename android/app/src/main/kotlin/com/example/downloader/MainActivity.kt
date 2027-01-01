@@ -14,6 +14,7 @@ class MainActivity : FlutterActivity() {
     private var ytDlp: YtDlpBridge? = null
     private var mediaStore: MediaStoreChannel? = null
     private var settings: SettingsChannel? = null
+    private var appUpdater: AppUpdaterChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Android starts a killed app again with the intent that first opened
@@ -46,6 +47,7 @@ class MainActivity : FlutterActivity() {
         ytDlp = YtDlpBridge(this, messenger)
         mediaStore = MediaStoreChannel(this, messenger)
         settings = SettingsChannel(this, messenger)
+        appUpdater = AppUpdaterChannel(this, messenger)
         DownloadHub.attachUi(this, messenger)
     }
 
@@ -56,6 +58,8 @@ class MainActivity : FlutterActivity() {
         mediaStore = null
         settings?.detach()
         settings = null
+        appUpdater?.detach()
+        appUpdater = null
         DownloadHub.detachUi(flutterEngine.dartExecutor.binaryMessenger)
         super.cleanUpFlutterEngine(flutterEngine)
     }

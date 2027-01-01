@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/i_settings_store.dart';
@@ -477,7 +478,23 @@ void main() {
     );
     await screen.setPreferredQuality(PreferredQuality.sound);
     await screen.setTheme(AppTheme.light);
+    await screen.setLastAppUpdateCheckMs(1700000000000);
+    await screen.setHiddenAppVersion('1.2.0');
+    const AppUpdateInfo found = AppUpdateInfo(
+      version: '1.3.0',
+      downloadUrl: 'https://example.com/1.3.0.apk',
+      sizeBytes: 1000,
+      sha256:
+          '78e91617a0e65e27f545c9fd3a9fca67ccb9afeb253d769d4ed48e8874cb57ec',
+    );
+    expect(await screen.getFoundAppUpdate(), isNull);
+    await screen.setFoundAppUpdate(found);
     expect(await screen.getPreferredQuality(), PreferredQuality.sound);
     expect(await screen.getTheme(), AppTheme.light);
+    expect(await screen.getLastAppUpdateCheckMs(), 1700000000000);
+    expect(await screen.getHiddenAppVersion(), '1.2.0');
+    expect(await screen.getFoundAppUpdate(), found);
+    await screen.setFoundAppUpdate(null);
+    expect(await screen.getFoundAppUpdate(), isNull);
   });
 }

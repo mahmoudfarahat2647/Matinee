@@ -343,6 +343,26 @@ void main() {
   };
 
   testWidgets(
+    'without a new version of the app nothing moves on Videos',
+    (WidgetTester tester) async {
+      await pumpVideos(tester);
+      store.rows.addAll(<DownloadRecord>[
+        _savedRow('new', title: 'New clip', position: 2, finishedAtMs: 2000),
+        _savedRow('old', title: 'Old clip', position: 1, finishedAtMs: 1000),
+      ]);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.getTopLeft(find.byType(SavedVideoTile)).dy -
+            tester.getBottomLeft(find.byType(LatestVideoCard)).dy,
+        equals(16),
+      );
+      await tearDownVideos(tester);
+    },
+  );
+
+  testWidgets(
     'an action result shows at once and a Retry offer comes back after it',
     (WidgetTester tester) async {
       // A snack bar with a button stays until it is answered, so without this

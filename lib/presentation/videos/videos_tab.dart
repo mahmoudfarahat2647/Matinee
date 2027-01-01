@@ -8,6 +8,8 @@ import 'package:downloader/domain/i_saved_files.dart';
 import 'package:downloader/domain/link_failure_display.dart';
 import 'package:downloader/domain/saved_video_format.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
+import 'package:downloader/presentation/updates/app_update_banner.dart';
+import 'package:downloader/presentation/updates/app_update_controller.dart';
 import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
 import 'package:downloader/presentation/widgets/matinee_ticket.dart';
@@ -24,6 +26,7 @@ class VideosTab extends StatefulWidget {
   const VideosTab({
     super.key,
     this.noticeBanner,
+    this.appUpdate,
     this.downloads,
     this.linkCards,
     this.store,
@@ -35,6 +38,10 @@ class VideosTab extends StatefulWidget {
 
   /// Optional link-reading or failure banner shown at the top.
   final Widget? noticeBanner;
+
+  /// Tells about a new version of the app, in a line under the latest video or
+  /// above the empty poster.
+  final AppUpdateController? appUpdate;
 
   /// Active download controller, if provided.
   final DownloadController? downloads;
@@ -646,6 +653,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final Widget? notice = widget.noticeBanner;
+    final AppUpdateController? appUpdate = widget.appUpdate;
     final DownloadSnapshot? snapshot = _active;
     final String? activeJobId = snapshot?.jobId ?? _runningRecord?.id;
     final List<DownloadRecord> visibleWaiting = activeJobId == null
@@ -668,6 +676,11 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     return Column(
       children: <Widget>[
         ?notice,
+        if (appUpdate != null && !hasDownloads && !hasSaved)
+          AppUpdateBanner(
+            controller: appUpdate,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          ),
         Expanded(
           child: !hasDownloads && !hasSaved
               ? (_loaded ? _buildEmptyPoster(context) : const SizedBox.expand())
@@ -754,6 +767,7 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
     final bool hasCards =
         hasRunning || hasWaiting || reading.isNotEmpty || failed.isNotEmpty;
     final LinkCardsController? linkCards = widget.linkCards;
+    final AppUpdateController? appUpdate = widget.appUpdate;
 
     return CustomScrollView(
       slivers: <Widget>[
@@ -768,6 +782,14 @@ class _VideosTabState extends State<VideosTab> with WidgetsBindingObserver {
                   onPlay: () => unawaited(_playRecord(latest)),
                   onShare: () => unawaited(_shareRecord(latest)),
                   onMore: () => unawaited(_showVideoMenu(latest)),
+                ),
+              if (appUpdate != null)
+                AppUpdateBanner(
+                  controller: appUpdate,
+                  padding: EdgeInsets.only(
+                    top: latest == null ? 0 : 12,
+                    bottom: latest == null && hasCards ? 16 : 0,
+                  ),
                 ),
               if (latest != null && hasCards) const SizedBox(height: 16),
               for (int i = 0; i < reading.length; i++) ...<Widget>[

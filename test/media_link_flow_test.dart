@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
@@ -101,6 +102,9 @@ class _UnusedDownloader implements IFileDownloader {
 class _MemorySettingsStore implements ISettingsStore {
   PreferredQuality preferred = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
+  int? lastAppUpdateCheckMs;
+  AppUpdateInfo? foundAppUpdate;
+  String? hiddenAppVersion;
 
   /// Holds [getPreferredQuality] open until completed, when set.
   Completer<void>? readGate;
@@ -127,6 +131,29 @@ class _MemorySettingsStore implements ISettingsStore {
   @override
   Future<void> setTheme(AppTheme value) async {
     theme = value;
+  }
+
+  @override
+  Future<int?> getLastAppUpdateCheckMs() async => lastAppUpdateCheckMs;
+
+  @override
+  Future<void> setLastAppUpdateCheckMs(int timestampMs) async {
+    lastAppUpdateCheckMs = timestampMs;
+  }
+
+  @override
+  Future<AppUpdateInfo?> getFoundAppUpdate() async => foundAppUpdate;
+
+  @override
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release) async =>
+      foundAppUpdate = release;
+
+  @override
+  Future<String?> getHiddenAppVersion() async => hiddenAppVersion;
+
+  @override
+  Future<void> setHiddenAppVersion(String version) async {
+    hiddenAppVersion = version;
   }
 }
 

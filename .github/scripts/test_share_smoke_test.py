@@ -1,9 +1,13 @@
 """Unit tests for update-install and release-update helpers in share_smoke_test.py."""
 
 import contextlib
+import hashlib
+import http.client
 import io
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -301,6 +305,121 @@ class InstallWithoutUninstallTest(unittest.TestCase):
                 require_higher_version=False,
                 run_adb=lambda *args, check=True: responses.pop(0),
             )
+
+
+    def test_the_app_can_do_the_installing_itself(self):
+        dumps = [
+            "    versionCode=4002 minSdk=21\n    firstInstallTime=2026-12-30 14:00:00\n",
+            "    versionCode=4003 minSdk=21\n    firstInstallTime=2026-12-30 14:00:00\n",
+        ]
+        steps = []
+
+        def fake_adb(*args, check=True):
+            steps.append(args[0])
+            return subprocess.CompletedProcess([], 0, dumps.pop(0), "")
+
+        versions = smoke.install_without_uninstall(
+            "newer.apk",
+            smoke.PACKAGE,
+            expected_version_code=4003,
+            run_adb=fake_adb,
+            install=lambda: steps.append("the app installs"),
+        )
+        self.assertEqual(versions, (4002, 4003))
+        self.assertEqual(steps, ["shell", "the app installs", "shell"])
+
+
+class GitHubStandInTest(unittest.TestCase):
+    """Asks the stand-in as the app does: by GitHub's names, over checked HTTPS."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.apk = bytes(range(256)) * 40
+        path = os.path.join(folder.name, "newer.apk")
+        with open(path, "wb") as handle:
+            handle.write(self.apk)
+        self.server, authority = smoke.serve_as_github(folder.name, path, "1.2.1")
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.context = ssl.create_default_context(cafile=authority)
+
+    def _get(self, host, path):
+        raw = socket.create_connection(("127.0.0.1", self.server.server_port), 10)
+        connection = http.client.HTTPSConnection(host)
+        connection.sock = self.context.wrap_socket(raw, server_hostname=host)
+        self.addCleanup(connection.close)
+        connection.request("GET", path)
+        return connection.getresponse()
+
+    def test_the_release_describes_the_apk_that_it_links_to(self):
+        api = f"/repos/{smoke.REPOSITORY}/releases/latest"
+        release = json.load(self._get("api.github.com", api))
+        self.assertEqual(release["tag_name"], "v1.2.1")
+        (asset,) = release["assets"]
+        self.assertEqual(asset["name"], "app-x86_64-release.apk")
+        self.assertEqual(asset["size"], len(self.apk))
+        self.assertEqual(
+            asset["digest"], f"sha256:{hashlib.sha256(self.apk).hexdigest()}"
+        )
+
+        scheme, _, host, path = asset["browser_download_url"].split("/", 3)
+        self.assertEqual((scheme, host), ("https:", "github.com"))
+        response = self._get(host, f"/{path}")
+        half = len(self.apk) // 2
+        self.assertEqual(response.read(half), self.apk[:half])
+        self.server.go_on.set()
+        self.assertEqual(response.read(), self.apk[half:])
+        self.assertEqual(
+            [asked[:2] for asked in self.server.asked],
+            [("api.github.com", api), ("github.com", f"/{path}")],
+        )
+
+    def test_anything_else_is_not_there(self):
+        self.assertEqual(self._get("api.github.com", "/user").status, 404)
+        self.assertEqual(self._get("github.com", "/").status, 404)
+
+    def test_a_client_that_trusts_nobody_is_written_down_and_blocks_nobody(self):
+        address = ("127.0.0.1", self.server.server_port)
+        silent = socket.create_connection(address, 10)
+        self.addCleanup(silent.close)
+        stranger = ssl.create_default_context()
+        with socket.create_connection(address, 10) as raw:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                stranger.wrap_socket(raw, server_hostname="api.github.com")
+
+        self.assertEqual(self._get("github.com", "/").status, 404)
+        smoke.wait_for("the refusal", lambda: self.server.refused, timeout=10)
+        self.assertEqual(len(self.server.connected), 3)
+        self.assertEqual(len(self.server.refused), 1)
+
+
+class UpdateItselfTest(unittest.TestCase):
+    def test_refuses_an_update_that_the_app_would_not_offer(self):
+        with self.assertRaisesRegex(AssertionError, "not newer"):
+            smoke.update_itself(
+                "folder",
+                "newer.apk",
+                _info(version_name="1.10.0"),
+                _info(version_name="1.9.0", version_code=4003),
+            )
+
+    def test_the_workflow_gives_the_update_a_newer_name(self):
+        path = os.path.join(_SCRIPT_DIR, "..", "workflows", "android.yml")
+        with open(path, encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertEqual(workflow.count('--build-name="$NEXT_NAME"'), 2)
+
+    def test_android_may_write_a_button_twice(self):
+        box = (0, 0, 10, 10)
+        for label, found in (
+            ("Update", True),
+            ("UPDATE Update", True),
+            ("Do you want to update this app?", False),
+            ("Updates", False),
+        ):
+            with mock.patch.object(smoke, "nodes", return_value=[(label, box, True)]):
+                self.assertEqual(smoke.button("Update") is not None, found, label)
 
 
 def _row(row_id, **changes):

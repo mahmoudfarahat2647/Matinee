@@ -5,6 +5,7 @@ import 'package:downloader/domain/download_job.dart';
 import 'package:downloader/domain/download_record.dart';
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/existing_download_check.dart';
+import 'package:downloader/domain/i_app_updater.dart';
 import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_download_store.dart';
@@ -27,6 +28,7 @@ import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
 import 'package:downloader/presentation/settings/settings_screen.dart';
+import 'package:downloader/presentation/updates/app_update_controller.dart';
 import 'package:downloader/presentation/videos/link_cards_controller.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/videos/videos_tab_widgets.dart';
@@ -58,6 +60,7 @@ class BrowserPage extends StatefulWidget {
     this.savedFiles,
     this.settingsStore,
     this.engineUpdater,
+    this.appUpdater,
     this.unfinishedFiles,
     this.browserData,
     this.notificationSettings,
@@ -90,6 +93,9 @@ class BrowserPage extends StatefulWidget {
 
   /// Reports and updates yt-dlp.
   final IEngineUpdater? engineUpdater;
+
+  /// Checks, downloads, verifies, and installs Matinee updates.
+  final IAppUpdater? appUpdater;
 
   /// Measures and clears what failed downloads left behind.
   final IUnfinishedFiles? unfinishedFiles;
@@ -126,12 +132,13 @@ class _RetryOffer {
   final DownloadJob job;
 }
 
-class _BrowserPageState extends State<BrowserPage> {
+class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   final BrowserTabController _browserCtrl = BrowserTabController();
   final PageVideos _pageVideos = PageVideos();
 
   late final DownloadController _downloads;
   late final LinkCardsController _linkCards;
+  late final AppUpdateController _appUpdate;
   ReadLinkUseCase? _readLink;
 
   StreamSubscription<DownloadRequest>? _detectSub;
@@ -164,11 +171,21 @@ class _BrowserPageState extends State<BrowserPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     final IMediaExtractor? extractor = widget.mediaExtractor;
     if (extractor != null) {
       _readLink = ReadLinkUseCase(extractor);
     }
+
+    _appUpdate = AppUpdateController(
+      updater: widget.appUpdater,
+      settingsStore: widget.settingsStore,
+      onMessage: _showMessage,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_appUpdate.checkDailyIfDue());
+    });
 
     _downloads = DownloadController(
       widget.downloadQueue,
@@ -199,7 +216,16 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_appUpdate.onResumed());
+      unawaited(_appUpdate.checkDailyIfDue());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _detectSub?.cancel();
     _detectSub = null;
     _shareSub?.cancel();
@@ -208,6 +234,7 @@ class _BrowserPageState extends State<BrowserPage> {
     _downloads.removeListener(_linkCards.onDownloadsChanged);
     _linkCards.dispose();
     _downloads.dispose();
+    _appUpdate.dispose();
     super.dispose();
   }
 
@@ -859,6 +886,7 @@ class _BrowserPageState extends State<BrowserPage> {
         builder: (_) => SettingsScreen(
           settingsStore: widget.settingsStore,
           engineUpdater: widget.engineUpdater,
+          appUpdate: _appUpdate,
           unfinishedFiles: widget.unfinishedFiles,
           browserData: widget.browserData,
           notificationSettings: widget.notificationSettings,
@@ -912,6 +940,7 @@ class _BrowserPageState extends State<BrowserPage> {
                   children: <Widget>[
                     VideosTab(
                       noticeBanner: _tabIndex == 0 ? noticeBanner : null,
+                      appUpdate: _appUpdate,
                       downloads: _downloads,
                       linkCards: _linkCards,
                       store: widget.downloadStore,

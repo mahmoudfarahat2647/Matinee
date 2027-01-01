@@ -1,3 +1,4 @@
+import 'app_update.dart';
 import 'preferred_quality.dart';
 
 /// Theme preference for the app.
@@ -29,4 +30,22 @@ abstract class ISettingsStore {
 
   /// Saves [theme] as the app theme.
   Future<void> setTheme(AppTheme theme);
+
+  /// Returns when an app update check last got an answer (epoch ms), if ever.
+  Future<int?> getLastAppUpdateCheckMs();
+
+  /// Saves when an app update check last got an answer (epoch ms).
+  Future<void> setLastAppUpdateCheckMs(int timestampMs);
+
+  /// Returns the newer version that the last check found, if any.
+  Future<AppUpdateInfo?> getFoundAppUpdate();
+
+  /// Saves what the last check found; `null` when nothing was newer.
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release);
+
+  /// Returns the app version dismissed from the Home update banner, if any.
+  Future<String?> getHiddenAppVersion();
+
+  /// Saves the app version dismissed from the Home update banner.
+  Future<void> setHiddenAppVersion(String version);
 }

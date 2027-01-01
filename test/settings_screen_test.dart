@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_engine_updater.dart';
 import 'package:downloader/domain/i_notification_settings.dart';
@@ -19,6 +20,9 @@ class _MemorySettingsStore implements ISettingsStore {
   final Completer<void>? themeGate;
   PreferredQuality quality = PreferredQuality.ask;
   AppTheme theme = AppTheme.dark;
+  int? lastAppUpdateCheckMs;
+  AppUpdateInfo? foundAppUpdate;
+  String? hiddenAppVersion;
 
   @override
   Future<PreferredQuality> getPreferredQuality() async => quality;
@@ -38,6 +42,29 @@ class _MemorySettingsStore implements ISettingsStore {
   @override
   Future<void> setTheme(AppTheme value) async {
     theme = value;
+  }
+
+  @override
+  Future<int?> getLastAppUpdateCheckMs() async => lastAppUpdateCheckMs;
+
+  @override
+  Future<void> setLastAppUpdateCheckMs(int timestampMs) async {
+    lastAppUpdateCheckMs = timestampMs;
+  }
+
+  @override
+  Future<AppUpdateInfo?> getFoundAppUpdate() async => foundAppUpdate;
+
+  @override
+  Future<void> setFoundAppUpdate(AppUpdateInfo? release) async =>
+      foundAppUpdate = release;
+
+  @override
+  Future<String?> getHiddenAppVersion() async => hiddenAppVersion;
+
+  @override
+  Future<void> setHiddenAppVersion(String version) async {
+    hiddenAppVersion = version;
   }
 }
 

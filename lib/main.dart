@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
+import 'package:downloader/domain/i_app_updater.dart';
 import 'package:downloader/domain/i_browser_data.dart';
 import 'package:downloader/domain/i_download_queue.dart';
 import 'package:downloader/domain/i_download_store.dart';
@@ -16,6 +17,7 @@ import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_unfinished_files.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/infrastructure/downloads_database.dart';
+import 'package:downloader/infrastructure/github_app_updater.dart';
 import 'package:downloader/infrastructure/media_store_gateway.dart';
 import 'package:downloader/infrastructure/notification_settings.dart';
 import 'package:downloader/infrastructure/receive_share_gateway.dart';
@@ -67,6 +69,7 @@ void main() {
     browserData: WebViewBrowserData(recentSites: recentSites),
     notificationSettings: const ChannelNotificationSettings(),
     engineUpdater: YtDlpUpdater(ChannelYtDlpProcess()),
+    appUpdater: GitHubAppUpdater(),
     mediaExtractor: YtDlpMediaExtractor(
       ChannelYtDlpProcess(),
       store: downloadStore,
@@ -89,6 +92,7 @@ class VideoDownloaderApp extends StatefulWidget {
     this.browserData,
     this.notificationSettings,
     this.engineUpdater,
+    this.appUpdater,
     this.mediaExtractor,
   });
 
@@ -104,6 +108,7 @@ class VideoDownloaderApp extends StatefulWidget {
   final IBrowserData? browserData;
   final INotificationSettings? notificationSettings;
   final IEngineUpdater? engineUpdater;
+  final IAppUpdater? appUpdater;
   final IMediaExtractor? mediaExtractor;
 
   @override
@@ -181,6 +186,7 @@ class _VideoDownloaderAppState extends State<VideoDownloaderApp> {
         notificationSettings: widget.notificationSettings,
         onThemeChanged: _applyTheme,
         engineUpdater: widget.engineUpdater,
+        appUpdater: widget.appUpdater,
         mediaExtractor: widget.mediaExtractor,
       ),
     );

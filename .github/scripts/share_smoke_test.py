@@ -6,6 +6,7 @@ ffmpeg. With a link, only downloads that page's video in 360p.
 
 import argparse
 import base64
+import contextlib
 from dataclasses import dataclass
 import functools
 import hashlib
@@ -15,6 +16,7 @@ import os
 import re
 import shlex
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,8 @@ FILES_DIR = f"/data/data/{PACKAGE}/files"
 FILES_MEDIA = f"{FILES_DIR}/media"
 FILES_DOWNLOADS = f"{FILES_DIR}/downloads"
 FILES_THUMBNAILS = f"{FILES_DIR}/thumbnails"
+FILES_UPDATES = f"{FILES_DIR}/app_updates"
+REPOSITORY = "mahmoudfarahat2647/downloader"
 NO_BACKUP_ENGINE = f"/data/data/{PACKAGE}/no_backup/youtubedl-android"
 ENGINE_PREFS = f"/data/data/{PACKAGE}/shared_prefs/youtubedl-android.xml"
 TITLE = "Smoke clip فيديو"
@@ -569,18 +573,42 @@ def query_rows(folder, query):
     if adb("shell", f"test -f {DB_PATH} && echo yes", check=False).strip() != "yes":
         return []
     with tempfile.TemporaryDirectory(dir=folder) as db_dir:
-        local_db = os.path.join(db_dir, "downloads.db")
-        adb("pull", DB_PATH, local_db)
-        for suffix in ("-wal", "-shm"):
-            remote = f"{DB_PATH}{suffix}"
-            if adb("shell", f"test -f {remote} && echo yes", check=False).strip() == "yes":
-                adb("pull", remote, f"{local_db}{suffix}")
-        conn = sqlite3.connect(local_db)
+        conn = sqlite3.connect(pull_database(db_dir))
         conn.row_factory = sqlite3.Row
         try:
             return [dict(row) for row in conn.execute(query).fetchall()]
         finally:
             conn.close()
+
+
+def pull_database(db_dir):
+    """Copies downloads.db from the emulator into [db_dir]."""
+    local_db = os.path.join(db_dir, "downloads.db")
+    adb("pull", DB_PATH, local_db)
+    for suffix in ("-wal", "-shm"):
+        remote = f"{DB_PATH}{suffix}"
+        if adb("shell", f"test -f {remote} && echo yes", check=False).strip() == "yes":
+            adb("pull", remote, f"{local_db}{suffix}")
+    return local_db
+
+
+def forget_update_check(folder):
+    """Makes the daily check for a new version due. The app must be stopped."""
+    ensure_root()
+    pushed = "/data/local/tmp/smoke-downloads.db"
+    with tempfile.TemporaryDirectory(dir=folder) as db_dir:
+        local_db = pull_database(db_dir)
+        conn = sqlite3.connect(local_db)
+        with conn:
+            conn.execute("DELETE FROM settings WHERE name = 'app_update_last_check_ms'")
+        conn.close()
+        adb("push", local_db, pushed)
+    # Written into the same file, so that it stays the app's own.
+    adb(
+        "shell",
+        f"cat {pushed} > {DB_PATH} && rm -f {pushed} {DB_PATH}-wal {DB_PATH}-shm "
+        f"{DB_PATH}-journal",
+    )
 
 
 def wait_for_saved_row(folder, description, predicate, timeout=45):
@@ -925,8 +953,11 @@ def check_cache_clear(server, folder, expected):
     share(f"{base}/slow/smoke_clip.mp4?cache-direct")
     tap(wait_for("a slow direct video is offered for cache clear", open_picker))
     wait_for("direct download shows progress before cache clear", is_downloading)
-    assert any("vd_" in p for p in list_dir(FILES_DOWNLOADS)), (
-        f"direct temp file not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    # The notification says 0% before the server has answered; the file is only
+    # made after that.
+    wait_for(
+        "direct temp file is created in files/downloads",
+        lambda: any("vd_" in p for p in list_dir(FILES_DOWNLOADS)),
     )
     assert not any("vd_" in p for p in list_dir(CACHE_DIR)), (
         f"direct temp file unexpectedly in cache: {list_dir(CACHE_DIR)}"
@@ -951,9 +982,10 @@ def check_cache_clear(server, folder, expected):
     share(f"{base}/slow/hls/clip.m3u8")
     tap(wait_for("an HLS stream is offered for cache clear", open_picker))
     wait_for("HLS download shows progress before cache clear", is_downloading)
-    assert any(
-        "hls_" in p or "vd_hls_" in p for p in list_dir(FILES_DOWNLOADS)
-    ), f"HLS temp files not in files/downloads: {list_dir(FILES_DOWNLOADS)}"
+    wait_for(
+        "HLS temp files are created in files/downloads",
+        lambda: any("hls_" in p for p in list_dir(FILES_DOWNLOADS)),
+    )
     assert not any(
         "hls_" in p or "vd_hls_" in p for p in list_dir(CACHE_DIR)
     ), f"HLS temp files unexpectedly in cache: {list_dir(CACHE_DIR)}"
@@ -1301,20 +1333,27 @@ def install_without_uninstall(
     expected_version_code,
     require_higher_version=True,
     run_adb=adb_result,
+    install=None,
 ):
-    """Installs apk_path over an installed package and fails if uninstalled."""
+    """Installs apk_path over an installed package and fails if uninstalled.
+
+    With [install], that does the installing instead of adb.
+    """
     before_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
     before_vc, before_first_install = parse_package_info(before_dump)
     assert before_vc is not None and before_first_install is not None, (
         f"{package} is not installed before update"
     )
 
-    install_proc = run_adb("install", "-r", apk_path, check=False)
-    combined = f"{install_proc.stdout or ''}\n{install_proc.stderr or ''}".strip()
-    if install_proc.returncode != 0 or "Failure [" in combined:
-        raise RuntimeError(
-            f"in-place update failed for {apk_path} (no uninstall allowed): {combined}"
-        )
+    if install:
+        install()
+    else:
+        install_proc = run_adb("install", "-r", apk_path, check=False)
+        combined = f"{install_proc.stdout or ''}\n{install_proc.stderr or ''}".strip()
+        if install_proc.returncode != 0 or "Failure [" in combined:
+            raise RuntimeError(
+                f"in-place update failed for {apk_path} (no uninstall allowed): {combined}"
+            )
 
     after_dump = run_adb("shell", f"dumpsys package {package}", check=True).stdout
     after_vc, after_first_install = parse_package_info(after_dump)
@@ -1401,6 +1440,7 @@ def update_and_check_history(
     seen_ids=frozenset(),
     expected_version_code,
     require_higher_version,
+    install=None,
 ):
     """Installs new_apk over the installed app and checks that history survives."""
     pre_row = save_direct_video(
@@ -1411,6 +1451,7 @@ def update_and_check_history(
         PACKAGE,
         expected_version_code=expected_version_code,
         require_higher_version=require_higher_version,
+        install=install,
     )
     reopen()
     wait_for("the updated app opens", on_opening_screen)
@@ -1483,6 +1524,339 @@ def check_release_update(server, folder, current_apk, latest_release_meta_path, 
     return True
 
 
+class GitHubStandIn(http.server.BaseHTTPRequestHandler):
+    """Answers as api.github.com and github.com do about one release.
+
+    Sends half of the APK, and the rest once `go_on` is set: the screen can only
+    be read when nothing on it moves.
+    """
+
+    def do_GET(self):
+        server = self.server
+        host = self.headers.get("Host", "")
+        server.asked.append((host, self.path, dict(self.headers)))
+        name = "app-x86_64-release.apk"
+        apk_path = f"/{REPOSITORY}/releases/download/v{server.version}/{name}"
+        if (host, self.path) == ("github.com", apk_path):
+            half = len(server.apk) // 2
+            self._start("application/vnd.android.package-archive", len(server.apk))
+            try:
+                self.wfile.write(server.apk[:half])
+                server.go_on.wait(timeout=120)
+                self.wfile.write(server.apk[half:])
+            except OSError:
+                pass  # The app stopped the download.
+        elif (host, self.path) == (
+            "api.github.com",
+            f"/repos/{REPOSITORY}/releases/latest",
+        ):
+            release = {
+                "tag_name": f"v{server.version}",
+                "assets": [
+                    {
+                        "name": name,
+                        "size": len(server.apk),
+                        "digest": f"sha256:{hashlib.sha256(server.apk).hexdigest()}",
+                        "browser_download_url": f"https://github.com{apk_path}",
+                    }
+                ],
+            }
+            body = json.dumps(release).encode()
+            self._start("application/json; charset=utf-8", len(body))
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def _start(self, content_type, length):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+class GitHubStandInServer(http.server.ThreadingHTTPServer):
+    """Writes down who connects, and why a secure connection was refused.
+
+    Each connection is secured in its own thread: one that stays silent must not
+    keep the others waiting.
+    """
+
+    def __init__(self, context, apk, version):
+        super().__init__(("127.0.0.1", 0), GitHubStandIn)
+        self.context, self.apk, self.version = context, apk, version
+        self.asked, self.connected, self.refused = [], [], []
+        self.go_on = threading.Event()
+
+    def finish_request(self, request, client_address):
+        self.connected.append(client_address)
+        request.settimeout(30)
+        try:
+            secure = self.context.wrap_socket(request, server_side=True)
+        except OSError as error:
+            self.refused.append(repr(error))
+            return
+        with secure:
+            secure.settimeout(None)
+            super().finish_request(secure, client_address)
+
+
+def make_github_certificate(folder):
+    """Makes a certificate for GitHub's names, and the authority that signs it."""
+    config = os.path.join(folder, "github.cnf")
+    with open(config, "w", encoding="utf-8") as handle:
+        handle.write(
+            "[req]\ndistinguished_name=dn\n[dn]\n"
+            "[ca]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
+            "keyUsage=critical,keyCertSign\n"
+            "[site]\nbasicConstraints=critical,CA:FALSE\n"
+            "authorityKeyIdentifier=keyid\nextendedKeyUsage=serverAuth\n"
+            "subjectAltName=DNS:api.github.com,DNS:github.com\n"
+        )
+    authority, site = (os.path.join(folder, name) for name in ("ca.pem", "site.pem"))
+    make = [
+        "openssl", "req", "-x509", "-config", config, "-days", "2", "-nodes",
+        "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+    ]
+    for arguments in (
+        ["-extensions", "ca", "-subj", "/CN=Matinee smoke test",
+         "-keyout", f"{authority}.key", "-out", authority],
+        ["-extensions", "site", "-subj", "/CN=api.github.com",
+         "-CA", authority, "-CAkey", f"{authority}.key",
+         "-keyout", f"{site}.key", "-out", site],
+    ):
+        subprocess.run([*make, *arguments], check=True, capture_output=True)
+    return authority, site
+
+
+def serve_as_github(folder, apk_path, version):
+    """Starts a [GitHubStandIn] here; returns it and its certificate authority."""
+    authority, site = make_github_certificate(folder)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(site, f"{site}.key")
+    with open(apk_path, "rb") as handle:
+        server = GitHubStandInServer(context, handle.read(), version)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, authority
+
+
+# Apps get their view of the file system from zygote, so that is where the
+# certificates are replaced. Android 14 moved them; Dart reads either place.
+TRUST_SCRIPT = """set -e
+real=/apex/com.android.conscrypt/cacerts
+[ -d $real ] || real=/system/etc/security/cacerts
+rm -rf STORE && mkdir STORE
+cp $real/* STORE/
+for name in NAMES; do cp AUTHORITY STORE/$name.0; done
+chown -R root:root STORE && chmod 755 STORE && chmod 644 STORE/*
+chcon -R $(ls -Zd $real | cut -d' ' -f1) STORE
+for place in /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts; do
+  if [ -d $place ]; then
+    nsenter --mount=/proc/$(pidof zygote64)/ns/mnt -- mount -o bind STORE $place
+  fi
+done
+"""
+
+
+def explain_github_stand_in(folder, server, uid, names):
+    """Prints what tells a wrong setup of the stand-in from a wrong app."""
+    print(f"asked of the stand-in for GitHub: {server.asked}", flush=True)
+    print(f"connected to it: {server.connected}, refused: {server.refused}", flush=True)
+    store = "/apex/com.android.conscrypt/cacerts"
+    url = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+    for what, command in (
+        ("rules", "iptables -w -t nat -L OUTPUT -v -n -x"),
+        ("clock", "date -u"),
+        (
+            "certificates the app sees",
+            f"cd /proc/$(pidof {PACKAGE})/root{store} && ls | wc -l && "
+            f"ls -lZ {' '.join(f'{name}.0' for name in names)}",
+        ),
+        (
+            "the same request from the shell as the app's user",
+            "nsenter --mount=/proc/$(pidof zygote64)/ns/mnt -- "
+            f"su {uid} curl -sSv -m 20 --capath {store} {url}",
+        ),
+    ):
+        result = adb_result("shell", f"{command} 2>&1", check=False)
+        print(f"--- {what}\n{result.stdout[-3000:]}", flush=True)
+    print(f"runner clock: {time.strftime('%c', time.gmtime())}", flush=True)
+    print(f"connected by now: {server.connected}, refused: {server.refused}", flush=True)
+    settings = query_rows(folder, "SELECT * FROM settings WHERE name LIKE 'app_update%'")
+    print(f"stored by the app: {settings}", flush=True)
+
+
+@contextlib.contextmanager
+def github_replaced(folder, apk_path, version):
+    """Sends the app's HTTPS requests to a [GitHubStandIn] on this machine.
+
+    The app itself is not changed: it asks for GitHub's own addresses, and the
+    emulator leads its connections here and trusts the certificate.
+    """
+    ensure_root()
+    server, authority = serve_as_github(folder, apk_path, version)
+    store, remote_authority, script = (
+        f"/data/local/tmp/smoke-{name}" for name in ("cacerts", "ca.pem", "trust.sh")
+    )
+    names = [
+        subprocess.run(
+            ["openssl", "x509", "-noout", option, "-in", authority],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        for option in ("-subject_hash_old", "-subject_hash")
+    ]
+    local_script = os.path.join(folder, "trust.sh")
+    with open(local_script, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            TRUST_SCRIPT.replace("STORE", store)
+            .replace("NAMES", " ".join(names))
+            .replace("AUTHORITY", remote_authority)
+        )
+    uid = adb("shell", f"stat -c %u /data/data/{PACKAGE}").strip()
+    rule = (
+        f"OUTPUT -p tcp --dport 443 -m owner --uid-owner {uid} "
+        f"-j DNAT --to-destination 10.0.2.2:{server.server_port}"
+    )
+    try:
+        adb("push", authority, remote_authority)
+        adb("push", local_script, script)
+        adb("shell", f"sh {script}")
+        adb("shell", f"iptables -w -t nat -I {rule}")
+        yield server
+    except BaseException:
+        explain_github_stand_in(folder, server, uid, names)
+        raise
+    finally:
+        server.go_on.set()
+        server.shutdown()
+        adb("shell", f"iptables -w -t nat -D {rule}", check=False)
+        for place in (
+            "/system/etc/security/cacerts",
+            "/apex/com.android.conscrypt/cacerts",
+        ):
+            adb(
+                "shell",
+                "nsenter --mount=/proc/$(pidof zygote64)/ns/mnt -- "
+                f"umount {place}",
+                check=False,
+            )
+
+
+def button(text):
+    """Returns the button called exactly [text]; Android may write it twice."""
+    return next(
+        (
+            n
+            for n in nodes()
+            if re.fullmatch(rf"(?i){re.escape(text)}( {re.escape(text)})?", n[0])
+            and n[1][0] < n[1][2]
+        ),
+        None,
+    )
+
+
+def update_itself(folder, update_apk, current_info, update_info):
+    """Has the app find update_apk, download it, and install it over itself."""
+    version = update_info.version_name
+    assert [int(n) for n in version.split(".")] > [
+        int(n) for n in current_info.version_name.split(".")
+    ], f"{version} is not newer than {current_info.version_name}"
+
+    with github_replaced(folder, update_apk, version) as github:
+        print(
+            "in place of GitHub: a local HTTPS server that answers for "
+            f"api.github.com and github.com with release v{version}, whose APK is "
+            f"{os.path.basename(update_apk)}",
+            flush=True,
+        )
+        adb("shell", f"am force-stop {PACKAGE}")
+        forget_update_check(folder)
+        reopen()
+        wait_for(
+            "the app finds the newer version by itself",
+            lambda: on_screen(f"Matinee {version} is ready"),
+        )
+        _, _, headers = github.asked[0]
+        told = {name.lower() for name in headers}
+        assert told <= {"host", "user-agent", "accept", "accept-encoding", "content-length"}, (
+            f"the check tells more than it has to: {headers}"
+        )
+
+        tap(wait_for("Download is offered", lambda: button("Download")))
+        wait_for(
+            "Download shows the progress",
+            lambda: next(
+                (
+                    n
+                    for n in nodes()
+                    if re.search(rf"Downloading {re.escape(version)}, \d+%", n[0])
+                ),
+                None,
+            ),
+        )
+        github.go_on.set()
+        wait_for("Install is offered", lambda: button("Install"))
+        assert list_dir(FILES_UPDATES) == [f"{FILES_UPDATES}/matinee-{version}.apk"], (
+            f"unexpected files of the update: {list_dir(FILES_UPDATES)}"
+        )
+        in_downloads = adb("shell", f"find {ROOT_DOWNLOADS} -name '*.apk*'")
+        assert not in_downloads.strip(), f"APK in Download: {in_downloads}"
+
+        def ask_to_install():
+            tap(wait_for("Install can be tapped", lambda: button("Install")))
+            wait_for(
+                "Android wants permission for installs from Matinee",
+                lambda: "com.android.settings" in focused_app(),
+                timeout=30,
+            )
+
+        ask_to_install()
+        adb("shell", "input keyevent KEYCODE_BACK")
+        wait_for(
+            "without the permission Install stays",
+            lambda: PACKAGE in focused_app() and button("Install"),
+        )
+
+        ask_to_install()
+        tap(
+            wait_for(
+                "the permission can be given",
+                lambda: on_screen("Allow from this source"),
+            )
+        )
+        wait_for(
+            "the permission is given",
+            lambda: "REQUEST_INSTALL_PACKAGES: allow"
+            in adb("shell", f"appops get {PACKAGE} REQUEST_INSTALL_PACKAGES"),
+            timeout=20,
+        )
+        alive = adb("shell", f"pidof {PACKAGE}", check=False).strip()
+        print(f"Android {'kept' if alive else 'closed'} the app meanwhile", flush=True)
+        adb("shell", "input keyevent KEYCODE_BACK")
+
+        def installer_is_open():
+            front = focused_app()
+            if "packageinstaller" in front:
+                return True
+            # An app that Android closed has to be asked again.
+            if PACKAGE not in front:
+                reopen()
+            elif install := button("Install"):
+                tap(install)
+            return False
+
+        wait_for("Android's installer opens", installer_is_open)
+        tap(wait_for("the installer offers to update", lambda: button("Update")))
+        wait_for(
+            "the newer version is installed",
+            lambda: parse_package_info(adb("shell", f"dumpsys package {PACKAGE}"))[0]
+            == update_info.version_code,
+            timeout=120,
+        )
+
+
 def check_update_install(
     server,
     folder,
@@ -1491,7 +1865,7 @@ def check_update_install(
     expected,
     kept_thumb=None,
 ):
-    """Downloads a video, installs update_apk in-place, and verifies data survives."""
+    """Lets the app update itself to update_apk, and verifies data survives."""
     current_info = inspect_apk_info(current_apk)
     update_info = inspect_apk_info(update_apk)
     validate_update_pair(current_info, update_info)
@@ -1509,6 +1883,10 @@ def check_update_install(
         seen_ids={row["id"] for row in saved_rows(folder)},
         expected_version_code=update_info.version_code,
         require_higher_version=True,
+        install=lambda: update_itself(folder, update_apk, current_info, update_info),
+    )
+    assert not list_dir(FILES_UPDATES), (
+        f"the installed APK is still there: {list_dir(FILES_UPDATES)}"
     )
 
     if kept_thumb:
@@ -1517,7 +1895,7 @@ def check_update_install(
         ).strip() == "yes", f"thumbnail missing after update: {kept_thumb}"
 
     print(
-        f"ok: updated in-place from versionCode {before_vc} to {after_vc} "
+        f"ok: the app updated itself from versionCode {before_vc} to {after_vc} "
         "without uninstall; history row and file survived",
         flush=True,
     )
