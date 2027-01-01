@@ -436,4 +436,248 @@ void main() {
       },
     );
   });
+
+  group('PageVideos — video on screen', () {
+    const String first = 'https://cdn.example.com/1.mp4';
+    const String second = 'https://cdn.example.com/2.mp4';
+    const String third = 'https://cdn.example.com/3.mp4';
+
+    PageVideos withThree() {
+      final PageVideos videos = PageVideos();
+      for (final String url in <String>[first, second, third]) {
+        videos.recordUrl(url);
+        videos.onDetected(_req(url));
+      }
+      return videos;
+    }
+
+    test('suggests only the one video on screen while keeping all offered', () {
+      final PageVideos videos = withThree();
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[second],
+            visibleArea: 40000,
+            visibleFraction: 0.8,
+          ),
+        ]),
+        isTrue,
+      );
+      expect(videos.onScreen?.url, second);
+      expect(videos.suggested.map((DownloadRequest r) => r.url), <String>[
+        second,
+      ]);
+      expect(videos.offered.length, 3);
+      expect(videos.count, 3);
+    });
+
+    test('prefers the largest playing video over paused ones', () {
+      final PageVideos videos = withThree();
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 100000,
+          visibleFraction: 1.0,
+        ),
+        const PagePlayer(
+          urls: <String>[second],
+          visibleArea: 1000,
+          visibleFraction: 0.2,
+          isPlaying: true,
+        ),
+      ]);
+      expect(videos.onScreen?.url, second);
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[second],
+          visibleArea: 1000,
+          visibleFraction: 0.2,
+          isPlaying: true,
+        ),
+        const PagePlayer(
+          urls: <String>[third],
+          visibleArea: 2000,
+          visibleFraction: 0.2,
+          isPlaying: true,
+        ),
+      ]);
+      expect(videos.onScreen?.url, third);
+    });
+
+    test('requires half visibility when no video is playing', () {
+      final PageVideos videos = withThree();
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[first],
+            visibleArea: 90000,
+            visibleFraction: 0.49,
+          ),
+        ]),
+        isFalse,
+      );
+      expect(videos.onScreen, isNull);
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[second],
+            visibleArea: 10000,
+            visibleFraction: 0.5,
+          ),
+        ]),
+        isTrue,
+      );
+      expect(videos.onScreen?.url, second);
+    });
+
+    test('keeps the last video between two videos and ignores preloads', () {
+      final PageVideos videos = withThree();
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 50000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      expect(videos.updatePlayers(const <PagePlayer>[]), isFalse);
+      expect(videos.onScreen?.url, first);
+
+      videos.recordUrl('https://cdn.example.com/4.mp4');
+      videos.onDetected(_req('https://cdn.example.com/4.mp4'));
+      expect(videos.onScreen?.url, first);
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[second],
+            visibleArea: 50000,
+            visibleFraction: 1.0,
+          ),
+        ]),
+        isTrue,
+      );
+      expect(videos.onScreen?.url, second);
+    });
+
+    test('falls back to all videos for a larger blob or unknown player', () {
+      final PageVideos videos = withThree();
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 10000,
+          visibleFraction: 1.0,
+        ),
+        const PagePlayer(
+          urls: <String>['blob:https://example.com/123'],
+          visibleArea: 50000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      expect(videos.onScreen, isNull);
+      expect(videos.suggested.length, 3);
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 10000,
+          visibleFraction: 1.0,
+        ),
+        const PagePlayer(
+          urls: <String>[],
+          visibleArea: 50000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      expect(videos.onScreen, isNull);
+      expect(videos.suggested.length, 3);
+    });
+
+    test('offers a player once its URL is detected later', () {
+      final PageVideos videos = PageVideos();
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[first],
+            visibleArea: 50000,
+            visibleFraction: 1.0,
+          ),
+        ]),
+        isFalse,
+      );
+      expect(videos.onScreen, isNull);
+
+      videos.recordUrl(first);
+      videos.onDetected(_req(first));
+      expect(videos.onScreen?.url, first);
+      expect(videos.suggested.map((DownloadRequest r) => r.url), <String>[
+        first,
+      ]);
+    });
+
+    test('matches a player URL with a time fragment', () {
+      final PageVideos videos = withThree();
+
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>['$second#t=5'],
+            visibleArea: 50000,
+            visibleFraction: 1.0,
+          ),
+        ]),
+        isTrue,
+      );
+      expect(videos.onScreen?.url, second);
+    });
+
+    test('clears on new page or link and ignores updates while awaiting', () {
+      final PageVideos videos = withThree();
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 50000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      videos.onPageStarted();
+      expect(videos.onScreen, isNull);
+
+      videos.recordUrl(second);
+      videos.onDetected(_req(second));
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[second],
+          visibleArea: 50000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      expect(videos.onScreen?.url, second);
+
+      videos.beginLink();
+      expect(videos.onScreen, isNull);
+
+      videos.awaitPage();
+      videos.recordUrl(third, isMainFrame: true);
+      expect(
+        videos.updatePlayers(<PagePlayer>[
+          const PagePlayer(
+            urls: <String>[third],
+            visibleArea: 50000,
+            visibleFraction: 1.0,
+          ),
+        ]),
+        isFalse,
+      );
+      expect(videos.onScreen, isNull);
+    });
+  });
 }
