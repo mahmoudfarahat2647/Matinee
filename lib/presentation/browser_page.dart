@@ -136,6 +136,9 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   final BrowserTabController _browserCtrl = BrowserTabController();
   final PageVideos _pageVideos = PageVideos();
 
+  /// Address of the video on screen whose details were asked for last.
+  String? _askedOnScreenUrl;
+
   late final DownloadController _downloads;
   late final LinkCardsController _linkCards;
   late final AppUpdateController _appUpdate;
@@ -246,7 +249,10 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     if (!mounted) return;
     final PageVideoUpdate update = _pageVideos.onDetected(req);
     if (update.candidateOffered) _cancelPasteScanTimeout();
-    if (update.changed) setState(() {});
+    if (update.changed) {
+      setState(() {});
+      _askAboutVideoOnScreen();
+    }
     final String? webPageUrl = update.openAsWebPageUrl;
     if (webPageUrl != null) _openPage(webPageUrl);
   }
@@ -278,7 +284,33 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     if (!_pageVideos.reofferIfKnown(url)) return;
     _cancelPasteScanTimeout();
     // Pages report the same video again and again.
-    if (_pageVideos.count != offered) setState(() {});
+    if (_pageVideos.count != offered) {
+      setState(() {});
+      _askAboutVideoOnScreen();
+    }
+  }
+
+  void _onPlayersChecked(List<PagePlayer> players) {
+    if (!_pageVideos.updatePlayers(players)) return;
+    setState(() {});
+    _askAboutVideoOnScreen();
+  }
+
+  /// Asks the server about the video on screen, once it is another one.
+  void _askAboutVideoOnScreen() {
+    final DownloadRequest? video = _pageVideos.onScreen;
+    if (video == null || video.url == _askedOnScreenUrl) return;
+    _askedOnScreenUrl = video.url;
+    _askAbout(<DownloadRequest>[video]);
+  }
+
+  /// Asks the server for the size of [videos], which are shown now.
+  ///
+  /// The detector leaves out those it asked about before.
+  void _askAbout(List<DownloadRequest> videos) {
+    for (final DownloadRequest video in videos) {
+      widget.detector.handleUrl(video.url, source: 'shown');
+    }
   }
 
   void _onSharedUrlReceived(String url) {
@@ -915,7 +947,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     final bool offersLinkOnVideos = _tabIndex == 0 && _pageVideos.hasOpenedLink;
     final Widget downloadFab = AnimatedDownloadFab(
       visible: _pageVideos.isNotEmpty && (_tabIndex == 1 || offersLinkOnVideos),
-      count: _pageVideos.count,
+      count: _tabIndex == 1 ? _pageVideos.suggested.length : _pageVideos.count,
       onPressed: _showCandidates,
     );
     final Widget downloadBar = DownloadBar(controller: _downloads);
@@ -958,6 +990,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                         onPageStarted: () =>
                             setState(_pageVideos.onPageStarted),
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
+                        onPlayersChecked: _onPlayersChecked,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
                         recentSites: widget.recentSites,

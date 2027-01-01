@@ -7,6 +7,7 @@ import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_start_page.dart';
+import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -51,6 +52,41 @@ const String kNoHiddenPlayJs = '''
     if (document.hidden) event.target.pause();
   }, true);
 })();
+''';
+
+/// JavaScript that lists the players on screen, for [PagePlayer].
+///
+/// Runs about once a second, so it only looks at players. Returns a JSON array
+/// of `{urls, playing, area, fraction}`. A frame with a player is listed without
+/// addresses, because nothing tells which video it shows.
+const String kPagePlayersJs = r'''
+(function(){try{
+var w=window.innerWidth,h=window.innerHeight,out=[];
+function add(el,urlsOf,playing){
+  var r=el.getBoundingClientRect();
+  var vw=Math.min(r.right,w)-Math.max(r.left,0);
+  var vh=Math.min(r.bottom,h)-Math.max(r.top,0);
+  if(!(vw>0&&vh>0))return;
+  if(getComputedStyle(el).visibility==='hidden')return;
+  out.push({urls:urlsOf(el),playing:playing,area:vw*vh,fraction:vw*vh/(r.width*r.height)});
+}
+function videoUrls(v){
+  if(v.currentSrc||v.src)return [v.currentSrc||v.src];
+  var ss=v.querySelectorAll('source'),urls=[];
+  for(var i=0;i<ss.length;i++){if(ss[i].src)urls.push(ss[i].src);}
+  return urls;
+}
+function noUrls(){return [];}
+function hasPlayer(f){
+  try{var d=f.contentDocument;if(d)return !!d.querySelector('video');}catch(e){}
+  return !!f.allowFullscreen||/fullscreen|autoplay|encrypted-media|picture-in-picture/.test(f.getAttribute('allow')||'');
+}
+var vs=document.querySelectorAll('video');
+for(var i=0;i<vs.length;i++)add(vs[i],videoUrls,!vs[i].paused&&!vs[i].ended);
+var fs=document.querySelectorAll('iframe');
+for(var j=0;j<fs.length;j++){if(hasPlayer(fs[j]))add(fs[j],noUrls,false);}
+return JSON.stringify(out);
+}catch(e){return '[]';}})();
 ''';
 
 /// Callback used by [BrowserTab] to report URLs seen in the active page.
@@ -136,6 +172,16 @@ class BrowserTabController {
     unawaited(_state?._resumeWebView());
   }
 
+  /// Looks again at which players are on screen.
+  ///
+  /// Gives up waiting for a busy page after a moment.
+  Future<void> checkPlayers() async {
+    await _state?._checkPlayers().timeout(
+      const Duration(milliseconds: 400),
+      onTimeout: () {},
+    );
+  }
+
   /// Navigates back in the WebView history when possible.
   ///
   /// Returns true when the browser moved to a previous page, false otherwise.
@@ -164,6 +210,7 @@ class BrowserTab extends StatefulWidget {
     required this.onAddressSubmitted,
     required this.onPageStarted,
     required this.onFragmentNavigation,
+    required this.onPlayersChecked,
     this.onPageUrlChanged,
     this.noticeBanner,
     this.recentSites,
@@ -189,6 +236,9 @@ class BrowserTab extends StatefulWidget {
 
   /// Called when visited history updates with a fragment (`#part`) URL.
   final VoidCallback onFragmentNavigation;
+
+  /// Called about once a second with the players the page shows.
+  final ValueChanged<List<PagePlayer>> onPlayersChecked;
 
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
@@ -237,6 +287,13 @@ class _BrowserTabState extends State<BrowserTab> {
   String? _pageError;
 
   Timer? _scanTimer;
+
+  /// Runs [_checkPlayers] while the page can be seen.
+  Timer? _playersTimer;
+
+  /// Counts pages, so that an answer of an earlier one is not used.
+  int _pageGeneration = 0;
+
   bool _canGoBack = false;
   bool _canGoForward = false;
 
@@ -264,6 +321,8 @@ class _BrowserTabState extends State<BrowserTab> {
     widget.controller._detach(this);
     _scanTimer?.cancel();
     _scanTimer = null;
+    _playersTimer?.cancel();
+    _playersTimer = null;
     _urlCtrl.dispose();
     super.dispose();
   }
@@ -432,6 +491,7 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Handles a new page at [url] replacing the previous one.
   void _onPageStarted(String? url) {
     if (!mounted) return;
+    _pageGeneration++;
     widget.onPageStarted();
     _followedFallbacks.clear();
     if (url != null && VideoUrlMatcher.isPageUrl(url)) _hideStartPage();
@@ -463,6 +523,43 @@ class _BrowserTabState extends State<BrowserTab> {
     _scanTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(_runDomScan());
     });
+  }
+
+  void _startPlayersTimer() {
+    _playersTimer?.cancel();
+    _playersTimer = Timer.periodic(const Duration(milliseconds: 800), (_) {
+      final AppLifecycleState? app = WidgetsBinding.instance.lifecycleState;
+      final bool isAppVisible =
+          app == null ||
+          app == AppLifecycleState.resumed ||
+          app == AppLifecycleState.inactive;
+      if (isAppVisible && !widget.controller._isPaused) {
+        unawaited(_checkPlayers());
+      }
+    });
+  }
+
+  /// Reports the players on screen, unless the page is replaced meanwhile.
+  Future<void> _checkPlayers() async {
+    final InAppWebViewController? ctrl = _webCtrl;
+    if (ctrl == null || _showingStartPage) return;
+    final int generation = _pageGeneration;
+    try {
+      final List<dynamic>? items = _parseJsonList(
+        await ctrl.evaluateJavascript(source: kPagePlayersJs),
+      );
+      if (items == null || !mounted || generation != _pageGeneration) return;
+      widget.onPlayersChecked(<PagePlayer>[
+        for (final dynamic item in items)
+          if (item is Map<dynamic, dynamic>)
+            PagePlayer(
+              urls: (item['urls'] as List<dynamic>).cast<String>(),
+              visibleArea: (item['area'] as num).toDouble(),
+              visibleFraction: (item['fraction'] as num).toDouble(),
+              isPlaying: item['playing'] == true,
+            ),
+      ]);
+    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
@@ -611,6 +708,7 @@ class _BrowserTabState extends State<BrowserTab> {
                 ),
                 onWebViewCreated: (controller) {
                   _webCtrl = controller;
+                  _startPlayersTimer();
                   try {
                     controller.addJavaScriptHandler(
                       handlerName: 'videoHit',
