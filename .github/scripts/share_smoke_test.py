@@ -2393,7 +2393,11 @@ def check_share_delete_and_missing(folder, first_row, renamed_row):
 
 def focused_app():
     """Returns Android's description of the app in front."""
-    return adb("shell", "dumpsys window | grep mFocusedApp", check=False)
+    return adb(
+        "shell",
+        "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+        check=False,
+    )
 
 
 def browser_page_says(script):
@@ -2493,7 +2497,17 @@ def check_settings(folder):
         timeout=20,
     )
     adb("shell", "input keyevent KEYCODE_BACK")
-    wait_for("Matinee is back in front", lambda: PACKAGE in focused_app(), timeout=20)
+    last_focus = ""
+
+    def matinee_in_front():
+        nonlocal last_focus
+        last_focus = focused_app()
+        return PACKAGE in last_focus
+
+    try:
+        wait_for("Matinee is back in front", matinee_in_front, timeout=20)
+    except AssertionError as error:
+        raise AssertionError(f"{error}\nfocused_app: {last_focus!r}") from error
 
     tap_clear_of("Browser data")
     wait_for("clearing asks first", lambda: on_screen("Clear browser data?"))
