@@ -174,16 +174,31 @@ class PageVideos {
 
   /// The playing player with the largest visible area; when none plays, the
   /// largest of those at least half visible.
+  ///
+  /// When an unknown player (such as a cross-origin frame, whose play state is
+  /// unknown) is at least half visible and larger than the chosen player, it
+  /// wins instead so a smaller preview never hides it.
   static PagePlayer? _frontPlayer(List<PagePlayer> players) {
     PagePlayer? front;
+    PagePlayer? largestUnknown;
     for (final PagePlayer player in players) {
       if (!player.isPlaying && player.visibleFraction < 0.5) continue;
+      if (player.urls.isEmpty &&
+          (largestUnknown == null ||
+              player.visibleArea > largestUnknown.visibleArea)) {
+        largestUnknown = player;
+      }
       if (front == null ||
           (player.isPlaying && !front.isPlaying) ||
           (player.isPlaying == front.isPlaying &&
               player.visibleArea > front.visibleArea)) {
         front = player;
       }
+    }
+    if (front != null &&
+        largestUnknown != null &&
+        largestUnknown.visibleArea > front.visibleArea) {
+      return largestUnknown;
     }
     return front;
   }

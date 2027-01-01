@@ -795,7 +795,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         builder: (BuildContext sheetContext) => VideoPickerSheet(
-          onScreen: fromOpenedLink ? null : _pageVideos.onScreen,
+          videoOnScreen: fromOpenedLink ? null : _pageVideos.onScreen,
           allVideos: () => _pageVideos.offered,
           latest: _pageVideos.latest,
           changes: _videosRevision,

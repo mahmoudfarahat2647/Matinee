@@ -1,13 +1,15 @@
-import 'package:downloader/domain/download_request.dart';
-import 'package:downloader/presentation/widgets/video_picker_tile.dart';
 import 'package:flutter/material.dart';
+
+import 'package:downloader/domain/download_request.dart';
+
+import 'video_picker_tile.dart';
 
 /// Bottom sheet that offers the video on screen first, and all on request.
 class VideoPickerSheet extends StatefulWidget {
   /// Creates the sheet.
   const VideoPickerSheet({
     super.key,
-    required this.onScreen,
+    required this.videoOnScreen,
     required this.allVideos,
     required this.latest,
     required this.changes,
@@ -16,7 +18,7 @@ class VideoPickerSheet extends StatefulWidget {
   });
 
   /// The one video to start with, or null to list all at once.
-  final DownloadRequest? onScreen;
+  final DownloadRequest? videoOnScreen;
 
   /// Returns every video of the page.
   final List<DownloadRequest> Function() allVideos;
@@ -44,7 +46,7 @@ class _VideoPickerSheetState extends State<VideoPickerSheet> {
   @override
   void initState() {
     super.initState();
-    final DownloadRequest? onScreen = widget.onScreen;
+    final DownloadRequest? onScreen = widget.videoOnScreen;
     _showsAll = onScreen == null;
     _videos = onScreen == null
         ? widget.allVideos()

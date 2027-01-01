@@ -79,7 +79,7 @@ function videoUrls(v){
 function noUrls(){return [];}
 function hasPlayer(f){
   try{var d=f.contentDocument;if(d)return !!d.querySelector('video');}catch(e){}
-  return !!f.allowFullscreen||/fullscreen|autoplay|encrypted-media|picture-in-picture/.test(f.getAttribute('allow')||'');
+  return !!f.allowFullscreen||/fullscreen|autoplay/.test(f.getAttribute('allow')||'');
 }
 var vs=document.querySelectorAll('video');
 for(var i=0;i<vs.length;i++)add(vs[i],videoUrls,!vs[i].paused&&!vs[i].ended);

@@ -599,6 +599,59 @@ void main() {
       expect(videos.suggested.length, 3);
     });
 
+    test('falls back to all videos when a small playing preview sits next to '
+        'a large embedded iframe', () {
+      final PageVideos videos = withThree();
+
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 10000,
+          visibleFraction: 1.0,
+          isPlaying: true,
+        ),
+        const PagePlayer(
+          urls: <String>[],
+          visibleArea: 100000,
+          visibleFraction: 0.8,
+        ),
+      ]);
+      expect(videos.onScreen, isNull);
+      expect(videos.suggested.length, 3);
+
+      // A barely visible iframe does not override a playing video.
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[first],
+          visibleArea: 10000,
+          visibleFraction: 1.0,
+          isPlaying: true,
+        ),
+        const PagePlayer(
+          urls: <String>[],
+          visibleArea: 100000,
+          visibleFraction: 0.2,
+        ),
+      ]);
+      expect(videos.onScreen?.url, first);
+
+      // A larger playing video still beats a smaller iframe.
+      videos.updatePlayers(<PagePlayer>[
+        const PagePlayer(
+          urls: <String>[second],
+          visibleArea: 100000,
+          visibleFraction: 1.0,
+          isPlaying: true,
+        ),
+        const PagePlayer(
+          urls: <String>[],
+          visibleArea: 10000,
+          visibleFraction: 1.0,
+        ),
+      ]);
+      expect(videos.onScreen?.url, second);
+    });
+
     test('offers a player once its URL is detected later', () {
       final PageVideos videos = PageVideos();
 
