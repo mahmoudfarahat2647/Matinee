@@ -37,7 +37,7 @@ import 'package:downloader/presentation/widgets/link_input_bar.dart';
 import 'package:downloader/presentation/widgets/link_notice_banner.dart';
 import 'package:downloader/presentation/widgets/matinee_top_bar.dart';
 import 'package:downloader/presentation/widgets/quality_screen.dart';
-import 'package:downloader/presentation/widgets/video_picker_tile.dart';
+import 'package:downloader/presentation/widgets/video_picker_sheet.dart';
 import 'package:flutter/material.dart';
 
 export 'package:downloader/domain/browser_user_agent.dart';
@@ -136,8 +136,14 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   final BrowserTabController _browserCtrl = BrowserTabController();
   final PageVideos _pageVideos = PageVideos();
 
+  /// Changes whenever [_pageVideos] learns something, for the open list.
+  final ValueNotifier<int> _videosRevision = ValueNotifier<int>(0);
+
   /// Address of the video on screen whose details were asked for last.
   String? _askedOnScreenUrl;
+
+  /// Whether a tap on the videos button is being answered.
+  bool _openingVideos = false;
 
   late final DownloadController _downloads;
   late final LinkCardsController _linkCards;
@@ -238,6 +244,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     _linkCards.dispose();
     _downloads.dispose();
     _appUpdate.dispose();
+    _videosRevision.dispose();
     super.dispose();
   }
 
@@ -251,6 +258,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     if (update.candidateOffered) _cancelPasteScanTimeout();
     if (update.changed) {
       setState(() {});
+      _videosRevision.value++;
       _askAboutVideoOnScreen();
     }
     final String? webPageUrl = update.openAsWebPageUrl;
@@ -758,6 +766,21 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   // Video picker bottom-sheet
   // ---------------------------------------------------------------------------
 
+  Future<void> _onVideosPressed() async {
+    if (_openingVideos) return;
+    // On Videos the button stands for the link that was handed to the app, not
+    // for what the page in Browser shows.
+    final int tab = _tabIndex;
+    if (tab == 1) {
+      final int generation = _linkGeneration;
+      _openingVideos = true;
+      await _browserCtrl.checkPlayers();
+      _openingVideos = false;
+      if (!mounted || generation != _linkGeneration || _tabIndex != tab) return;
+    }
+    _showCandidates();
+  }
+
   void _showCandidates() {
     if (_pageVideos.isEmpty) return;
     // On Videos the list holds the link that was handed to the app, so it is
@@ -771,131 +794,35 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
-        builder: (BuildContext sheetContext) {
-          return SafeArea(
-            child: DraggableScrollableSheet(
-              initialChildSize: 0.5,
-              minChildSize: 0.3,
-              maxChildSize: 0.9,
-              expand: false,
-              builder: (BuildContext ctx, ScrollController scrollCtrl) {
-                // Take a snapshot of candidates at sheet-open time, then
-                // partition into immediately downloadable vs still resolving
-                // (opaque blob URLs / placeholders awaiting resolution).
-                final List<DownloadRequest> candidates = _pageVideos.offered;
-                final List<DownloadRequest> downloadable = candidates
-                    .where(
-                      (DownloadRequest req) =>
-                          !req.needsResolve && req.kind != VideoKind.blob,
-                    )
-                    .toList();
-                final List<DownloadRequest> resolving = candidates
-                    .where(
-                      (DownloadRequest req) =>
-                          req.needsResolve || req.kind == VideoKind.blob,
-                    )
-                    .toList();
-                // Actionable items first, resolving placeholders last.
-                final List<DownloadRequest> ordered = <DownloadRequest>[
-                  ...downloadable,
-                  ...resolving,
-                ];
-                final bool allResolving =
-                    candidates.isNotEmpty && downloadable.isEmpty;
-                final String headerText = allResolving
-                    ? 'Looking for video…'
-                    : 'Videos found (${candidates.length})';
-
-                return Column(
-                  children: <Widget>[
-                    // Handle bar
-                    Padding(
-                      padding: const EdgeInsets.only(top: 10, bottom: 4),
-                      child: Container(
-                        width: 36,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Theme.of(sheetContext)
-                              .colorScheme
-                              .outlineVariant,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ),
-                    // Header row
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
-                      child: Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              headerText,
-                              style: Theme.of(sheetContext)
-                                  .textTheme
-                                  .titleSmall,
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.close),
-                            onPressed: () => Navigator.of(sheetContext).pop(),
-                          ),
-                        ],
-                      ),
-                    ),
-                    // Candidate list
-                    Expanded(
-                      child: ListView.builder(
-                        controller: scrollCtrl,
-                        padding: const EdgeInsets.only(bottom: 16),
-                        itemCount: ordered.length,
-                        itemBuilder: (BuildContext _, int index) {
-                          final DownloadRequest req = ordered[index];
-                          final bool isResolving = req.needsResolve ||
-                              req.kind == VideoKind.blob;
-                          if (isResolving) {
-                            return VideoPickerTile(
-                              request: req,
-                              onDownload: () {},
-                              enabled: false,
-                              subtitleOverride: 'Resolving stream…',
-                            );
-                          }
-                          return VideoPickerTile(
-                            request: req,
-                            onDownload: () {
-                              Navigator.of(sheetContext).pop();
-                              void download() => unawaited(
-                                _downloads.startDownload(
-                                  req,
-                                  pageUrl: _pageVideos.pageUrlFor(req.url),
-                                ),
-                              );
-                              if (!fromOpenedLink) {
-                                download();
-                                return;
-                              }
-                              unawaited(
-                                _downloadUnlessExisting(
-                                  generation: generation,
-                                  videoKey: VideoUrlMatcher.normalizeForDedup(
-                                    req.url,
-                                  ),
-                                  option: null,
-                                  title: req.title ?? req.suggestedFileName,
-                                  download: download,
-                                ),
-                              );
-                            },
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          );
-        },
+        builder: (BuildContext sheetContext) => VideoPickerSheet(
+          onScreen: fromOpenedLink ? null : _pageVideos.onScreen,
+          allVideos: () => _pageVideos.offered,
+          latest: _pageVideos.latest,
+          changes: _videosRevision,
+          onShown: _askAbout,
+          onDownload: (DownloadRequest req) {
+            Navigator.of(sheetContext).pop();
+            void download() => unawaited(
+              _downloads.startDownload(
+                req,
+                pageUrl: _pageVideos.pageUrlFor(req.url),
+              ),
+            );
+            if (!fromOpenedLink) {
+              download();
+              return;
+            }
+            unawaited(
+              _downloadUnlessExisting(
+                generation: generation,
+                videoKey: VideoUrlMatcher.normalizeForDedup(req.url),
+                option: null,
+                title: req.title ?? req.suggestedFileName,
+                download: download,
+              ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -948,7 +875,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     final Widget downloadFab = AnimatedDownloadFab(
       visible: _pageVideos.isNotEmpty && (_tabIndex == 1 || offersLinkOnVideos),
       count: _tabIndex == 1 ? _pageVideos.suggested.length : _pageVideos.count,
-      onPressed: _showCandidates,
+      onPressed: () => unawaited(_onVideosPressed()),
     );
     final Widget downloadBar = DownloadBar(controller: _downloads);
     return PopScope(
