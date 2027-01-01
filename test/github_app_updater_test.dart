@@ -161,6 +161,12 @@ void main() {
       expect(info.downloadUrl, equals('https://example.com/arm64.apk'));
       expect(info.sizeBytes, equals(apkBytes.length));
       expect(info.sha256, equals(validSha));
+      expect(
+        adapter.requests.single.uri.toString(),
+        equals(
+          'https://api.github.com/repos/mahmoudfarahat2647/Matinee/releases/latest',
+        ),
+      );
       expect(adapter.requests.single.queryParameters, isEmpty);
       expect(adapter.requests.single.headers.containsKey('cookie'), isFalse);
       expect(

@@ -1,6 +1,6 @@
 # تصميم: Matinee، الشكل الجديد والمميزات
 
-الحالة: **صاحب المشروع وافق يوم 2026-12-29** على [التعديلات](#التعديلات-الموافق-عليها) كلها، وعلى [النقط اللي اتضافت وقت الكتابة](#نقط-اتضافت-وقت-الكتابة). وباقي القرارات وافق عليها قبلها في [خريطة التخطيط](https://github.com/mahmoudfarahat2647/downloader/issues/5).
+الحالة: **صاحب المشروع وافق يوم 2026-12-29** على [التعديلات](#التعديلات-الموافق-عليها) كلها، وعلى [النقط اللي اتضافت وقت الكتابة](#نقط-اتضافت-وقت-الكتابة). وباقي القرارات وافق عليها قبلها في [خريطة التخطيط](https://github.com/mahmoudfarahat2647/Matinee/issues/5).
 
 ## المشكلة والهدف
 
@@ -562,6 +562,6 @@
 
 ## المصادر
 
-- القرارات: [الخريطة](https://github.com/mahmoudfarahat2647/downloader/issues/5)، وكل تذكرة فيها قرارها كامل.
+- القرارات: [الخريطة](https://github.com/mahmoudfarahat2647/Matinee/issues/5)، وكل تذكرة فيها قرارها كامل.
 - البحث: [app-structure.md](../../research/app-structure.md)، [parallel-downloads.md](../../research/parallel-downloads.md)، [saved-files.md](../../research/saved-files.md)، [video-player.md](../../research/video-player.md)، [site-sign-in.md](../../research/site-sign-in.md).
 - صلاحية التسطيب: [كود أندرويد](https://github.com/aosp-mirror/platform_frameworks_base/blob/android-16.0.0_r1/packages/PackageInstaller/src/com/android/packageinstaller/InstallStart.java#L144-L155) بيرفض أي تطبيق ما كتبش `REQUEST_INSTALL_PACKAGES`.

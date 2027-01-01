@@ -20,7 +20,7 @@
 - UI copy is English, exactly as quoted here. Cookies and headers are never logged.
 - `InAppWebViewSettings`, `pubspec.yaml` `version` and `dependency_overrides` stay unchanged.
 - Every task ends with `flutter analyze` clean and `flutter test` all passing.
-- Android code only compiles in GitHub Actions (`dl.google.com` is blocked in the cloud session). A task with Kotlin is done when the `Android` workflow is green on the pushed branch: `gh api "repos/mahmoudfarahat2647/downloader/actions/runs?branch=<branch>&per_page=1"`.
+- Android code only compiles in GitHub Actions (`dl.google.com` is blocked in the cloud session). A task with Kotlin is done when the `Android` workflow is green on the pushed branch: `gh api "repos/mahmoudfarahat2647/Matinee/actions/runs?branch=<branch>&per_page=1"`.
 - Local Flutter: unpack `https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.47.7-stable.tar.xz` outside the repo.
 - Never merge the pull request.
 

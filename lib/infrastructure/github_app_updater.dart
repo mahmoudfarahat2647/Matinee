@@ -132,7 +132,7 @@ class GitHubAppUpdater implements IAppUpdater {
 
   /// Official GitHub releases endpoint for Matinee.
   static const String defaultLatestReleaseUrl =
-      'https://api.github.com/repos/mahmoudfarahat2647/downloader/releases/latest';
+      'https://api.github.com/repos/mahmoudfarahat2647/Matinee/releases/latest';
 
   /// Subdirectory under app files directory storing verified update APKs.
   static const String updatesDirName = 'app_updates';
