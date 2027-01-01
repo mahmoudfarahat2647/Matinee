@@ -22,6 +22,31 @@ class PageVideoUpdate {
   final String? openAsWebPageUrl;
 }
 
+/// A video player the page shows, at least in part.
+class PagePlayer {
+  /// Creates a player.
+  const PagePlayer({
+    required this.urls,
+    required this.visibleArea,
+    required this.visibleFraction,
+    this.isPlaying = false,
+  });
+
+  /// Addresses of its video, best first.
+  ///
+  /// Empty when unknown, as for a player in a frame of another site.
+  final List<String> urls;
+
+  /// Size of the part on screen, in square CSS pixels.
+  final double visibleArea;
+
+  /// Part of the player that is on screen, from 0 to 1.
+  final double visibleFraction;
+
+  /// Whether it plays right now.
+  final bool isPlaying;
+}
+
 /// Tracks which detected videos belong to the page currently on screen.
 ///
 /// Plain Dart with no Flutter or WebView dependencies so every edge case can be
@@ -71,6 +96,9 @@ class PageVideos {
   /// Source page address remembered for each video key.
   final Map<String, String> _pageUrls = <String, String>{};
 
+  /// Addresses of the player seen on screen last; null until there was one.
+  List<String>? _playerUrls;
+
   /// Normalizes [url] to the de-duplication key used across all tracking sets.
   static String keyFor(String url) => VideoUrlMatcher.normalizeForDedup(url);
 
@@ -103,8 +131,66 @@ class PageVideos {
   /// Whether the direct video link the user opened last is offered.
   bool get hasOpenedLink => _candidateOrder.contains(_openedVideoLink);
 
+  /// The offered video that is on screen, or was last.
+  ///
+  /// Null while there was none yet, and when the address of the one on screen is
+  /// not among the offered videos: then nothing tells which of them it is.
+  DownloadRequest? get onScreen => _candidateMap[_onScreenKey];
+
+  String? get _onScreenKey {
+    for (final String url in _playerUrls ?? const <String>[]) {
+      // A player may ask for a moment of the video (`#t=5`), which requests
+      // leave out.
+      for (final String address in <String>[url, url.split('#').first]) {
+        final String key = keyFor(address);
+        if (_candidateOrder.contains(key)) return key;
+      }
+    }
+    return null;
+  }
+
+  /// What to offer first: the video on screen, or all when it is not known.
+  List<DownloadRequest> get suggested {
+    final DownloadRequest? video = onScreen;
+    return video == null ? offered : <DownloadRequest>[video];
+  }
+
+  /// Everything known by now about the video of [req].
+  DownloadRequest latest(DownloadRequest req) =>
+      _candidateMap[keyFor(req.url)] ?? req;
+
+  /// Takes over the [players] the page shows now.
+  ///
+  /// The last video stays while there is none to replace it, as between two
+  /// videos of a feed. Returns whether [onScreen] is another video now.
+  bool updatePlayers(List<PagePlayer> players) {
+    if (_awaitingPage) return false;
+    final PagePlayer? front = _frontPlayer(players);
+    if (front == null) return false;
+    final String? before = _onScreenKey;
+    _playerUrls = front.urls;
+    return _onScreenKey != before;
+  }
+
+  /// The playing player with the largest visible area; when none plays, the
+  /// largest of those at least half visible.
+  static PagePlayer? _frontPlayer(List<PagePlayer> players) {
+    PagePlayer? front;
+    for (final PagePlayer player in players) {
+      if (!player.isPlaying && player.visibleFraction < 0.5) continue;
+      if (front == null ||
+          (player.isPlaying && !front.isPlaying) ||
+          (player.isPlaying == front.isPlaying &&
+              player.visibleArea > front.visibleArea)) {
+        front = player;
+      }
+    }
+    return front;
+  }
+
   /// Drops offered videos from the previous page when a new link is opened.
   void beginLink() {
+    _playerUrls = null;
     _candidateOrder.clear();
     _staleKeys.addAll(_pageKeys);
     _awaitingPage = false;
@@ -142,6 +228,7 @@ class PageVideos {
   /// Its videos go too. The new page's own address stays, since that may be a
   /// video, and so does a direct link the user has yet to download.
   void onPageStarted() {
+    _playerUrls = null;
     _awaitingPage = false;
     bool isKept(String key) => key == _mainFrameKey || key == _openedVideoLink;
     _staleKeys.addAll(_pageKeys.where((String key) => !isKept(key)));

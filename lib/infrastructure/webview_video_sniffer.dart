@@ -37,6 +37,12 @@ class WebViewVideoSniffer implements IVideoDetector {
   /// generic scans to downgrade specific titles (no flip-flop).
   final Map<String, bool> _titleIsGeneric = {};
 
+  /// Sources that mean the user opened the URL itself.
+  static const Set<String> _openedSources = <String>{'manual', 'main-frame'};
+
+  /// Keys of URLs named like a video whose details nobody has needed yet.
+  final Set<String> _unprobedKeys = <String>{};
+
   @override
   Stream<DownloadRequest> get detectedVideos => _controller.stream;
 
@@ -60,6 +66,12 @@ class WebViewVideoSniffer implements IVideoDetector {
   /// with rotated signature/query tokens therefore dedups as distinct
   /// entries; aggressive token-stripping is deliberately avoided because it
   /// could collide genuinely distinct videos.
+  ///
+  /// A URL named like a video is asked for its details once, and only when the
+  /// user opened it ([source] `manual` or `main-frame`) or the app shows it
+  /// (`shown`): a feed loads far more videos than anyone looks at. URLs without
+  /// an extension are asked at once, because only the answer tells whether they
+  /// are videos.
   @override
   bool handleUrl(
     String url, {
@@ -120,17 +132,12 @@ class WebViewVideoSniffer implements IVideoDetector {
       if (req.contentLength == null &&
           !isBlob &&
           VideoUrlMatcher.shouldProbeMetadata(trimmed, nonEmptyContentType)) {
-        _fetchMetadataInBackground(
-          trimmed,
-          replayHeaders,
-          includeCookies: VideoUrlMatcher.looksDownloadable(
-                trimmed,
-                nonEmptyContentType,
-              ) &&
-              (source == 'manual' ||
-                  source == 'main-frame' ||
-                  _isSameHost(trimmed, replayHeaders?['Referer'])),
-        );
+        if (VideoUrlMatcher.looksDownloadable(trimmed)) {
+          _unprobedKeys.add(key);
+          _probeIfNeeded(key, source);
+        } else {
+          _fetchMetadataInBackground(req, source);
+        }
       }
       return true;
     }
@@ -160,6 +167,8 @@ class WebViewVideoSniffer implements IVideoDetector {
         replayHeaders != null && existing.headers == null;
     // A placeholder that later resolves to a fetchable URL clears the flag.
     final bool hasResolveUpdate = existing.needsResolve && !inferredNeedsResolve;
+
+    _probeIfNeeded(key, source, headers: replayHeaders);
 
     if (!hasNewTitle &&
         !hasNewLength &&
@@ -233,16 +242,39 @@ class WebViewVideoSniffer implements IVideoDetector {
   /// the observed values to trigger a merge. Failures are silently
   /// swallowed — this is best-effort.
   ///
-  /// Pages choose the URLs probed here, so [includeCookies] must stay false
-  /// unless the URL is a video that was opened itself or that belongs to the
+  /// Pages choose the URLs probed here, so cookies must be left out unless the URL is a video that was opened itself or that belongs to the
   /// page's own site. Otherwise any page could make a logged-in request to
   /// another site, which the browser's SameSite rules prevent.
-  void _fetchMetadataInBackground(
-    String url,
-    Map<String, String>? headers, {
-    required bool includeCookies,
+  void _fetchMetadataInBackground(DownloadRequest req, String source) {
+    unawaited(
+      _headRequest(
+        req.url,
+        req.headers,
+        includeCookies:
+            VideoUrlMatcher.looksDownloadable(req.url, req.contentType) &&
+            (_openedSources.contains(source) ||
+                _isSameHost(req.url, req.headers?['Referer'])),
+      ),
+    );
+  }
+
+  /// Asks for the details of the video [key] if [source] needs them and nobody
+  /// asked before.
+  ///
+  /// [headers] are used when the video was reported without any until now.
+  void _probeIfNeeded(
+    String key,
+    String source, {
+    Map<String, String>? headers,
   }) {
-    unawaited(_headRequest(url, headers, includeCookies: includeCookies));
+    if (source != 'shown' && !_openedSources.contains(source)) return;
+    final DownloadRequest? req = _knownRequests[key];
+    if (req == null || !_unprobedKeys.remove(key)) return;
+    if (req.contentLength != null) return;
+    _fetchMetadataInBackground(
+      req.headers == null ? req.copyWith(headers: headers) : req,
+      source,
+    );
   }
 
   static bool _isSameHost(String url, String? referer) {
