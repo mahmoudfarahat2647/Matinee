@@ -379,6 +379,20 @@ class GitHubStandInTest(unittest.TestCase):
         self.assertEqual(self._get("api.github.com", "/user").status, 404)
         self.assertEqual(self._get("github.com", "/").status, 404)
 
+    def test_a_client_that_trusts_nobody_is_written_down_and_blocks_nobody(self):
+        address = ("127.0.0.1", self.server.server_port)
+        silent = socket.create_connection(address, 10)
+        self.addCleanup(silent.close)
+        stranger = ssl.create_default_context()
+        with socket.create_connection(address, 10) as raw:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                stranger.wrap_socket(raw, server_hostname="api.github.com")
+
+        self.assertEqual(self._get("github.com", "/").status, 404)
+        smoke.wait_for("the refusal", lambda: self.server.refused, timeout=10)
+        self.assertEqual(len(self.server.connected), 3)
+        self.assertEqual(len(self.server.refused), 1)
+
 
 class UpdateItselfTest(unittest.TestCase):
     def test_refuses_an_update_that_the_app_would_not_offer(self):

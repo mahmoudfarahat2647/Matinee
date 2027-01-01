@@ -1577,6 +1577,32 @@ class GitHubStandIn(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class GitHubStandInServer(http.server.ThreadingHTTPServer):
+    """Writes down who connects, and why a secure connection was refused.
+
+    Each connection is secured in its own thread: one that stays silent must not
+    keep the others waiting.
+    """
+
+    def __init__(self, context, apk, version):
+        super().__init__(("127.0.0.1", 0), GitHubStandIn)
+        self.context, self.apk, self.version = context, apk, version
+        self.asked, self.connected, self.refused = [], [], []
+        self.go_on = threading.Event()
+
+    def finish_request(self, request, client_address):
+        self.connected.append(client_address)
+        request.settimeout(30)
+        try:
+            secure = self.context.wrap_socket(request, server_side=True)
+        except OSError as error:
+            self.refused.append(repr(error))
+            return
+        with secure:
+            secure.settimeout(None)
+            super().finish_request(secure, client_address)
+
+
 def make_github_certificate(folder):
     """Makes a certificate for GitHub's names, and the authority that signs it."""
     config = os.path.join(folder, "github.cnf")
@@ -1608,15 +1634,10 @@ def make_github_certificate(folder):
 def serve_as_github(folder, apk_path, version):
     """Starts a [GitHubStandIn] here; returns it and its certificate authority."""
     authority, site = make_github_certificate(folder)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHubStandIn)
-    with open(apk_path, "rb") as handle:
-        server.apk = handle.read()
-    server.version = version
-    server.asked = []
-    server.go_on = threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(site, f"{site}.key")
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    with open(apk_path, "rb") as handle:
+        server = GitHubStandInServer(context, handle.read(), version)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, authority
 
@@ -1637,6 +1658,34 @@ for place in /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts; d
   fi
 done
 """
+
+
+def explain_github_stand_in(folder, server, uid, names):
+    """Prints what tells a wrong setup of the stand-in from a wrong app."""
+    print(f"asked of the stand-in for GitHub: {server.asked}", flush=True)
+    print(f"connected to it: {server.connected}, refused: {server.refused}", flush=True)
+    store = "/apex/com.android.conscrypt/cacerts"
+    url = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+    for what, command in (
+        ("rules", "iptables -w -t nat -L OUTPUT -v -n -x"),
+        ("clock", "date -u"),
+        (
+            "certificates the app sees",
+            f"cd /proc/$(pidof {PACKAGE})/root{store} && ls | wc -l && "
+            f"ls -lZ {' '.join(f'{name}.0' for name in names)}",
+        ),
+        (
+            "the same request from the shell as the app's user",
+            "nsenter --mount=/proc/$(pidof zygote64)/ns/mnt -- "
+            f"su {uid} curl -sSv -m 20 --capath {store} {url}",
+        ),
+    ):
+        result = adb_result("shell", f"{command} 2>&1", check=False)
+        print(f"--- {what}\n{result.stdout[-3000:]}", flush=True)
+    print(f"runner clock: {time.strftime('%c', time.gmtime())}", flush=True)
+    print(f"connected by now: {server.connected}, refused: {server.refused}", flush=True)
+    settings = query_rows(folder, "SELECT * FROM settings WHERE name LIKE 'app_update%'")
+    print(f"stored by the app: {settings}", flush=True)
 
 
 @contextlib.contextmanager
@@ -1677,7 +1726,7 @@ def github_replaced(folder, apk_path, version):
         adb("shell", f"iptables -w -t nat -I {rule}")
         yield server
     except BaseException:
-        print(f"asked of the stand-in for GitHub: {server.asked}", flush=True)
+        explain_github_stand_in(folder, server, uid, names)
         raise
     finally:
         server.go_on.set()
