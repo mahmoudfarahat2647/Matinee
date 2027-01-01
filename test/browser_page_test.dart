@@ -307,6 +307,7 @@ void main() {
         },
       ]);
       await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('1 video'));
       await tester.pumpAndSettle();
 
@@ -351,6 +352,7 @@ void main() {
         },
       ]);
       await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
       platform.scriptResults[kPagePlayersJs] = jsonEncode(<Map<String, Object>>[
         <String, Object>{
           'urls': <String>[urls[1]],
@@ -391,6 +393,7 @@ void main() {
         },
       ]);
       await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('3 videos'));
       await tester.pumpAndSettle();
 
@@ -408,7 +411,7 @@ void main() {
       platform.completeCreation();
       platform.showPage('https://site.example.com/feed');
       await platform.request(url);
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       final Completer<void> gate = Completer<void>();
       platform.scriptGate = gate;
@@ -444,7 +447,7 @@ void main() {
       expect(firstTopBefore, lessThan(secondTopBefore));
 
       sniffer.handleUrl(urls[1], contentLength: 2 * 1024 * 1024);
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(find.textContaining('2.0 MB'), findsOneWidget);
       expect(tester.getTopLeft(find.text('one.mp4')).dy, firstTopBefore);

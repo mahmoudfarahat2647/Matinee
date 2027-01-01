@@ -652,7 +652,7 @@ void main() {
       expect(videos.onScreen, isNull);
 
       videos.recordUrl(second);
-      videos.onDetected(_req(second));
+      videos.reofferIfKnown(second);
       videos.updatePlayers(<PagePlayer>[
         const PagePlayer(
           urls: <String>[second],
