@@ -508,7 +508,8 @@ void main() {
       expect(find.text('Reading the link…'), findsOneWidget);
 
       await tester.tap(find.text('Browser'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
       platform.evaluatedScripts.clear();
 
       await tapButton(
@@ -534,7 +535,8 @@ void main() {
       expect(_videoButtonUpdates(platform).last['videoId'], 'mvb_1');
 
       await tester.tap(find.text('Videos'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
       expect(find.text('Reading the link…'), findsNothing);
       await tearDownPage(tester);
     });

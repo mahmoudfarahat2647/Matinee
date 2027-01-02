@@ -651,9 +651,11 @@ document.body.appendChild(card);
 var host = findHosts(document.body)[0];
 var btn = host.childNodes[0];
 
-// Untrusted click does nothing.
+// Untrusted click does nothing in our button (and is not intercepted by us).
 dispatchDomEvent(btn, 'click', { isTrusted: false });
 var callsAfterUntrusted = calls.length;
+siteClicks = 0;
+sitePointerDowns = 0;
 
 // Verify all 7 events stop propagation, and only non-touch events call preventDefault.
 var evts = ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend'];
