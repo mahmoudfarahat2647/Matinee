@@ -229,9 +229,11 @@ class _VideoButtonWebViewPlatform extends FakeWebViewPlatform {
     this,
   );
 
-  @override
-  late final InAppWebViewController controller =
+  late final InAppWebViewController _controller =
       InAppWebViewController.fromPlatform(platform: _vbController);
+
+  @override
+  InAppWebViewController get controller => _controller;
 
   @override
   Future<dynamic> callJsHandler(
