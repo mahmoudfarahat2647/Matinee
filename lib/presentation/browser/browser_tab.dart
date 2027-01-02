@@ -8,6 +8,7 @@ import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_start_page.dart';
 import 'package:downloader/presentation/browser/page_videos.dart';
+import 'package:downloader/presentation/browser/video_buttons_js.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -182,6 +183,24 @@ class BrowserTabController {
     );
   }
 
+  /// Sends a state update to the in-page video buttons script.
+  void updateVideoButton(Map<String, dynamic> message) {
+    final InAppWebViewController? ctrl = _state?._webCtrl;
+    if (ctrl == null) return;
+    try {
+      final String payload = jsonEncode(message);
+      unawaited(
+        ctrl
+            .evaluateJavascript(
+              source:
+                  'window.__matineeVideoButtons && '
+                  'window.__matineeVideoButtons.update($payload);',
+            )
+            .catchError((_) => null),
+      );
+    } catch (_) {}
+  }
+
   /// Navigates back in the WebView history when possible.
   ///
   /// Returns true when the browser moved to a previous page, false otherwise.
@@ -211,6 +230,7 @@ class BrowserTab extends StatefulWidget {
     required this.onPageStarted,
     required this.onFragmentNavigation,
     required this.onPlayersChecked,
+    this.onVideoButtonMessage,
     this.onPageUrlChanged,
     this.noticeBanner,
     this.recentSites,
@@ -239,6 +259,9 @@ class BrowserTab extends StatefulWidget {
 
   /// Called about once a second with the players the page shows.
   final ValueChanged<List<PagePlayer>> onPlayersChecked;
+
+  /// Called when the in-page video button script posts a message.
+  final ValueChanged<List<dynamic>>? onVideoButtonMessage;
 
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
@@ -653,6 +676,32 @@ class _BrowserTabState extends State<BrowserTab> {
     );
   }
 
+  static String _hexColor(Color color) =>
+      '#${(color.toARGB32() & 0x00FFFFFF).toRadixString(16).padLeft(6, '0')}';
+
+  static String _cssColor(Color color) {
+    final int argb = color.toARGB32();
+    final int alpha = (argb >> 24) & 0xFF;
+    if (alpha >= 255) return _hexColor(color);
+    final int r = (argb >> 16) & 0xFF;
+    final int g = (argb >> 8) & 0xFF;
+    final int b = argb & 0xFF;
+    final String a = (alpha / 255).toStringAsFixed(2);
+    return 'rgba($r,$g,$b,$a)';
+  }
+
+  Map<String, String> _videoButtonTheme() {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return <String, String>{
+      'accent': _hexColor(scheme.primary),
+      'onAccent': _hexColor(scheme.onPrimary),
+      'surface': _hexColor(scheme.surfaceContainer),
+      'text': _hexColor(scheme.onSurface),
+      'secondaryText': _hexColor(scheme.onSurfaceVariant),
+      'border': _cssColor(scheme.outlineVariant),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final Widget? noticeBanner = widget.noticeBanner;
@@ -721,6 +770,13 @@ class _BrowserTabState extends State<BrowserTab> {
                             }
                           }
                         } catch (_) {}
+                        return null;
+                      },
+                    );
+                    controller.addJavaScriptHandler(
+                      handlerName: 'videoButton',
+                      callback: (args) {
+                        widget.onVideoButtonMessage?.call(args);
                         return null;
                       },
                     );
@@ -798,6 +854,9 @@ class _BrowserTabState extends State<BrowserTab> {
                   final bool failed = _loadFailed;
                   _loadFailed = false;
                   if (widget.controller._isPaused) unawaited(_pauseWebView());
+                  final Map<String, String>? theme = mounted
+                      ? _videoButtonTheme()
+                      : null;
                   try {
                     final String? loadedUrl = url?.toString();
                     final String? currentUrl = (await controller.getUrl())
@@ -807,6 +866,17 @@ class _BrowserTabState extends State<BrowserTab> {
                           widget.detector.networkHookScript;
                       if (hookScript != null) {
                         await controller.evaluateJavascript(source: hookScript);
+                      }
+                      if (!failed && theme != null) {
+                        await controller.evaluateJavascript(
+                          source: kVideoButtonsJs,
+                        );
+                        await controller.evaluateJavascript(
+                          source:
+                              'window.__matineeVideoButtons && '
+                              'window.__matineeVideoButtons.configure('
+                              '${jsonEncode(theme)});',
+                        );
                       }
                       _restartScanTimer();
                       if (!failed) unawaited(_recordSite(controller, loadedUrl));

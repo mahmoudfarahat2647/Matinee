@@ -25,6 +25,7 @@ import 'package:downloader/domain/read_link_use_case.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser/page_videos.dart';
+import 'package:downloader/presentation/browser/video_button_controller.dart';
 import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/downloads/download_controller.dart';
 import 'package:downloader/presentation/settings/settings_screen.dart';
@@ -147,6 +148,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
 
   late final DownloadController _downloads;
   late final LinkCardsController _linkCards;
+  late final VideoButtonController _videoButtons;
   late final AppUpdateController _appUpdate;
   ReadLinkUseCase? _readLink;
 
@@ -216,6 +218,40 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     );
     _downloads.addListener(_linkCards.onDownloadsChanged);
 
+    _videoButtons = VideoButtonController(
+      readLink: _readLink,
+      resolveSinglePlayerVideo: () =>
+          _pageVideos.count == 1 ? _pageVideos.offered.single : null,
+      findDirectRequest: _directRequestFor,
+      pageUrlFor: _pageVideos.pageUrlFor,
+      onSendUpdate: _browserCtrl.updateVideoButton,
+      onBeforeRead: _cancelSharedLinkRead,
+      onMediaPicked: ({required MediaInfo video, required MediaOption option}) {
+        unawaited(
+          _downloadUnlessExisting(
+            generation: _linkGeneration,
+            videoKey: video.videoKey,
+            option: option,
+            title: video.title,
+            download: () => _enqueueMedia(video, option),
+          ),
+        );
+      },
+      onDirectPicked: ({required DownloadRequest request, String? pageUrl}) {
+        unawaited(
+          _downloadUnlessExisting(
+            generation: _linkGeneration,
+            videoKey: VideoUrlMatcher.normalizeForDedup(request.url),
+            option: null,
+            title: request.title ?? request.suggestedFileName,
+            download: () => unawaited(
+              _downloads.startDownload(request, pageUrl: pageUrl),
+            ),
+          ),
+        );
+      },
+    );
+
     // Subscribe to detected videos (initial emission + enrichment re-emissions).
     _detectSub = widget.detectUseCase.videos.listen(_onVideoDetected);
 
@@ -241,6 +277,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     _shareSub = null;
     _cancelPasteScanTimeout();
     _downloads.removeListener(_linkCards.onDownloadsChanged);
+    _videoButtons.dispose();
     _linkCards.dispose();
     _downloads.dispose();
     _appUpdate.dispose();
@@ -353,6 +390,12 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
 
   /// Forgets the link opened last, along with anything shown about it.
   void _leaveLink() {
+    _videoButtons.cancel();
+    _cancelSharedLinkRead();
+  }
+
+  /// Cancels any shared or pasted link read without touching video buttons.
+  void _cancelSharedLinkRead() {
     _linkGeneration++;
     _linkCards.cancelActiveRead();
     _closeOptions();
@@ -914,10 +957,13 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                         onReportUrl: _reportUrl,
                         onBeforeLoad: _pageVideos.startPageNavigation,
                         onAddressSubmitted: (_) => _leaveLink(),
-                        onPageStarted: () =>
-                            setState(_pageVideos.onPageStarted),
+                        onPageStarted: () {
+                          _videoButtons.reset();
+                          setState(_pageVideos.onPageStarted);
+                        },
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
                         onPlayersChecked: _onPlayersChecked,
+                        onVideoButtonMessage: _videoButtons.handleMessage,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
                         recentSites: widget.recentSites,
