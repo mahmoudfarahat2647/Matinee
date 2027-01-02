@@ -2692,11 +2692,17 @@ def make_video_button_page(folder):
             [
                 "ffmpeg", "-v", "error",
                 "-f", "lavfi", "-i", f"color=c={color}:s=320x180:d=1",
+                "-vf", "noise=alls=100:allf=t",
                 "-c:v", "libx264", "-profile:v", "baseline",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                 "-y", path,
             ],
             check=True,
+        )
+        size = os.path.getsize(path)
+        assert size > 100 * 1024, (
+            f"generated clip {name} is too small ({size} bytes); "
+            "DioDownloadService rejects files under 100 KB"
         )
         with open(path, "rb") as handle:
             digests[name] = hashlib.sha256(handle.read()).hexdigest()
