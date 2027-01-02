@@ -1585,7 +1585,7 @@ void main() {
       },
     );
 
-    testWidgets('existing N videos button stays intact on Browser tab', (
+    testWidgets('Browser tab never shows the N videos button', (
       WidgetTester tester,
     ) async {
       await pumpBrowser(tester);
@@ -1593,7 +1593,8 @@ void main() {
       await platform.request('https://cdn.example/two.mp4');
       await tester.pumpAndSettle();
 
-      expect(find.text('2 videos'), findsOneWidget);
+      expect(find.text('2 videos'), findsNothing);
+      expect(find.byIcon(Icons.download), findsNothing);
       await tearDownPage(tester);
     });
 

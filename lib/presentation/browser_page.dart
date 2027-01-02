@@ -140,12 +140,6 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   /// Changes whenever [_pageVideos] learns something, for the open list.
   final ValueNotifier<int> _videosRevision = ValueNotifier<int>(0);
 
-  /// Address of the video on screen whose details were asked for last.
-  String? _askedOnScreenUrl;
-
-  /// Whether a tap on the videos button is being answered.
-  bool _openingVideos = false;
-
   late final DownloadController _downloads;
   late final LinkCardsController _linkCards;
   late final VideoButtonController _videoButtons;
@@ -299,7 +293,6 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     if (update.changed) {
       setState(() {});
       _videosRevision.value++;
-      _askAboutVideoOnScreen();
     }
     final String? webPageUrl = update.openAsWebPageUrl;
     if (webPageUrl != null) _openPage(webPageUrl);
@@ -334,22 +327,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     // Pages report the same video again and again.
     if (_pageVideos.count != offered) {
       setState(() {});
-      _askAboutVideoOnScreen();
     }
-  }
-
-  void _onPlayersChecked(List<PagePlayer> players) {
-    if (!_pageVideos.updatePlayers(players)) return;
-    setState(() {});
-    _askAboutVideoOnScreen();
-  }
-
-  /// Asks the server about the video on screen, once it is another one.
-  void _askAboutVideoOnScreen() {
-    final DownloadRequest? video = _pageVideos.onScreen;
-    if (video == null || video.url == _askedOnScreenUrl) return;
-    _askedOnScreenUrl = video.url;
-    _askAbout(<DownloadRequest>[video]);
   }
 
   /// Asks the server for the size of [videos], which are shown now.
@@ -816,26 +794,8 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   // Video picker bottom-sheet
   // ---------------------------------------------------------------------------
 
-  Future<void> _onVideosPressed() async {
-    if (_openingVideos) return;
-    // On Videos the button stands for the link that was handed to the app, not
-    // for what the page in Browser shows.
-    final int tab = _tabIndex;
-    if (tab == 1) {
-      final int generation = _linkGeneration;
-      _openingVideos = true;
-      await _browserCtrl.checkPlayers();
-      _openingVideos = false;
-      if (!mounted || generation != _linkGeneration || _tabIndex != tab) return;
-    }
-    _showCandidates();
-  }
-
   void _showCandidates() {
     if (_pageVideos.isEmpty) return;
-    // On Videos the list holds the link that was handed to the app, so it is
-    // checked like that link. Browser videos just download.
-    final bool fromOpenedLink = _tabIndex == 0;
     final int generation = _linkGeneration;
     unawaited(
       showModalBottomSheet<void>(
@@ -845,7 +805,6 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         builder: (BuildContext sheetContext) => VideoPickerSheet(
-          videoOnScreen: fromOpenedLink ? null : _pageVideos.onScreen,
           allVideos: () => _pageVideos.offered,
           latest: _pageVideos.latest,
           changes: _videosRevision,
@@ -858,10 +817,6 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                 pageUrl: _pageVideos.pageUrlFor(req.url),
               ),
             );
-            if (!fromOpenedLink) {
-              download();
-              return;
-            }
             unawaited(
               _downloadUnlessExisting(
                 generation: generation,
@@ -918,14 +873,13 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
             notice: notice,
             onDismiss: () => setState(() => _linkNotice = null),
           );
-    // Videos of a page belong to Browser; an opened video link is offered on
-    // Videos too, where it was pasted. There it has a place of its own, so it
-    // covers no video.
+    // An opened direct video link is offered on Videos above the link box,
+    // where it covers no video. Browser uses per-video buttons instead.
     final bool offersLinkOnVideos = _tabIndex == 0 && _pageVideos.hasOpenedLink;
     final Widget downloadFab = AnimatedDownloadFab(
-      visible: _pageVideos.isNotEmpty && (_tabIndex == 1 || offersLinkOnVideos),
-      count: _tabIndex == 1 ? _pageVideos.suggested.length : _pageVideos.count,
-      onPressed: () => unawaited(_onVideosPressed()),
+      visible: _pageVideos.isNotEmpty && offersLinkOnVideos,
+      count: _pageVideos.count,
+      onPressed: _showCandidates,
     );
     final Widget downloadBar = DownloadBar(controller: _downloads);
     return PopScope(
@@ -969,7 +923,8 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                           setState(_pageVideos.onPageStarted);
                         },
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
-                        onPlayersChecked: _onPlayersChecked,
+                        onDirectVideoLink: _openLink,
+                        isKnownWebPage: _pageVideos.isWebPage,
                         onVideoButtonMessage: _videoButtons.handleMessage,
                         videoButtonToken: () => _videoButtons.pageToken,
                         onPageUrlChanged: _pageVideos.setPageUrl,
@@ -984,7 +939,6 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
             ],
           ),
         ),
-        floatingActionButton: offersLinkOnVideos ? null : downloadFab,
         bottomNavigationBar: SafeArea(
           top: false,
           child: Padding(

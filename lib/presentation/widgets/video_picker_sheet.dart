@@ -4,12 +4,11 @@ import 'package:downloader/domain/download_request.dart';
 
 import 'video_picker_tile.dart';
 
-/// Bottom sheet that offers the video on screen first, and all on request.
+/// Bottom sheet that lists offered direct video links for download.
 class VideoPickerSheet extends StatefulWidget {
   /// Creates the sheet.
   const VideoPickerSheet({
     super.key,
-    required this.videoOnScreen,
     required this.allVideos,
     required this.latest,
     required this.changes,
@@ -17,10 +16,7 @@ class VideoPickerSheet extends StatefulWidget {
     required this.onDownload,
   });
 
-  /// The one video to start with, or null to list all at once.
-  final DownloadRequest? videoOnScreen;
-
-  /// Returns every video of the page.
+  /// Returns every video to list.
   final List<DownloadRequest> Function() allVideos;
 
   /// Returns what is known by now about a listed video.
@@ -40,25 +36,12 @@ class VideoPickerSheet extends StatefulWidget {
 }
 
 class _VideoPickerSheetState extends State<VideoPickerSheet> {
-  late bool _showsAll;
-  late List<DownloadRequest> _videos;
+  late final List<DownloadRequest> _videos;
 
   @override
   void initState() {
     super.initState();
-    final DownloadRequest? onScreen = widget.videoOnScreen;
-    _showsAll = onScreen == null;
-    _videos = onScreen == null
-        ? widget.allVideos()
-        : <DownloadRequest>[onScreen];
-    widget.onShown(_videos);
-  }
-
-  void _showAll() {
-    setState(() {
-      _showsAll = true;
-      _videos = widget.allVideos();
-    });
+    _videos = widget.allVideos();
     widget.onShown(_videos);
   }
 
@@ -95,12 +78,9 @@ class _VideoPickerSheetState extends State<VideoPickerSheet> {
     final String headerText;
     if (videos.isNotEmpty && videos.every(_isResolving)) {
       headerText = 'Looking for video…';
-    } else if (_showsAll) {
-      headerText = 'Videos found (${videos.length})';
     } else {
-      headerText = 'Video on screen';
+      headerText = 'Videos found (${videos.length})';
     }
-    final bool offersAll = !_showsAll && widget.allVideos().length > 1;
 
     return Column(
       children: <Widget>[
@@ -136,16 +116,8 @@ class _VideoPickerSheetState extends State<VideoPickerSheet> {
           child: ListView.builder(
             controller: scrollCtrl,
             padding: const EdgeInsets.only(bottom: 16),
-            itemCount: ordered.length + (offersAll ? 1 : 0),
+            itemCount: ordered.length,
             itemBuilder: (BuildContext _, int index) {
-              if (index == ordered.length) {
-                return Center(
-                  child: TextButton(
-                    onPressed: _showAll,
-                    child: const Text('All videos on this page'),
-                  ),
-                );
-              }
               final DownloadRequest req = ordered[index];
               if (_isResolving(req)) {
                 return VideoPickerTile(
