@@ -1353,6 +1353,185 @@ void main() {
     });
 
     testWidgets(
+      'post link failures without a file show their approved sentence and retry flag',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        const List<({MediaFailure failure, String message, bool canRetry})>
+        cases = <({MediaFailure failure, String message, bool canRetry})>[
+          (
+            failure: MediaFailure.loginRequired,
+            message: 'You need to sign in to see this video.',
+            canRetry: false,
+          ),
+          (
+            failure: MediaFailure.privateVideo,
+            message: 'This video is private.',
+            canRetry: false,
+          ),
+          (
+            failure: MediaFailure.unsupported,
+            message: 'This site isn’t supported.',
+            canRetry: false,
+          ),
+          (
+            failure: MediaFailure.network,
+            message: 'No connection. Check your internet.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.rateLimited,
+            message: 'This site is limiting downloads. Try again later.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.engineOutdated,
+            message: 'This site has changed. Update the video engine.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.linkExpired,
+            message: 'This link has expired. Open the page again.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.noSpace,
+            message: 'Your phone is out of space.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.unknown,
+            message: 'Couldn’t get this video.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.saveFailed,
+            message: 'Couldn’t get this video.',
+            canRetry: true,
+          ),
+          (
+            failure: MediaFailure.drmProtected,
+            message: 'This video is protected and can’t be saved.',
+            canRetry: false,
+          ),
+          (
+            failure: MediaFailure.liveStream,
+            message: 'This is live. Share it again when it ends.',
+            canRetry: false,
+          ),
+        ];
+
+        for (final entry in cases) {
+          platform.evaluatedScripts.clear();
+          final int callsBefore = extractor.urls.length;
+          await tapButton(
+            tester,
+            videoId: 'mvb_${entry.failure.name}',
+            postLink: 'https://site.example/post/${entry.failure.name}',
+          );
+          extractor.answers.last.completeError(
+            MediaExtractionException(entry.failure),
+          );
+          await tester.pump();
+
+          final Map<String, dynamic> failed = _videoButtonUpdates(
+            platform,
+          ).last;
+          expect(failed['state'], 'failed', reason: entry.failure.name);
+          expect(failed['message'], entry.message, reason: entry.failure.name);
+          expect(failed['canRetry'], entry.canRetry, reason: entry.failure.name);
+
+          // Sending retry only re-reads when canRetry is true.
+          await sendVideoButtonAction(tester, <String, Object?>{
+            'action': 'retry',
+            'videoId': 'mvb_${entry.failure.name}',
+            'requestId': failed['requestId'],
+          });
+          if (entry.canRetry) {
+            expect(
+              extractor.urls.length,
+              callsBefore + 2,
+              reason: entry.failure.name,
+            );
+            extractor.answers.last.completeError(
+              MediaExtractionException(entry.failure),
+            );
+            await tester.pump();
+          } else {
+            expect(
+              extractor.urls.length,
+              callsBefore + 1,
+              reason: entry.failure.name,
+            );
+          }
+        }
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'every non-DRM non-live failure still falls back to Original when a file is known',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        const List<MediaFailure> fallbackFailures = <MediaFailure>[
+          MediaFailure.loginRequired,
+          MediaFailure.privateVideo,
+          MediaFailure.unsupported,
+          MediaFailure.network,
+          MediaFailure.rateLimited,
+          MediaFailure.engineOutdated,
+          MediaFailure.linkExpired,
+          MediaFailure.noSpace,
+          MediaFailure.unknown,
+          MediaFailure.saveFailed,
+        ];
+
+        for (final MediaFailure failure in fallbackFailures) {
+          platform.evaluatedScripts.clear();
+          await tapButton(
+            tester,
+            videoId: 'mvb_${failure.name}',
+            postLink: 'https://site.example/post/${failure.name}',
+            videoFileUrl: 'https://cdn.example/${failure.name}.mp4',
+          );
+          extractor.answers.last.completeError(
+            MediaExtractionException(failure),
+          );
+          await tester.pump();
+
+          final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+            platform,
+          ).last;
+          expect(choicesMsg['state'], 'choices', reason: failure.name);
+          expect(choicesMsg.containsKey('message'), isFalse);
+          final Map<String, dynamic> original =
+              (choicesMsg['choices'] as List<dynamic>).single
+                  as Map<String, dynamic>;
+          expect(original['name'], 'Original', reason: failure.name);
+        }
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets('empty extraction answer without a file fails with Retry', (
+      WidgetTester tester,
+    ) async {
+      await pumpBrowser(tester);
+      await tapButton(
+        tester,
+        videoId: 'mvb_empty',
+        postLink: 'https://site.example/post/empty',
+      );
+      extractor.answers.single.complete(const <MediaInfo>[]);
+      await tester.pump();
+
+      final Map<String, dynamic> failed = _videoButtonUpdates(platform).last;
+      expect(failed['state'], 'failed');
+      expect(failed['message'], 'Couldn’t get this video.');
+      expect(failed['canRetry'], isTrue);
+      await tearDownPage(tester);
+    });
+
+    testWidgets(
       'already saved same video and quality shows Already downloaded sheet',
       (WidgetTester tester) async {
         await pumpBrowser(tester);

@@ -51,6 +51,7 @@ class VideoButtonController {
   });
 
   static const String _couldNotGetVideoMessage = 'Couldn’t get this video.';
+  static const String _unsupportedSiteMessage = 'This site isn’t supported.';
   static const double _maxPageDurationDiffSeconds = 3.0;
 
   /// Shared link reader used with `LinkCardsController`, or null without engine.
@@ -353,25 +354,25 @@ class VideoButtonController {
           onReadEnded?.call();
           return;
         }
-        if (failure == MediaFailure.drmProtected) {
+        final ({String message, bool canRetry}) display = _failureDisplay(
+          failure,
+        );
+        if (failure == MediaFailure.drmProtected ||
+            failure == MediaFailure.liveStream) {
           _emitFailed(
             videoId: videoId,
             requestId: requestId,
-            message: FailureCardDisplay.drmProtected.message,
-            canRetry: false,
+            message: display.message,
+            canRetry: display.canRetry,
           );
           return;
         }
-        if (failure == MediaFailure.liveStream) {
-          _emitFailed(
-            videoId: videoId,
-            requestId: requestId,
-            message: FailureCardDisplay.liveStream.message,
-            canRetry: false,
-          );
-          return;
-        }
-        _offerOriginalFallback(videoId, requestId);
+        _offerOriginalFallback(
+          videoId,
+          requestId,
+          failureMessage: display.message,
+          canRetry: display.canRetry,
+        );
     }
   }
 
@@ -420,7 +421,12 @@ class VideoButtonController {
     onReadEnded?.call();
   }
 
-  void _offerOriginalFallback(String videoId, int requestId) {
+  void _offerOriginalFallback(
+    String videoId,
+    int requestId, {
+    String failureMessage = _couldNotGetVideoMessage,
+    bool canRetry = true,
+  }) {
     if (_disposed || requestId != _requestId) return;
     DownloadRequest? direct;
     final String? fileUrl = _videoFileUrl;
@@ -467,10 +473,61 @@ class VideoButtonController {
     _emitFailed(
       videoId: videoId,
       requestId: requestId,
-      message: _couldNotGetVideoMessage,
-      canRetry: true,
+      message: failureMessage,
+      canRetry: canRetry,
     );
   }
+
+  static ({String message, bool canRetry}) _failureDisplay(
+    MediaFailure failure,
+  ) => switch (failure) {
+    MediaFailure.loginRequired => (
+      message: FailureCardDisplay.loginRequired.message,
+      canRetry: false,
+    ),
+    MediaFailure.privateVideo => (
+      message: FailureCardDisplay.privateVideo.message,
+      canRetry: false,
+    ),
+    MediaFailure.unsupported => (
+      message: _unsupportedSiteMessage,
+      canRetry: false,
+    ),
+    MediaFailure.network => (
+      message: FailureCardDisplay.network.message,
+      canRetry: true,
+    ),
+    MediaFailure.rateLimited => (
+      message: FailureCardDisplay.rateLimited.message,
+      canRetry: true,
+    ),
+    MediaFailure.engineOutdated => (
+      message: FailureCardDisplay.engineOutdated.message,
+      canRetry: true,
+    ),
+    MediaFailure.linkExpired => (
+      message: FailureCardDisplay.linkExpired.message,
+      canRetry: true,
+    ),
+    MediaFailure.noSpace => (
+      message: FailureCardDisplay.noSpace.message,
+      canRetry: true,
+    ),
+    MediaFailure.drmProtected => (
+      message: FailureCardDisplay.drmProtected.message,
+      canRetry: false,
+    ),
+    MediaFailure.liveStream => (
+      message: FailureCardDisplay.liveStream.message,
+      canRetry: false,
+    ),
+    MediaFailure.unknown ||
+    MediaFailure.saveFailed ||
+    MediaFailure.cancelled => (
+      message: _couldNotGetVideoMessage,
+      canRetry: true,
+    ),
+  };
 
   void _emitFailed({
     required String videoId,

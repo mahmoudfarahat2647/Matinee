@@ -3270,5 +3270,65 @@ process.stdout.write(JSON.stringify({ measureCount: measureCount }));
         expect(result['measureCount'] as num, lessThanOrEqualTo(12));
       },
     );
+
+    test(
+      'failed panel on smallest 160x90 video scrolls and keeps full longest message, close, and Retry',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        const String longestMessage =
+            'This site is limiting downloads. Try again later.';
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var v = mkVideo({
+  src: 'https://cdn.example/small.mp4',
+  rect: { left: 0, top: 0, right: 160, bottom: 90, width: 160, height: 90 }
+});
+document.body.appendChild(v);
+''',
+          '''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({
+  state: 'failed',
+  videoId: videoId,
+  requestId: 1,
+  message: ${jsonEncode(longestMessage)},
+  canRetry: true
+});
+var panel = findPanel(host);
+var btns = [];
+collectMatching(panel, 'button', btns);
+var texts = [];
+var divs = [];
+collectMatching(panel, 'div', divs);
+for (var i = 0; i < divs.length; i++) {
+  if (divs[i].textContent) texts.push(divs[i].textContent);
+}
+process.stdout.write(JSON.stringify({
+  maxWidth: panel.style.maxWidth,
+  minWidth: panel.style.minWidth,
+  maxHeight: panel.style.maxHeight,
+  overflowY: panel.style.overflowY,
+  hasClose: btns.some(function(b) { return b.getAttribute('aria-label') === 'Close'; }),
+  hasRetry: btns.some(function(b) { return b.textContent === 'Retry'; }),
+  texts: texts
+}));
+''',
+        );
+
+        expect(result['maxWidth'], '144px');
+        expect(result['minWidth'], '144px');
+        expect(result['maxHeight'], '74px');
+        expect(result['overflowY'], 'auto');
+        expect(result['hasClose'], isTrue);
+        expect(result['hasRetry'], isTrue);
+        expect(result['texts'], contains(longestMessage));
+      },
+    );
   });
 }
