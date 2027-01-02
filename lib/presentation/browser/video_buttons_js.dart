@@ -117,13 +117,19 @@ const String kVideoButtonsJs = r'''
     return false;
   }
 
-  function collectOpenShadowRoots(root, out) {
+  var knownShadowRoots = [];
+  var initialShadowScanDone = false;
+
+  function discoverShadowRootsIn(root, newlyFound) {
     if (!root) {
       return;
     }
-    if (root.shadowRoot && !arrayContains(out, root.shadowRoot)) {
-      out.push(root.shadowRoot);
-      collectOpenShadowRoots(root.shadowRoot, out);
+    if (root.shadowRoot && !arrayContains(knownShadowRoots, root.shadowRoot)) {
+      knownShadowRoots.push(root.shadowRoot);
+      if (newlyFound) {
+        newlyFound.push(root.shadowRoot);
+      }
+      discoverShadowRootsIn(root.shadowRoot, newlyFound);
     }
     var list = root.childNodes;
     if (!list) {
@@ -132,9 +138,23 @@ const String kVideoButtonsJs = r'''
     for (var i = 0; i < list.length; i++) {
       var child = list[i];
       if (child && child.nodeType === 1) {
-        collectOpenShadowRoots(child, out);
+        discoverShadowRootsIn(child, newlyFound);
       }
     }
+  }
+
+  function pruneDisconnectedShadowRoots() {
+    if (knownShadowRoots.length === 0) {
+      return;
+    }
+    var kept = [];
+    for (var i = 0; i < knownShadowRoots.length; i++) {
+      var sr = knownShadowRoots[i];
+      if (sr && sr.host && isConnectedNode(sr.host)) {
+        kept.push(sr);
+      }
+    }
+    knownShadowRoots = kept;
   }
 
   function queryAllDeep(root, selector) {
@@ -148,19 +168,18 @@ const String kVideoButtonsJs = r'''
         out.push(direct[i]);
       }
     }
-    var shadowRoots = [];
-    var searchRoot = root === document
-      ? (document.documentElement || document.body || document)
-      : root;
-    collectOpenShadowRoots(searchRoot, shadowRoots);
-    for (var j = 0; j < shadowRoots.length; j++) {
-      var sr = shadowRoots[j];
-      if (typeof sr.querySelectorAll === 'function') {
-        var nested = sr.querySelectorAll(selector);
-        for (var k = 0; k < nested.length; k++) {
-          if (!arrayContains(out, nested[k])) {
-            out.push(nested[k]);
-          }
+    for (var j = 0; j < knownShadowRoots.length; j++) {
+      var sr = knownShadowRoots[j];
+      if (!sr || typeof sr.querySelectorAll !== 'function') {
+        continue;
+      }
+      if (root !== document && (!sr.host || !isInsideOrEqual(sr.host, root))) {
+        continue;
+      }
+      var nested = sr.querySelectorAll(selector);
+      for (var k = 0; k < nested.length; k++) {
+        if (!arrayContains(out, nested[k])) {
+          out.push(nested[k]);
         }
       }
     }
@@ -436,43 +455,77 @@ const String kVideoButtonsJs = r'''
     return isRectOnScreen(el.getBoundingClientRect());
   }
 
-  function countLargePlayersIn(root) {
-    if (!root) {
-      return 0;
+  function countDistinctPlayers(list) {
+    var rects = [];
+    var counted = [];
+    var i;
+    var j;
+    for (i = 0; i < list.length; i++) {
+      var el = list[i];
+      rects.push(
+        el && typeof el.getBoundingClientRect === 'function'
+          ? el.getBoundingClientRect()
+          : null
+      );
+      counted.push(false);
     }
     var count = 0;
-    var i;
-    var vs = queryAllDeep(root, 'video');
-    for (i = 0; i < vs.length; i++) {
-      if (isLargeVideo(vs[i])) {
-        count++;
+    for (i = 0; i < list.length; i++) {
+      if (counted[i]) {
+        continue;
       }
-    }
-    var fs = queryAllDeep(root, 'iframe');
-    for (i = 0; i < fs.length; i++) {
-      if (isEligibleIframe(fs[i])) {
-        count++;
+      count++;
+      counted[i] = true;
+      var ri = rects[i];
+      if (!ri) {
+        continue;
+      }
+      for (j = i + 1; j < list.length; j++) {
+        if (!counted[j] && rects[j] && rectsOverlapSubstantially(ri, rects[j])) {
+          counted[j] = true;
+        }
       }
     }
     return count;
   }
 
+  function countLargePlayersIn(root) {
+    if (!root) {
+      return 0;
+    }
+    var players = [];
+    var i;
+    var vs = queryAllDeep(root, 'video');
+    for (i = 0; i < vs.length; i++) {
+      if (isLargeVideo(vs[i])) {
+        players.push(vs[i]);
+      }
+    }
+    var fs = queryAllDeep(root, 'iframe');
+    for (i = 0; i < fs.length; i++) {
+      if (isEligibleIframe(fs[i])) {
+        players.push(fs[i]);
+      }
+    }
+    return countDistinctPlayers(players);
+  }
+
   function countOnScreenLargePlayers() {
-    var count = 0;
+    var players = [];
     var i;
     var vs = queryAllDeep(document, 'video');
     for (i = 0; i < vs.length; i++) {
       if (isLargeVideo(vs[i]) && isPlayerOnScreen(vs[i])) {
-        count++;
+        players.push(vs[i]);
       }
     }
     var fs = queryAllDeep(document, 'iframe');
     for (i = 0; i < fs.length; i++) {
       if (isEligibleIframe(fs[i]) && isPlayerOnScreen(fs[i])) {
-        count++;
+        players.push(fs[i]);
       }
     }
-    return count;
+    return countDistinctPlayers(players);
   }
 
   function looksLikePostOrVideoLink(url) {
@@ -541,7 +594,7 @@ const String kVideoButtonsJs = r'''
       var dataFt = getAttr(cur, 'data-ft');
       if (dataFt) {
         var ftMatch = String(dataFt).match(
-          /"(?:video_id|top_level_post_id|mf_story_key)"\s*:\s*"?(\d{5,})"?/
+          /"video_id"\s*:\s*"?(\d{5,})"?/
         );
         if (ftMatch) {
           return parts.origin + '/watch/?v=' + ftMatch[1];
@@ -921,6 +974,19 @@ const String kVideoButtonsJs = r'''
     return false;
   }
 
+  function getEventTarget(e) {
+    if (!e) {
+      return null;
+    }
+    if (typeof e.composedPath === 'function') {
+      var path = e.composedPath();
+      if (path && path.length > 0) {
+        return path[0];
+      }
+    }
+    return e.target || null;
+  }
+
   function installWindowBlockers() {
     var target = typeof window.addEventListener === 'function' ? window : document;
     if (!target || typeof target.addEventListener !== 'function') {
@@ -929,7 +995,8 @@ const String kVideoButtonsJs = r'''
     for (var i = 0; i < BLOCKED_EVENTS.length; i++) {
       (function(evtName) {
         target.addEventListener(evtName, function(e) {
-          if (!e || !e.target || !isOwnedNode(e.target)) {
+          var rawTarget = getEventTarget(e);
+          if (!rawTarget || !isOwnedNode(rawTarget)) {
             return;
           }
           if (!e.isTrusted) {
@@ -937,7 +1004,7 @@ const String kVideoButtonsJs = r'''
           }
           var isTouch = evtName === 'touchstart' || evtName === 'touchend';
           var isScrollablePanelEvent =
-            isInsideScrollablePanel(e.target) &&
+            isInsideScrollablePanel(rawTarget) &&
             (
               isTouch ||
               evtName === 'pointerdown' ||
@@ -955,7 +1022,7 @@ const String kVideoButtonsJs = r'''
             e.stopImmediatePropagation();
           }
           if (evtName === 'click' && e && e.isTrusted) {
-            var actionFn = findActionForTarget(e.target);
+            var actionFn = findActionForTarget(rawTarget);
             if (typeof actionFn === 'function') {
               actionFn(e);
             }
@@ -1064,6 +1131,14 @@ const String kVideoButtonsJs = r'''
     }
   }
 
+  function getViewportScale() {
+    var vv = window.visualViewport;
+    if (vv && typeof vv.scale === 'number' && isFinite(vv.scale) && vv.scale > 0 && vv.scale < 0.99) {
+      return Math.min(4, 1 / vv.scale);
+    }
+    return 1;
+  }
+
   function createPanelShell(entry) {
     var panel = document.createElement('div');
     panel.__matineeOwned = true;
@@ -1087,13 +1162,16 @@ const String kVideoButtonsJs = r'''
     s.pointerEvents = 'auto';
     if (entry.el && typeof entry.el.getBoundingClientRect === 'function') {
       var r = entry.el.getBoundingClientRect();
+      var scale = getViewportScale();
       if (r && isFinite(r.width) && r.width > 0) {
-        var maxW = Math.max(120, Math.min(280, Math.floor(r.width - 16)));
+        var availW = Math.floor((r.width - 16) / scale);
+        var maxW = Math.max(120, Math.min(280, availW));
         s.maxWidth = maxW + 'px';
         s.minWidth = Math.min(200, maxW) + 'px';
       }
       if (r && isFinite(r.height) && r.height > 0) {
-        s.maxHeight = Math.max(88, Math.floor(r.height - topOffset - 8)) + 'px';
+        var availH = Math.floor((r.height - topOffset - 8) / scale);
+        s.maxHeight = Math.max(88, availH) + 'px';
       }
     }
     return panel;
@@ -1300,6 +1378,7 @@ const String kVideoButtonsJs = r'''
 
     entry.panel = panel;
     entry.host.appendChild(panel);
+    applyViewportScale(entry);
   }
 
   function renderFailedPanel(entry) {
@@ -1340,6 +1419,7 @@ const String kVideoButtonsJs = r'''
 
     entry.panel = panel;
     entry.host.appendChild(panel);
+    applyViewportScale(entry);
   }
 
   function applyThemeToEntry(entry) {
@@ -1359,9 +1439,18 @@ const String kVideoButtonsJs = r'''
       return false;
     }
     var curSrc = currentMediaSrc(entry.el, entry.isFrame);
-    var curPostLink = findPostLink(entry.el, entry.isFrame);
-    if (curSrc !== entry.lastSrc || curPostLink !== entry.lastPostLink) {
+    if (curSrc !== entry.lastSrc) {
       return true;
+    }
+    if (entry.lastPostLinkFromPage) {
+      if (stripFragment(getBaseHref()) !== stripFragment(entry.lastPostLink)) {
+        return true;
+      }
+    } else {
+      var curPostLink = findPostLink(entry.el, entry.isFrame);
+      if (curPostLink !== entry.lastPostLink) {
+        return true;
+      }
     }
     if (entry.lastDuration !== null) {
       var curDuration = readVideoDuration(entry.el, entry.isFrame);
@@ -1438,7 +1527,11 @@ const String kVideoButtonsJs = r'''
     }
     var rgba = value.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/);
     if (rgba) {
-      return parseFloat(rgba[1]) === 0;
+      return parseFloat(rgba[1]) < 0.9;
+    }
+    var hsla = value.match(/^hsla\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/);
+    if (hsla) {
+      return parseFloat(hsla[1]) < 0.9;
     }
     return false;
   }
@@ -1448,12 +1541,13 @@ const String kVideoButtonsJs = r'''
     if (!cs) {
       return false;
     }
-    if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) {
+    if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) < 0.9) {
       return true;
     }
-    var bgImg = cs.backgroundImage ? String(cs.backgroundImage) : '';
-    var hasBgImage = bgImg && bgImg !== 'none';
-    if (!hasBgImage && isTransparentColor(cs.backgroundColor)) {
+    var bgImg = cs.backgroundImage ? String(cs.backgroundImage).toLowerCase() : '';
+    var hasGradient = bgImg.indexOf('gradient(') !== -1;
+    var hasNonGradientImage = bgImg && bgImg !== 'none' && !hasGradient;
+    if (!hasNonGradientImage && isTransparentColor(cs.backgroundColor)) {
       return true;
     }
     return false;
@@ -1577,7 +1671,8 @@ const String kVideoButtonsJs = r'''
       topEl === document.body ||
       topEl === document.documentElement ||
       isOwnedNode(topEl) ||
-      isInsideOrEqual(topEl, el)
+      isInsideOrEqual(topEl, el) ||
+      isInsideOrEqual(el, topEl)
     ) {
       return false;
     }
@@ -1632,11 +1727,7 @@ const String kVideoButtonsJs = r'''
   }
 
   function applyViewportScale(entry) {
-    var vv = window.visualViewport;
-    var scale = 1;
-    if (vv && typeof vv.scale === 'number' && isFinite(vv.scale) && vv.scale > 0 && vv.scale < 0.99) {
-      scale = Math.min(4, 1 / vv.scale);
-    }
+    var scale = getViewportScale();
     var transform = scale > 1 ? ('scale(' + scale.toFixed(3) + ')') : '';
     if (entry.btn && entry.btn.style) {
       entry.btn.style.transformOrigin = 'top right';
@@ -1709,11 +1800,16 @@ const String kVideoButtonsJs = r'''
     var cx = elRect.right - 8 - 22;
     var cy = elRect.top + offset + 22;
     var parent = startParent;
+    var climbed = false;
     var guard = 0;
     while (guard < 8) {
       guard++;
       var hit = document.elementFromPoint(cx, cy);
       if (!hit || isOwnedNode(hit) || isSiteControl(hit)) {
+        if (!climbed) {
+          entry.climbedParent = null;
+          entry.climbedZIndex = null;
+        }
         return;
       }
       if (parent === body) {
@@ -1736,6 +1832,9 @@ const String kVideoButtonsJs = r'''
         return;
       }
       parent = nextParent;
+      climbed = true;
+      entry.climbedParent = parent;
+      entry.climbedZIndex = '2147483640';
       if (entry.host.parentNode !== parent && typeof parent.appendChild === 'function') {
         parent.appendChild(entry.host);
       }
@@ -1828,11 +1927,15 @@ const String kVideoButtonsJs = r'''
     if (!hs) {
       return;
     }
-    if (!visible || isFullscreen() || isPlayerCovered(entry.el)) {
+    var covered = isPlayerCovered(entry.el);
+    entry.isCovered = covered;
+    if (!visible || isFullscreen() || covered) {
       hs.display = 'none';
       return;
     }
-    var parent = getHostParent(entry.el);
+    var panelOpen = entry.state === 'choices' || entry.state === 'failed';
+    var keepClimbed = panelOpen && entry.climbedParent && isConnectedNode(entry.climbedParent);
+    var parent = keepClimbed ? entry.climbedParent : getHostParent(entry.el);
     if (!parent) {
       hs.display = 'none';
       return;
@@ -1851,7 +1954,12 @@ const String kVideoButtonsJs = r'''
     var elRect = typeof entry.el.getBoundingClientRect === 'function'
       ? entry.el.getBoundingClientRect()
       : null;
-    applyHostRect(host, elRect, parent, '1000');
+    applyHostRect(
+      host,
+      elRect,
+      parent,
+      keepClimbed ? (entry.climbedZIndex || '2147483640') : '1000'
+    );
 
     var nextTop = computeButtonTopOffset(entry, elRect);
     if (entry.topOffset !== nextTop) {
@@ -1895,6 +2003,8 @@ const String kVideoButtonsJs = r'''
       lastPostLink: null,
       lastPostLinkFromPage: false,
       lastDuration: null,
+      climbedParent: null,
+      climbedZIndex: null,
       topOffset: 8,
       showingAll: false,
       choicesData: null,
@@ -2066,11 +2176,16 @@ const String kVideoButtonsJs = r'''
     }
     isScanning = true;
     try {
-      var shadowRoots = [];
-      collectOpenShadowRoots(document.documentElement || document.body || document, shadowRoots);
       var i;
-      for (i = 0; i < shadowRoots.length; i++) {
-        observeRoot(shadowRoots[i]);
+      if (!initialShadowScanDone) {
+        initialShadowScanDone = true;
+        var found = [];
+        discoverShadowRootsIn(document.documentElement || document.body || document, found);
+        for (i = 0; i < found.length; i++) {
+          observeRoot(found[i]);
+        }
+      } else {
+        pruneDisconnectedShadowRoots();
       }
 
       var allVideos = queryAllDeep(document, 'video');
@@ -2303,10 +2418,48 @@ const String kVideoButtonsJs = r'''
     return false;
   }
 
-  function hasExternalMutation(mutations) {
-    if (!mutations) {
+  function anyEntryCoveredOrOffset() {
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].isCovered || (entries[i].topOffset && entries[i].topOffset > 8)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function nodeMayAffectTrackedPlayer(node) {
+    if (!node || node.nodeType !== 1 || entries.length === 0) {
+      return false;
+    }
+    if (anyEntryCoveredOrOffset()) {
       return true;
     }
+    if (typeof node.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    var r = node.getBoundingClientRect();
+    if (!r || !isFinite(r.width) || !isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+      return false;
+    }
+    for (var i = 0; i < entries.length; i++) {
+      var el = entries[i].el;
+      if (!el || typeof el.getBoundingClientRect !== 'function') {
+        continue;
+      }
+      var er = el.getBoundingClientRect();
+      if (er && intersectionArea(r, er) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function classifyMutations(mutations) {
+    if (!mutations) {
+      return 'scan';
+    }
+    var needsReposition = false;
+    var newlyFoundRoots = [];
     for (var i = 0; i < mutations.length; i++) {
       var m = mutations[i];
       if (!m) {
@@ -2319,10 +2472,13 @@ const String kVideoButtonsJs = r'''
         var attrName = m.attributeName ? String(m.attributeName).toLowerCase() : '';
         if (attrName === 'style' || attrName === 'class' || attrName === 'hidden') {
           if (!targetIsOrContainsPlayer(m.target) && !nodeContainsTrackedPlayer(m.target)) {
+            if (nodeMayAffectTrackedPlayer(m.target)) {
+              needsReposition = true;
+            }
             continue;
           }
         }
-        return true;
+        return 'scan';
       }
       if (m.type === 'childList') {
         if (isOwnedNode(m.target)) {
@@ -2332,23 +2488,44 @@ const String kVideoButtonsJs = r'''
         var removed = m.removedNodes || [];
         var j;
         for (j = 0; j < added.length; j++) {
-          if (!isOwnedNode(added[j]) && targetIsOrContainsPlayer(added[j])) {
-            return true;
+          if (isOwnedNode(added[j])) {
+            continue;
+          }
+          if (added[j] && added[j].nodeType === 1) {
+            discoverShadowRootsIn(added[j], newlyFoundRoots);
+          }
+          if (targetIsOrContainsPlayer(added[j])) {
+            for (var r1 = 0; r1 < newlyFoundRoots.length; r1++) {
+              observeRoot(newlyFoundRoots[r1]);
+            }
+            return 'scan';
+          }
+          if (nodeMayAffectTrackedPlayer(added[j])) {
+            needsReposition = true;
           }
         }
         for (j = 0; j < removed.length; j++) {
-          if (
-            !isOwnedNode(removed[j]) &&
-            (targetIsOrContainsPlayer(removed[j]) || nodeContainsTrackedPlayer(removed[j]))
-          ) {
-            return true;
+          if (isOwnedNode(removed[j])) {
+            continue;
+          }
+          if (targetIsOrContainsPlayer(removed[j]) || nodeContainsTrackedPlayer(removed[j])) {
+            for (var r2 = 0; r2 < newlyFoundRoots.length; r2++) {
+              observeRoot(newlyFoundRoots[r2]);
+            }
+            return 'scan';
+          }
+          if (nodeMayAffectTrackedPlayer(removed[j])) {
+            needsReposition = true;
           }
         }
         continue;
       }
-      return true;
+      return 'scan';
     }
-    return false;
+    for (var r = 0; r < newlyFoundRoots.length; r++) {
+      observeRoot(newlyFoundRoots[r]);
+    }
+    return needsReposition ? 'reposition' : 'none';
   }
 
   function onFullscreenChange() {
@@ -2431,8 +2608,11 @@ const String kVideoButtonsJs = r'''
         if (isScanning) {
           return;
         }
-        if (hasExternalMutation(mutations)) {
+        var kind = classifyMutations(mutations);
+        if (kind === 'scan') {
           scheduleScan();
+        } else if (kind === 'reposition') {
+          scheduleReposition();
         }
       });
       var root = document.documentElement || document.body || document;

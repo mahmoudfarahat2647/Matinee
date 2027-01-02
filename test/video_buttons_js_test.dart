@@ -224,6 +224,54 @@ function listenersFor(node, type) {
 
 function dispatchDomEvent(target, type, opts) {
   opts = opts || {};
+  var chain = [];
+  var cur = target;
+  while (cur) {
+    chain.push(cur);
+    if (cur.parentNode) {
+      cur = cur.parentNode;
+    } else if (cur.nodeType === 11 && cur.host) {
+      cur = cur.host;
+    } else {
+      cur = null;
+    }
+  }
+  chain.push(document);
+  chain.push(window);
+
+  function targetForListener(listenerNode) {
+    // If listenerNode is in the same tree or inside target's shadow root, keep original target.
+    var origRoot = target;
+    while (origRoot && origRoot.parentNode) {
+      origRoot = origRoot.parentNode;
+    }
+    if (!origRoot || origRoot.nodeType !== 11) {
+      return target;
+    }
+    // Check if listenerNode is inside origRoot.
+    var walk = listenerNode;
+    while (walk) {
+      if (walk === origRoot) {
+        return target;
+      }
+      walk = walk.parentNode || null;
+    }
+    // Otherwise retarget to the outermost shadow host.
+    var host = origRoot.host;
+    while (host) {
+      var hr = host;
+      while (hr && hr.parentNode) {
+        hr = hr.parentNode;
+      }
+      if (hr && hr.nodeType === 11 && hr.host) {
+        host = hr.host;
+      } else {
+        break;
+      }
+    }
+    return host || target;
+  }
+
   var evt = {
     type: type,
     target: target,
@@ -231,21 +279,15 @@ function dispatchDomEvent(target, type, opts) {
     defaultPrevented: false,
     stopped: false,
     immediateStopped: false,
+    composedPath: function() { return chain.slice(); },
     preventDefault: function() { this.defaultPrevented = true; },
     stopPropagation: function() { this.stopped = true; },
     stopImmediatePropagation: function() { this.immediateStopped = true; this.stopped = true; }
   };
-  var chain = [];
-  var cur = target;
-  while (cur) {
-    chain.push(cur);
-    cur = cur.parentNode;
-  }
-  chain.push(document);
-  chain.push(window);
   // Capture phase: window -> document -> ancestors -> target.
   for (var i = chain.length - 1; i >= 0; i--) {
     var node = chain[i];
+    evt.target = targetForListener(node);
     var list = listenersFor(node, type);
     for (var j = 0; j < list.length; j++) {
       if (list[j].capture) {
@@ -258,6 +300,7 @@ function dispatchDomEvent(target, type, opts) {
   // Bubble phase: target -> ancestors -> document -> window.
   for (var k = 0; k < chain.length; k++) {
     var bNode = chain[k];
+    evt.target = targetForListener(bNode);
     var bList = listenersFor(bNode, type);
     for (var m = 0; m < bList.length; m++) {
       if (!bList[m].capture) {
@@ -792,7 +835,10 @@ feed.appendChild(mkLink('https://example.com/shared-feed-post', 'Shared'));
 // Card 1 has invalid links, a cross-origin link, an author link, and a post link.
 var card1 = mkEl('div');
 var v1Wrap = mkEl('div');
-var v1 = mkVideo({ src: 'https://cdn.example/v1.mp4' });
+var v1 = mkVideo({
+  src: 'https://cdn.example/v1.mp4',
+  rect: { left: 10, top: 20, right: 330, bottom: 200, width: 320, height: 180 }
+});
 v1Wrap.appendChild(v1);
 card1.appendChild(v1Wrap);
 card1.appendChild(mkLink('#', 'Hash'));
@@ -806,7 +852,10 @@ feed.appendChild(card1);
 
 // Card 2 has no link of its own; must stop at feed and return null.
 var card2 = mkEl('div');
-var v2 = mkVideo({ src: 'https://cdn.example/v2.mp4' });
+var v2 = mkVideo({
+  src: 'https://cdn.example/v2.mp4',
+  rect: { left: 10, top: 240, right: 330, bottom: 420, width: 320, height: 180 }
+});
 card2.appendChild(v2);
 feed.appendChild(card2);
 
@@ -2406,6 +2455,509 @@ process.stdout.write(JSON.stringify({
 
         expect(result['queriesAfterBadge'], 0);
         expect(result['queriesAfterScroll'], 0);
+      },
+    );
+
+    test(
+      'handles retargeted click events from button inside a shadow root via composedPath',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var playerWrap = mkEl('custom-player', {
+  computed: { visibility: 'visible', display: 'block', position: 'relative' }
+});
+var sr = {
+  nodeType: 11,
+  host: playerWrap,
+  parentNode: null,
+  childNodes: [],
+  appendChild: function(child) {
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  },
+  removeChild: function(child) {
+    var idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  },
+  querySelectorAll: function(sel) {
+    var out = [];
+    collectMatching(this, sel, out);
+    return out;
+  }
+};
+var v = mkVideo({ src: 'https://cdn.example/shadow.mp4' });
+sr.appendChild(v);
+playerWrap.shadowRoot = sr;
+document.body.appendChild(playerWrap);
+''',
+          r'''
+// Move the button host into the shadow root (which is what happens when the shadow root has a positioned container).
+var host = findHosts(document.body)[0] || findHosts(sr)[0];
+var btn = host.childNodes[0];
+if (host.parentNode !== sr) {
+  if (host.parentNode) host.parentNode.removeChild(host);
+  sr.appendChild(host);
+}
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({
+  callCount: calls.length,
+  action: calls.length ? calls[0].payload.action : null
+}));
+''',
+        );
+
+        expect(result['callCount'], 1);
+        expect(result['action'], 'tap');
+      },
+    );
+
+    test(
+      'keeps open panel above transparent overlay after reposition and allows picking',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var wrapper = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', position: 'relative' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+wrapper.appendChild(v);
+document.body.appendChild(wrapper);
+
+var transparentOverlay = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+document.elementFromPoint = function(x, y) {
+  var hosts = findHosts(document.body);
+  if (hosts.length > 0 && hosts[0].parentNode === document.body) {
+    return hosts[0].childNodes[0];
+  }
+  return transparentOverlay;
+};
+''',
+          r'''
+var host = findHosts(document.body)[0];
+var btn = host.childNodes[0];
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({
+  state: 'choices',
+  videoId: videoId,
+  requestId: 1,
+  choices: [{ id: 'c1', name: 'Great', description: '1080p', size: '12 MB' }],
+  allOptions: [],
+  showAllOnly: false
+});
+
+// Trigger a scroll reposition while the panel is open.
+var scrollListeners = docListeners['scroll'] || [];
+for (var i = 0; i < scrollListeners.length; i++) {
+  scrollListeners[i].fn({ type: 'scroll', target: document });
+}
+flushTimeouts();
+
+var parentAfterScroll = host.parentNode === document.body;
+var zAfterScroll = host.style.zIndex;
+
+var panel = findPanel(host);
+var greatBtn = findButtonByText(panel, 'Great');
+dispatchDomEvent(greatBtn, 'click', { isTrusted: true });
+
+process.stdout.write(JSON.stringify({
+  parentAfterScroll: parentAfterScroll,
+  zAfterScroll: zAfterScroll,
+  lastAction: calls[calls.length - 1].payload.action,
+  pickedChoice: calls[calls.length - 1].payload.choiceId
+}));
+''',
+        );
+
+        expect(result['parentAfterScroll'], isTrue);
+        expect(result['zAfterScroll'], '2147483640');
+        expect(result['lastAction'], 'pick');
+        expect(result['pickedChoice'], 'c1');
+      },
+    );
+
+    test(
+      'ignores controls gradient, dimmed pause layer, and player container while real popup hides button',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var playerContainer = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', position: 'relative', backgroundColor: 'rgb(0, 0, 0)', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+playerContainer.appendChild(v);
+document.body.appendChild(playerContainer);
+
+var gradientLayer = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'linear-gradient(transparent, rgba(0, 0, 0, 0.7))', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var dimmedPauseLayer = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0.4)', backgroundImage: 'none', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var opaquePopup = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgb(255, 255, 255)', backgroundImage: 'none', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var topEl = gradientLayer;
+document.elementFromPoint = function() { return topEl; };
+''',
+          r'''
+var host = findHosts(document.body)[0];
+var visibleWithGradient = host.style.display !== 'none';
+
+topEl = dimmedPauseLayer;
+window.__matineeVideoButtons.scan();
+var visibleWithDimmed = host.style.display !== 'none';
+
+topEl = playerContainer;
+window.__matineeVideoButtons.scan();
+var visibleWithContainer = host.style.display !== 'none';
+
+topEl = opaquePopup;
+window.__matineeVideoButtons.scan();
+var hiddenWithPopup = host.style.display === 'none';
+
+process.stdout.write(JSON.stringify({
+  visibleWithGradient: visibleWithGradient,
+  visibleWithDimmed: visibleWithDimmed,
+  visibleWithContainer: visibleWithContainer,
+  hiddenWithPopup: hiddenWithPopup
+}));
+''',
+        );
+
+        expect(result['visibleWithGradient'], isTrue);
+        expect(result['visibleWithDimmed'], isTrue);
+        expect(result['visibleWithContainer'], isTrue);
+        expect(result['hiddenWithPopup'], isTrue);
+      },
+    );
+
+    test(
+      'scrolling another video onto screen does not cancel reading started from page URL',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.location.href = 'https://example.com/watch?v=123';
+var v1 = mkVideo({
+  src: 'https://cdn.example/v1.mp4',
+  rect: { left: 0, top: 100, right: 320, bottom: 280, width: 320, height: 180 }
+});
+var v2 = mkVideo({
+  src: 'https://cdn.example/v2.mp4',
+  rect: { left: 0, top: 1200, right: 320, bottom: 1380, width: 320, height: 180 }
+});
+document.body.appendChild(v1);
+document.body.appendChild(v2);
+''',
+          r'''
+var hosts = findHosts(document.body);
+dispatchDomEvent(hosts[0].childNodes[0], 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({ state: 'reading', videoId: videoId, requestId: 1 });
+
+// Scroll brings v2 on screen too.
+v2._rect = { left: 0, top: 320, right: 320, bottom: 500, width: 320, height: 180 };
+var scrollListeners = docListeners['scroll'] || [];
+for (var i = 0; i < scrollListeners.length; i++) {
+  scrollListeners[i].fn({ type: 'scroll', target: document });
+}
+flushTimeouts();
+
+var actions = calls.map(function(c) { return c.payload.action; });
+process.stdout.write(JSON.stringify({
+  postLinkFromPage: calls[0].payload.postLinkFromPage,
+  actions: actions,
+  btnLabel: hosts[0].childNodes[0].getAttribute('aria-label')
+}));
+''',
+        );
+
+        expect(result['postLinkFromPage'], isTrue);
+        expect(result['actions'], <String>['tap']);
+        expect(result['btnLabel'], 'Cancel reading video');
+      },
+    );
+
+    test(
+      'caches discovered shadow roots and avoids full DOM child walk on subsequent scans',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var shadowReads = 0;
+var wrapper = mkEl('div');
+for (var i = 0; i < 20; i++) {
+  var kid = mkEl('span');
+  Object.defineProperty(kid, 'shadowRoot', {
+    get: function() {
+      shadowReads++;
+      return null;
+    }
+  });
+  wrapper.appendChild(kid);
+}
+document.body.appendChild(wrapper);
+''',
+          r'''
+var readsOnInitialScan = shadowReads;
+shadowReads = 0;
+window.__matineeVideoButtons.scan();
+var readsOnRescan = shadowReads;
+process.stdout.write(JSON.stringify({
+  readsOnInitialScan: readsOnInitialScan,
+  readsOnRescan: readsOnRescan
+}));
+''',
+        );
+
+        expect(result['readsOnInitialScan'], 20);
+        expect(result['readsOnRescan'], 0);
+      },
+    );
+
+    test(
+      'ignores Facebook top_level_post_id and mf_story_key in data-ft',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.location.href = 'https://m.facebook.com/feed';
+var c1 = mkEl('div', { attrs: { 'data-ft': '{"top_level_post_id":"1111111"}' } });
+c1.appendChild(mkVideo({ src: 'https://cdn.example/1.mp4', rect: { left: 0, top: 0, right: 320, bottom: 180, width: 320, height: 180 } }));
+document.body.appendChild(c1);
+
+var c2 = mkEl('div', { attrs: { 'data-ft': '{"mf_story_key":"2222222"}' } });
+c2.appendChild(mkVideo({ src: 'https://cdn.example/2.mp4', rect: { left: 0, top: 200, right: 320, bottom: 380, width: 320, height: 180 } }));
+document.body.appendChild(c2);
+
+var c3 = mkEl('div', { attrs: { 'data-ft': '{"video_id":"3333333"}' } });
+c3.appendChild(mkVideo({ src: 'https://cdn.example/3.mp4', rect: { left: 0, top: 400, right: 320, bottom: 580, width: 320, height: 180 } }));
+document.body.appendChild(c3);
+''',
+          r'''
+var hosts = findHosts(document.body);
+for (var i = 0; i < hosts.length; i++) {
+  dispatchDomEvent(hosts[i].childNodes[0], 'click', { isTrusted: true });
+}
+process.stdout.write(JSON.stringify({
+  p1: calls[0].payload.postLink,
+  p2: calls[1].payload.postLink,
+  p3: calls[2].payload.postLink
+}));
+''',
+        );
+
+        expect(result['p1'], isNull);
+        expect(result['p2'], isNull);
+        expect(result['p3'], 'https://m.facebook.com/watch/?v=3333333');
+      },
+    );
+
+    test(
+      'repositions button when popup or site control is added/removed without full querySelectorAll',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 240, width: 320, height: 240 }
+});
+document.body.appendChild(v);
+
+var popupOpen = false;
+var popupEl = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgb(30, 30, 30)', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 240, width: 320, height: 240 }
+});
+document.elementFromPoint = function() {
+  return popupOpen ? popupEl : v;
+};
+
+var queryCount = 0;
+var origQsa = document.querySelectorAll;
+document.querySelectorAll = function(sel) {
+  queryCount++;
+  return origQsa.call(document, sel);
+};
+''',
+          r'''
+var host = findHosts(document.body)[0];
+queryCount = 0;
+
+// Add popup -> button hides cheaply (no querySelectorAll).
+popupOpen = true;
+document.body.appendChild(popupEl);
+observers[0].callback([{ type: 'childList', target: document.body, addedNodes: [popupEl], removedNodes: [] }]);
+flushTimeouts();
+var hiddenAfterPopup = host.style.display === 'none';
+var queriesAfterAdd = queryCount;
+
+// Remove popup -> button reappears cheaply.
+popupOpen = false;
+document.body.removeChild(popupEl);
+observers[0].callback([{ type: 'childList', target: document.body, addedNodes: [], removedNodes: [popupEl] }]);
+flushTimeouts();
+var visibleAfterClose = host.style.display !== 'none';
+var queriesAfterRemove = queryCount;
+
+process.stdout.write(JSON.stringify({
+  hiddenAfterPopup: hiddenAfterPopup,
+  visibleAfterClose: visibleAfterClose,
+  queriesAfterAdd: queriesAfterAdd,
+  queriesAfterRemove: queriesAfterRemove
+}));
+''',
+        );
+
+        expect(result['hiddenAfterPopup'], isTrue);
+        expect(result['visibleAfterClose'], isTrue);
+        expect(result['queriesAfterAdd'], 0);
+        expect(result['queriesAfterRemove'], 0);
+      },
+    );
+
+    test(
+      'divides panel size limits by viewport scale on zoomed-out wide pages',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.visualViewport = { scale: 0.5 };
+var v = mkVideo({
+  src: 'https://cdn.example/wide.mp4',
+  rect: { left: 0, top: 0, right: 480, bottom: 320, width: 480, height: 320 }
+});
+document.body.appendChild(v);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({
+  state: 'choices',
+  videoId: videoId,
+  requestId: 1,
+  choices: [{ id: 'c1', name: 'Great', description: '1080p', size: '12 MB' }],
+  allOptions: [],
+  showAllOnly: false
+});
+var panel = findPanel(host);
+process.stdout.write(JSON.stringify({
+  maxWidth: panel.style.maxWidth,
+  maxHeight: panel.style.maxHeight,
+  transform: panel.style.transform
+}));
+''',
+        );
+
+        // (480 - 16) / 2 = 232px; (320 - 8 - 8) / 2 = 152px
+        expect(result['maxWidth'], '232px');
+        expect(result['maxHeight'], '152px');
+        expect(result['transform'], 'scale(2.000)');
+      },
+    );
+
+    test(
+      'counts stacked overlapping players as a single player for singlePlayer and page URL',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.location.href = 'https://example.com/article/one-video';
+var v1 = mkVideo({
+  src: 'https://cdn.example/base.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 180, width: 320, height: 180 }
+});
+var v2 = mkVideo({
+  src: 'https://cdn.example/top.mp4',
+  rect: { left: 4, top: 4, right: 316, bottom: 176, width: 312, height: 172 }
+});
+document.body.appendChild(v1);
+document.body.appendChild(v2);
+''',
+          r'''
+var hosts = findHosts(document.body);
+var visibleBtn = null;
+for (var i = 0; i < hosts.length; i++) {
+  if (hosts[i].style.display !== 'none') {
+    visibleBtn = hosts[i].childNodes[0];
+  }
+}
+dispatchDomEvent(visibleBtn, 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({
+  singlePlayer: calls[0].payload.singlePlayer,
+  postLink: calls[0].payload.postLink,
+  postLinkFromPage: calls[0].payload.postLinkFromPage
+}));
+''',
+        );
+
+        expect(result['singlePlayer'], isTrue);
+        expect(
+          result['postLink'],
+          'https://example.com/article/one-video',
+        );
+        expect(result['postLinkFromPage'], isTrue);
       },
     );
   });
