@@ -394,8 +394,11 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
 
   /// Forgets the link opened last, along with anything shown about it.
   void _leaveLink({bool notifyVideoButtonEnded = true}) {
-    _videoButtons.cancel(notifyEnded: notifyVideoButtonEnded);
+    _videoButtons.cancel(notifyEnded: false);
     _cancelSharedLinkRead();
+    if (notifyVideoButtonEnded) {
+      _linkCards.onExternalReadEnded();
+    }
   }
 
   /// Cancels any shared or pasted link read without touching video buttons.

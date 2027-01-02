@@ -18,6 +18,7 @@ import 'package:downloader/domain/read_link_use_case.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser/video_button_controller.dart';
 import 'package:downloader/presentation/browser_page.dart';
+import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:downloader/presentation/widgets/video_picker_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -221,9 +222,99 @@ class _FakeSavedFiles implements ISavedFiles {
       };
 }
 
+class _VideoButtonWebViewPlatform extends FakeWebViewPlatform {
+  Object? Function(String source)? onEvaluateJavascript;
+
+  late final _VideoButtonController _vbController = _VideoButtonController(
+    this,
+  );
+
+  @override
+  late final InAppWebViewController controller =
+      InAppWebViewController.fromPlatform(platform: _vbController);
+
+  @override
+  Future<dynamic> callJsHandler(
+    String name, [
+    List<dynamic> args = const <dynamic>[],
+  ]) async => _vbController.jsHandlers[name]?.call(args);
+}
+
+class _VideoButtonController extends PlatformInAppWebViewController {
+  _VideoButtonController(this._platform)
+    : super.implementation(
+        const PlatformInAppWebViewControllerCreationParams(id: 1),
+      );
+
+  final _VideoButtonWebViewPlatform _platform;
+  final Map<String, JavaScriptHandlerCallback> jsHandlers =
+      <String, JavaScriptHandlerCallback>{};
+
+  @override
+  void addJavaScriptHandler({
+    required String handlerName,
+    required JavaScriptHandlerCallback callback,
+  }) {
+    jsHandlers[handlerName] = callback;
+  }
+
+  @override
+  Future<void> loadUrl({
+    required URLRequest urlRequest,
+    Uri? iosAllowingReadAccessTo,
+    WebUri? allowingReadAccessTo,
+  }) async {
+    final String url = urlRequest.url.toString();
+    _platform.currentUrl = url;
+    _platform.loadedUrls.add(url);
+  }
+
+  @override
+  Future<dynamic> evaluateJavascript({
+    required String source,
+    ContentWorld? contentWorld,
+  }) async {
+    _platform.evaluatedScripts.add(source);
+    final Completer<void>? gate = _platform.scriptGate;
+    if (gate != null) await gate.future;
+    final Object? Function(String source)? handler =
+        _platform.onEvaluateJavascript;
+    if (handler != null) return handler(source);
+    return _platform.scriptResults[source];
+  }
+
+  @override
+  Future<WebUri?> getUrl() async {
+    final String? url = _platform.currentUrl;
+    return url == null ? null : WebUri(url);
+  }
+
+  @override
+  Future<String?> getTitle() async {
+    final String? title = _platform.currentTitle;
+    await _platform.titleGate?.future;
+    return title;
+  }
+
+  @override
+  Future<void> pause() async => _platform.isPaused = true;
+
+  @override
+  Future<void> resume() async => _platform.isPaused = false;
+
+  @override
+  Future<bool> canGoBack() async => _platform.historyDepth > 0;
+
+  @override
+  Future<void> goBack() async {
+    _platform.goBackCalls++;
+    if (_platform.historyDepth > 0) _platform.historyDepth--;
+  }
+}
+
 void main() {
   group('VideoButton flow', () {
-    late FakeWebViewPlatform platform;
+    late _VideoButtonWebViewPlatform platform;
     late FakeShareGateway share;
     late WebViewVideoSniffer sniffer;
     late _FakeExtractor extractor;
@@ -239,8 +330,12 @@ void main() {
       void Function(MemoryDownloadStore store)? seedStore,
       bool finishInitialPage = true,
       bool openBrowserTab = true,
+      Object? Function(String source)? onEvaluateJavascript,
     }) async {
-      platform = FakeWebViewPlatform();
+      platform = _VideoButtonWebViewPlatform()
+        ..onEvaluateJavascript =
+            onEvaluateJavascript ??
+            ((String source) => _injectedWrapper.hasMatch(source) ? true : null);
       InAppWebViewPlatform.instance = platform;
       share = FakeShareGateway();
       sniffer = WebViewVideoSniffer();
@@ -707,6 +802,59 @@ void main() {
     );
 
     testWidgets(
+      'submitting an address while a button reads keeps waiting reading row and reads it',
+      (WidgetTester tester) async {
+        await pumpBrowser(
+          tester,
+          seedStore: (MemoryDownloadStore s) {
+            s.rows['old_1'] = const DownloadRecord(
+              id: 'old_1',
+              state: DownloadState.reading,
+              position: 1,
+              title: 'https://old.example/1',
+              pageUrl: 'https://old.example/1',
+            );
+            s.rows['old_2'] = const DownloadRecord(
+              id: 'old_2',
+              state: DownloadState.reading,
+              position: 2,
+              title: 'https://old.example/2',
+              pageUrl: 'https://old.example/2',
+            );
+          },
+        );
+        expect(extractor.urls, <String>['https://old.example/1']);
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+        );
+        expect(extractor.urls, <String>[
+          'https://old.example/1',
+          'https://site.example/post/1',
+        ]);
+
+        // Submit an address in the Browser address bar -> calls _leaveLink().
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(AddressBar),
+            matching: find.byType(TextField),
+          ),
+          'https://other.example/typed',
+        );
+        await tester.tap(find.text('Go'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+
+        expect(store.rows.containsKey('old_2'), isTrue);
+        expect(extractor.urls, contains('https://old.example/2'));
+        expect(_videoButtonUpdates(platform).last['state'], 'idle');
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
       'injects video buttons on onLoadStop even when getUrl differs',
       (WidgetTester tester) async {
         await pumpBrowser(tester, finishInitialPage: false);
@@ -736,6 +884,51 @@ void main() {
 
         expect(_latestInjectedToken(platform), isNotEmpty);
         expect(_hasConfigureCall(platform), isTrue);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'configures theme when new document installs script after earlier injection before load stop',
+      (WidgetTester tester) async {
+        int injectionCalls = 0;
+        await pumpBrowser(
+          tester,
+          finishInitialPage: false,
+          onEvaluateJavascript: (String source) {
+            if (!_injectedWrapper.hasMatch(source)) return null;
+            injectionCalls++;
+            // Call 1 (scan timer on old doc / about:blank): already installed -> false.
+            // Call 2 (onLoadStop on new doc): newly installed -> true.
+            // Call 3 (subsequent scan on new doc): already installed -> false.
+            return injectionCalls == 2;
+          },
+        );
+        platform.evaluatedScripts.clear();
+
+        // First injection runs before the new document exists.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+        expect(injectionCalls, 1);
+        expect(_hasConfigureCall(platform), isFalse);
+
+        // New document finishes loading and reports newly installed (true).
+        platform.finishPage('https://site.example/feed', title: 'Feed');
+        await tester.pump();
+        expect(injectionCalls, 2);
+        expect(
+          platform.evaluatedScripts.where(_configureCall.hasMatch),
+          hasLength(1),
+        );
+
+        // Later scan on the same document reports false and does not reconfigure.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+        expect(injectionCalls, 3);
+        expect(
+          platform.evaluatedScripts.where(_configureCall.hasMatch),
+          hasLength(1),
+        );
         await tearDownPage(tester);
       },
     );

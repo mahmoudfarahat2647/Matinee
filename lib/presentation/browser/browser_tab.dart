@@ -321,9 +321,6 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Counts pages, so that an answer of an earlier one is not used.
   int _pageGeneration = 0;
 
-  /// Page generation for which video buttons and theme were already configured.
-  int _videoButtonsPageGeneration = -1;
-
   bool _canGoBack = false;
   bool _canGoForward = false;
 
@@ -606,28 +603,22 @@ class _BrowserTabState extends State<BrowserTab> {
     required Map<String, String>? theme,
   }) async {
     if (!mounted || generation != _pageGeneration) return;
-    final bool isFirstInjection = _videoButtonsPageGeneration != generation;
     final String? token = widget.videoButtonToken?.call();
-    if (isFirstInjection &&
-        widget.videoButtonToken != null &&
-        (token == null || token.isEmpty)) {
+    if (widget.videoButtonToken != null && (token == null || token.isEmpty)) {
       return;
     }
     final String wrapped =
-        '(function(__mvbToken){\n$kVideoButtonsJs\n})'
+        '(function(__mvbToken){\nreturn $kVideoButtonsJs\n})'
         '(${jsonEncode(token ?? '')});';
-    await controller.evaluateJavascript(source: wrapped);
+    final dynamic result = await controller.evaluateJavascript(source: wrapped);
     if (!mounted || generation != _pageGeneration) return;
-    if (isFirstInjection) {
-      _videoButtonsPageGeneration = generation;
-      if (theme != null) {
-        await controller.evaluateJavascript(
-          source:
-              'window.__matineeVideoButtons && '
-              'window.__matineeVideoButtons.configure('
-              '${jsonEncode(theme)});',
-        );
-      }
+    if (result == true && theme != null) {
+      await controller.evaluateJavascript(
+        source:
+            'window.__matineeVideoButtons && '
+            'window.__matineeVideoButtons.configure('
+            '${jsonEncode(theme)});',
+      );
     }
   }
 
