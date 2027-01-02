@@ -212,6 +212,16 @@ function mkLink(href, text) {
   });
 }
 
+function listenersFor(node, type) {
+  if (node === window) {
+    return winListeners[type] ? winListeners[type].slice() : [];
+  }
+  if (node === document) {
+    return docListeners[type] ? docListeners[type].slice() : [];
+  }
+  return node._listeners && node._listeners[type] ? node._listeners[type].slice() : [];
+}
+
 function dispatchDomEvent(target, type, opts) {
   opts = opts || {};
   var evt = {
@@ -231,10 +241,12 @@ function dispatchDomEvent(target, type, opts) {
     chain.push(cur);
     cur = cur.parentNode;
   }
-  // Capture phase: root -> target.
+  chain.push(document);
+  chain.push(window);
+  // Capture phase: window -> document -> ancestors -> target.
   for (var i = chain.length - 1; i >= 0; i--) {
     var node = chain[i];
-    var list = node._listeners && node._listeners[type] ? node._listeners[type].slice() : [];
+    var list = listenersFor(node, type);
     for (var j = 0; j < list.length; j++) {
       if (list[j].capture) {
         list[j].fn.call(node, evt);
@@ -243,10 +255,10 @@ function dispatchDomEvent(target, type, opts) {
     }
     if (evt.stopped) return evt;
   }
-  // Bubble phase: target -> root.
+  // Bubble phase: target -> ancestors -> document -> window.
   for (var k = 0; k < chain.length; k++) {
     var bNode = chain[k];
-    var bList = bNode._listeners && bNode._listeners[type] ? bNode._listeners[type].slice() : [];
+    var bList = listenersFor(bNode, type);
     for (var m = 0; m < bList.length; m++) {
       if (!bList[m].capture) {
         bList[m].fn.call(bNode, evt);
@@ -287,6 +299,21 @@ MutationObserver.prototype.observe = function(target, options) {
   this.options = options;
 };
 MutationObserver.prototype.disconnect = function() {};
+
+var resizeObservers = [];
+function ResizeObserver(callback) {
+  this.callback = callback;
+  this.observed = [];
+  this.unobserved = [];
+  resizeObservers.push(this);
+}
+ResizeObserver.prototype.observe = function(target) {
+  this.observed.push(target);
+};
+ResizeObserver.prototype.unobserve = function(target) {
+  this.unobserved.push(target);
+};
+ResizeObserver.prototype.disconnect = function() {};
 
 var docEl = mkEl('html');
 var bodyEl = mkEl('body', { rect: { left: 0, top: 0, right: 400, bottom: 800, width: 400, height: 800 } });
@@ -423,10 +450,13 @@ function findButtonByAria(root, ariaLabel) {
 
 Future<Map<String, dynamic>> _runVideoButtonsJs(
   String setupJs,
-  String testJs,
-) async {
-  final String script =
-      '$_fakeDomHarness\n$setupJs\n$kVideoButtonsJs\n$testJs\n';
+  String testJs, {
+  String? token,
+}) async {
+  final String injected = token == null
+      ? kVideoButtonsJs
+      : '(function(__mvbToken){\n$kVideoButtonsJs\n})(${jsonEncode(token)});';
+  final String script = '$_fakeDomHarness\n$setupJs\n$injected\n$testJs\n';
   final ProcessResult result = await Process.run('node', <String>[
     '-e',
     script,
@@ -518,7 +548,8 @@ var hosts = findHosts(document.body);
 var btn = hosts.length ? hosts[0].childNodes[0] : null;
 process.stdout.write(JSON.stringify({
   hostCount: hosts.length,
-  parentPos: card1.style.position,
+  parentPos: card1.style.position === undefined ? null : card1.style.position,
+  hostInBody: hosts[0].parentNode === document.body,
   hostLeft: hosts[0].style.left,
   hostTop: hosts[0].style.top,
   hostWidth: hosts[0].style.width,
@@ -536,7 +567,8 @@ process.stdout.write(JSON.stringify({
         );
 
         expect(result['hostCount'], 1);
-        expect(result['parentPos'], 'relative');
+        expect(result['parentPos'], isNull);
+        expect(result['hostInBody'], isTrue);
         expect(result['hostLeft'], '10px');
         expect(result['hostTop'], '20px');
         expect(result['hostWidth'], '320px');
@@ -640,6 +672,8 @@ process.stdout.write(JSON.stringify({
           r'''
 var siteClicks = 0;
 var sitePointerDowns = 0;
+var docCaptureClicks = 0;
+document.addEventListener('click', function() { docCaptureClicks++; }, true);
 var card = mkEl('div');
 card.addEventListener('click', function() { siteClicks++; }, false);
 card.addEventListener('pointerdown', function() { sitePointerDowns++; }, false);
@@ -656,6 +690,7 @@ dispatchDomEvent(btn, 'click', { isTrusted: false });
 var callsAfterUntrusted = calls.length;
 siteClicks = 0;
 sitePointerDowns = 0;
+docCaptureClicks = 0;
 
 // Verify all 7 events stop propagation, and only non-touch events call preventDefault.
 var evts = ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend'];
@@ -667,7 +702,7 @@ for (var i = 0; i < evts.length; i++) {
   blocked[evtName] = (e.defaultPrevented === expectsPrevent) && e.stopped && e.immediateStopped;
 }
 
-// Open choices panel and verify blank panel tap is also blocked from reaching site.
+// Open choices panel and verify blank panel tap is blocked while scroll gestures stay scrollable.
 var videoId = calls[0].payload.videoId;
 window.__matineeVideoButtons.update({
   state: 'choices',
@@ -680,15 +715,18 @@ window.__matineeVideoButtons.update({
 var panel = findPanel(host);
 var panelClick = dispatchDomEvent(panel, 'click', { isTrusted: true });
 var panelTouch = dispatchDomEvent(panel, 'touchstart', { isTrusted: true });
+var panelPointer = dispatchDomEvent(panel, 'pointerdown', { isTrusted: true });
 
 process.stdout.write(JSON.stringify({
   callsAfterUntrusted: callsAfterUntrusted,
   totalCalls: calls.length,
   siteClicks: siteClicks,
   sitePointerDowns: sitePointerDowns,
+  docCaptureClicks: docCaptureClicks,
   blocked: blocked,
   panelBlocked: panelClick.defaultPrevented && panelClick.stopped && panelClick.immediateStopped,
-  panelTouchBlocked: !panelTouch.defaultPrevented && panelTouch.stopped && panelTouch.immediateStopped
+  panelTouchBlocked: !panelTouch.defaultPrevented && panelTouch.stopped && panelTouch.immediateStopped,
+  panelPointerBlocked: !panelPointer.defaultPrevented && panelPointer.stopped && panelPointer.immediateStopped
 }));
 ''',
         );
@@ -697,8 +735,10 @@ process.stdout.write(JSON.stringify({
         expect(result['totalCalls'], 1);
         expect(result['siteClicks'], 0);
         expect(result['sitePointerDowns'], 0);
+        expect(result['docCaptureClicks'], 0);
         expect(result['panelBlocked'], isTrue);
         expect(result['panelTouchBlocked'], isTrue);
+        expect(result['panelPointerBlocked'], isTrue);
         final Map<String, dynamic> blocked = Map<String, dynamic>.from(
           result['blocked'] as Map<dynamic, dynamic>,
         );
@@ -1249,6 +1289,427 @@ process.stdout.write(JSON.stringify({
           (result['linkChangePayload'] as Map<dynamic, dynamic>)['requestId'],
           21,
         );
+      },
+    );
+
+    test(
+      'returns null postLink when container only has an author link (finding 1)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+card.appendChild(mkVideo({ src: 'https://cdn.example/v.mp4' }));
+card.appendChild(mkLink('/some.author', 'Author'));
+document.body.appendChild(card);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({ postLink: calls[0].payload.postLink }));
+''',
+        );
+
+        expect(result['postLink'], isNull);
+      },
+    );
+
+    test(
+      'stops on multiple distinct post links and merges same post links ignoring fragment (finding 2)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> distinctResult = await _runVideoButtonsJs(
+          r'''
+var main = mkEl('main');
+main.appendChild(mkVideo({ src: 'https://cdn.example/main.mp4' }));
+var related = mkEl('aside');
+related.appendChild(mkLink('/watch?v=A', 'Video A'));
+related.appendChild(mkLink('/watch?v=B', 'Video B'));
+main.appendChild(related);
+document.body.appendChild(main);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({ postLink: calls[0].payload.postLink }));
+''',
+        );
+        expect(distinctResult['postLink'], isNull);
+
+        final Map<String, dynamic> samePostResult = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+card.appendChild(mkVideo({ src: 'https://cdn.example/main.mp4' }));
+card.appendChild(mkLink('/watch?v=A', 'Title'));
+card.appendChild(mkLink('/watch?v=A#comments', 'Comments'));
+document.body.appendChild(card);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({ postLink: calls[0].payload.postLink }));
+''',
+        );
+        expect(samePostResult['postLink'], 'https://example.com/watch?v=A');
+      },
+    );
+
+    test(
+      'cancels reading and refuses stale choices or failed panel when video changes (finding 3)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+var v = mkVideo({ currentSrc: 'https://cdn.example/a.mp4' });
+card.appendChild(v);
+document.body.appendChild(card);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+var btn = host.childNodes[0];
+
+// Case 1: changing currentSrc while reading sends cancel and resets to idle.
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+var vid = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({ state: 'reading', videoId: vid, requestId: 30 });
+v.currentSrc = 'https://cdn.example/b.mp4';
+dispatchDomEvent(v, 'loadedmetadata', { isTrusted: true });
+var readingCancelPayload = calls[calls.length - 1].payload;
+var readingResetAria = btn.getAttribute('aria-label');
+var intervalsAfterCancel = Object.keys(activeIntervals).length;
+
+// Case 2: choices arriving after currentSrc changed since tap do not open a panel.
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+v.currentSrc = 'https://cdn.example/c.mp4';
+window.__matineeVideoButtons.update({
+  state: 'choices',
+  videoId: vid,
+  requestId: 31,
+  choices: [{ id: 'c1', name: 'Great', description: '', size: '10 MB' }],
+  allOptions: [],
+  showAllOnly: false
+});
+var staleChoicesPanel = findPanel(host);
+var staleChoicesPayload = calls[calls.length - 1].payload;
+
+// Case 3: failed arriving after currentSrc changed since tap does not open a panel.
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+v.currentSrc = 'https://cdn.example/d.mp4';
+window.__matineeVideoButtons.update({
+  state: 'failed',
+  videoId: vid,
+  requestId: 32,
+  message: 'Old error',
+  canRetry: true
+});
+var staleFailedPanel = findPanel(host);
+var staleFailedPayload = calls[calls.length - 1].payload;
+
+process.stdout.write(JSON.stringify({
+  readingCancelPayload: readingCancelPayload,
+  readingResetAria: readingResetAria,
+  intervalsAfterCancel: intervalsAfterCancel,
+  staleChoicesPanel: staleChoicesPanel,
+  staleChoicesPayload: staleChoicesPayload,
+  staleFailedPanel: staleFailedPanel,
+  staleFailedPayload: staleFailedPayload
+}));
+''',
+        );
+
+        expect(
+          (result['readingCancelPayload'] as Map<dynamic, dynamic>)['action'],
+          'cancel',
+        );
+        expect(
+          (result['readingCancelPayload'] as Map<dynamic, dynamic>)['requestId'],
+          30,
+        );
+        expect(result['readingResetAria'], 'Download video');
+        expect(result['intervalsAfterCancel'], 0);
+        expect(result['staleChoicesPanel'], isNull);
+        expect(
+          (result['staleChoicesPayload'] as Map<dynamic, dynamic>)['action'],
+          'close',
+        );
+        expect(
+          (result['staleChoicesPayload'] as Map<dynamic, dynamic>)['requestId'],
+          31,
+        );
+        expect(result['staleFailedPanel'], isNull);
+        expect(
+          (result['staleFailedPayload'] as Map<dynamic, dynamic>)['action'],
+          'close',
+        );
+        expect(
+          (result['staleFailedPayload'] as Map<dynamic, dynamic>)['requestId'],
+          32,
+        );
+      },
+    );
+
+    test(
+      'places host in nearest already-positioned ancestor without changing site styles (finding 5)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var outer = mkEl('div', {
+  rect: { left: 20, top: 50, right: 380, bottom: 290, width: 360, height: 240 },
+  computed: { visibility: 'visible', display: 'block', position: 'relative' }
+});
+var inner = mkEl('div', {
+  rect: { left: 20, top: 50, right: 380, bottom: 50, width: 360, height: 0 },
+  computed: { visibility: 'visible', display: 'block', position: 'static' }
+});
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 30, top: 70, right: 350, bottom: 250, width: 320, height: 180 }
+});
+inner.appendChild(v);
+outer.appendChild(inner);
+document.body.appendChild(outer);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+process.stdout.write(JSON.stringify({
+  innerPos: inner.style.position === undefined ? null : inner.style.position,
+  hostInOuter: host.parentNode === outer,
+  hostLeft: host.style.left,
+  hostTop: host.style.top,
+  hostWidth: host.style.width,
+  hostHeight: host.style.height
+}));
+''',
+        );
+
+        expect(result['innerPos'], isNull);
+        expect(result['hostInOuter'], isTrue);
+        expect(result['hostLeft'], '10px');
+        expect(result['hostTop'], '20px');
+        expect(result['hostWidth'], '320px');
+        expect(result['hostHeight'], '180px');
+      },
+    );
+
+    test(
+      'repositions on loadedmetadata/resize/ResizeObserver and detects revealed videos (finding 6)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 300, bottom: 150, width: 300, height: 150 }
+});
+card.appendChild(v);
+var unrelated = mkEl('div');
+var hiddenBox = mkEl('div', {
+  computed: { visibility: 'visible', display: 'none', position: 'static' }
+});
+var revealed = mkVideo({
+  src: 'https://cdn.example/revealed.mp4',
+  computed: { visibility: 'visible', display: 'none', position: 'static' },
+  rect: { left: 0, top: 200, right: 320, bottom: 380, width: 320, height: 180 }
+});
+hiddenBox.appendChild(revealed);
+document.body.appendChild(card);
+document.body.appendChild(unrelated);
+document.body.appendChild(hiddenBox);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+var ro = resizeObservers[0];
+var observedInitial = ro ? ro.observed.indexOf(v) !== -1 : false;
+
+// Move & resize video and fire loadedmetadata without scrolling.
+v._rect = { left: 10, top: 40, right: 370, bottom: 680, width: 360, height: 640 };
+dispatchDomEvent(v, 'loadedmetadata', { isTrusted: true });
+flushTimeouts();
+var afterMeta = {
+  left: host.style.left,
+  top: host.style.top,
+  width: host.style.width,
+  height: host.style.height
+};
+
+// Unrelated style mutation must not schedule a scan.
+observers[0].callback([{ type: 'attributes', attributeName: 'style', target: unrelated }]);
+var timeoutsForUnrelated = pendingTimeouts.length;
+
+// Revealing a video via class/style mutation must add its button without a scroll.
+revealed._computed = { visibility: 'visible', display: 'block', position: 'static' };
+observers[0].callback([{ type: 'attributes', attributeName: 'class', target: hiddenBox }]);
+flushTimeouts();
+var hostCountAfterReveal = findHosts(document.body).length;
+
+// Removing v must unobserve it from ResizeObserver.
+card.removeChild(v);
+window.__matineeVideoButtons.scan();
+var unobservedV = ro ? ro.unobserved.indexOf(v) !== -1 : false;
+
+process.stdout.write(JSON.stringify({
+  observedInitial: observedInitial,
+  afterMeta: afterMeta,
+  timeoutsForUnrelated: timeoutsForUnrelated,
+  hostCountAfterReveal: hostCountAfterReveal,
+  unobservedV: unobservedV
+}));
+''',
+        );
+
+        expect(result['observedInitial'], isTrue);
+        expect(result['afterMeta'], <String, dynamic>{
+          'left': '10px',
+          'top': '40px',
+          'width': '360px',
+          'height': '640px',
+        });
+        expect(result['timeoutsForUnrelated'], 0);
+        expect(result['hostCountAfterReveal'], 2);
+        expect(result['unobservedV'], isTrue);
+      },
+    );
+
+    test(
+      'keeps token in closure, uses captured callHandler, and locks global API (finding 9)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+card.appendChild(mkVideo({ src: 'https://cdn.example/v.mp4' }));
+document.body.appendChild(card);
+''',
+          r'''
+// Tamper with bridge and global API after injection.
+var intercepted = false;
+window.flutter_inappwebview.callHandler = function() { intercepted = true; };
+var originalApi = window.__matineeVideoButtons;
+var originalUpdate = originalApi.update;
+try { window.__matineeVideoButtons = { fake: true }; } catch (e) {}
+try { window.__matineeVideoButtons.update = function() {}; } catch (e) {}
+
+var host = findHosts(document.body)[0];
+var btn = host.childNodes[0];
+
+// Emit tap, cancel, retry, pick, close and confirm all carry the closure token.
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+var vid = calls[calls.length - 1].payload.videoId;
+originalApi.update({ state: 'reading', videoId: vid, requestId: 1 });
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+originalApi.update({ state: 'failed', videoId: vid, requestId: 2, message: 'err', canRetry: true });
+dispatchDomEvent(findButtonByText(findPanel(host), 'Retry'), 'click', { isTrusted: true });
+originalApi.update({
+  state: 'choices',
+  videoId: vid,
+  requestId: 3,
+  choices: [{ id: 'c1', name: 'Great', description: '', size: '5 MB' }],
+  allOptions: [],
+  showAllOnly: false
+});
+dispatchDomEvent(findButtonByText(findPanel(host), 'Great'), 'click', { isTrusted: true });
+originalApi.update({ state: 'failed', videoId: vid, requestId: 4, message: 'err', canRetry: false });
+dispatchDomEvent(findButtonByAria(findPanel(host), 'Close'), 'click', { isTrusted: true });
+
+var tokens = [];
+var actions = [];
+for (var i = 0; i < calls.length; i++) {
+  actions.push(calls[i].payload.action);
+  tokens.push(calls[i].payload.token);
+}
+
+process.stdout.write(JSON.stringify({
+  intercepted: intercepted,
+  apiLocked: window.__matineeVideoButtons === originalApi,
+  updateLocked: window.__matineeVideoButtons.update === originalUpdate,
+  hasTokenOnWindow: Object.prototype.hasOwnProperty.call(window, '__mvbToken'),
+  actions: actions,
+  tokens: tokens
+}));
+''',
+          token: 'tok_abc123',
+        );
+
+        expect(result['intercepted'], isFalse);
+        expect(result['apiLocked'], isTrue);
+        expect(result['updateLocked'], isTrue);
+        expect(result['hasTokenOnWindow'], isFalse);
+        expect(result['actions'], <String>[
+          'tap',
+          'cancel',
+          'retry',
+          'pick',
+          'close',
+        ]);
+        expect(result['tokens'], <String>[
+          'tok_abc123',
+          'tok_abc123',
+          'tok_abc123',
+          'tok_abc123',
+          'tok_abc123',
+        ]);
+      },
+    );
+
+    test(
+      'finds post link on wrapping anchor element in a multi-video grid (finding 10)',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var grid = mkEl('div');
+var a1 = mkLink('/watch/1', '');
+a1.appendChild(mkVideo({ src: 'https://cdn.example/1.mp4' }));
+var a2 = mkLink('/watch/2', '');
+a2.appendChild(mkVideo({ src: 'https://cdn.example/2.mp4' }));
+grid.appendChild(a1);
+grid.appendChild(a2);
+document.body.appendChild(grid);
+''',
+          r'''
+var hosts = findHosts(document.body);
+dispatchDomEvent(hosts[0].childNodes[0], 'click', { isTrusted: true });
+dispatchDomEvent(hosts[1].childNodes[0], 'click', { isTrusted: true });
+process.stdout.write(JSON.stringify({
+  first: calls[0].payload.postLink,
+  second: calls[1].payload.postLink
+}));
+''',
+        );
+
+        expect(result['first'], 'https://example.com/watch/1');
+        expect(result['second'], 'https://example.com/watch/2');
       },
     );
   });
