@@ -71,6 +71,8 @@ const String kVideoButtonsJs = r'''
   var nativeCallHandler = (
     bridge && typeof bridge.callHandler === 'function'
   ) ? bridge.callHandler : null;
+  var observedRoots = [];
+  var mutationObserver = null;
   var resizeObserver = null;
 
   function trimStr(value) {
@@ -89,6 +91,80 @@ const String kVideoButtonsJs = r'''
       }
     }
     return false;
+  }
+
+  function getParentOrHost(node) {
+    if (!node) {
+      return null;
+    }
+    if (node.parentNode) {
+      return node.parentNode;
+    }
+    if (node.nodeType === 11 && node.host) {
+      return node.host;
+    }
+    return null;
+  }
+
+  function isConnectedNode(node) {
+    var cur = node;
+    while (cur) {
+      if (cur === document || cur === document.documentElement) {
+        return true;
+      }
+      cur = getParentOrHost(cur);
+    }
+    return false;
+  }
+
+  function collectOpenShadowRoots(root, out) {
+    if (!root) {
+      return;
+    }
+    if (root.shadowRoot && !arrayContains(out, root.shadowRoot)) {
+      out.push(root.shadowRoot);
+      collectOpenShadowRoots(root.shadowRoot, out);
+    }
+    var list = root.childNodes;
+    if (!list) {
+      return;
+    }
+    for (var i = 0; i < list.length; i++) {
+      var child = list[i];
+      if (child && child.nodeType === 1) {
+        collectOpenShadowRoots(child, out);
+      }
+    }
+  }
+
+  function queryAllDeep(root, selector) {
+    var out = [];
+    if (!root) {
+      return out;
+    }
+    if (typeof root.querySelectorAll === 'function') {
+      var direct = root.querySelectorAll(selector);
+      for (var i = 0; i < direct.length; i++) {
+        out.push(direct[i]);
+      }
+    }
+    var shadowRoots = [];
+    var searchRoot = root === document
+      ? (document.documentElement || document.body || document)
+      : root;
+    collectOpenShadowRoots(searchRoot, shadowRoots);
+    for (var j = 0; j < shadowRoots.length; j++) {
+      var sr = shadowRoots[j];
+      if (typeof sr.querySelectorAll === 'function') {
+        var nested = sr.querySelectorAll(selector);
+        for (var k = 0; k < nested.length; k++) {
+          if (!arrayContains(out, nested[k])) {
+            out.push(nested[k]);
+          }
+        }
+      }
+    }
+    return out;
   }
 
   function findEntryById(videoId) {
@@ -115,7 +191,7 @@ const String kVideoButtonsJs = r'''
       if (cur.__matineeOwned) {
         return true;
       }
-      cur = cur.parentNode;
+      cur = getParentOrHost(cur);
     }
     return false;
   }
@@ -141,9 +217,15 @@ const String kVideoButtonsJs = r'''
       if (cs.display === 'none') {
         return false;
       }
+      if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) {
+        return false;
+      }
     }
     if (el.style) {
       if (el.style.display === 'none' || el.style.visibility === 'hidden') {
+        return false;
+      }
+      if (el.style.opacity !== undefined && el.style.opacity !== '' && parseFloat(el.style.opacity) === 0) {
         return false;
       }
     }
@@ -308,6 +390,9 @@ const String kVideoButtonsJs = r'''
       }
       var tokens = directive.split(/\s+/);
       if (tokens[0] === 'fullscreen') {
+        if (tokens.length > 1 && tokens[1] === "'none'") {
+          return false;
+        }
         return true;
       }
     }
@@ -328,21 +413,62 @@ const String kVideoButtonsJs = r'''
     return !!resolveUrl(getIframeSrc(el), getBaseHref());
   }
 
+  function isRectOnScreen(rect) {
+    if (!rect) {
+      return false;
+    }
+    var vw = typeof window.innerWidth === 'number' && isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : ((document.documentElement && document.documentElement.clientWidth) || 0);
+    var vh = typeof window.innerHeight === 'number' && isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : ((document.documentElement && document.documentElement.clientHeight) || 0);
+    if (vw <= 0 || vh <= 0) {
+      return true;
+    }
+    return rect.right > 0 && rect.bottom > 0 && rect.left < vw && rect.top < vh;
+  }
+
+  function isPlayerOnScreen(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    return isRectOnScreen(el.getBoundingClientRect());
+  }
+
   function countLargePlayersIn(root) {
-    if (!root || typeof root.querySelectorAll !== 'function') {
+    if (!root) {
       return 0;
     }
     var count = 0;
     var i;
-    var vs = root.querySelectorAll('video');
+    var vs = queryAllDeep(root, 'video');
     for (i = 0; i < vs.length; i++) {
       if (isLargeVideo(vs[i])) {
         count++;
       }
     }
-    var fs = root.querySelectorAll('iframe');
+    var fs = queryAllDeep(root, 'iframe');
     for (i = 0; i < fs.length; i++) {
       if (isEligibleIframe(fs[i])) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function countOnScreenLargePlayers() {
+    var count = 0;
+    var i;
+    var vs = queryAllDeep(document, 'video');
+    for (i = 0; i < vs.length; i++) {
+      if (isLargeVideo(vs[i]) && isPlayerOnScreen(vs[i])) {
+        count++;
+      }
+    }
+    var fs = queryAllDeep(document, 'iframe');
+    for (i = 0; i < fs.length; i++) {
+      if (isEligibleIframe(fs[i]) && isPlayerOnScreen(fs[i])) {
         count++;
       }
     }
@@ -363,10 +489,74 @@ const String kVideoButtonsJs = r'''
     );
   }
 
+  function isFrontOrFeedPage(url) {
+    var parts = parseUrlParts(url);
+    if (!parts) {
+      return true;
+    }
+    var qIndex = String(url || '').indexOf('?');
+    var query = qIndex !== -1 ? String(url).slice(qIndex) : '';
+    if (/[?&](v|story_fbid|fbid|video_id)=/i.test(query)) {
+      return false;
+    }
+    var path = (parts.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
+    return (
+      path === '/' ||
+      path === '/home' ||
+      path === '/home.php' ||
+      path === '/feed' ||
+      path === '/index.html' ||
+      path === '/index.php'
+    );
+  }
+
   function stripFragment(url) {
     var s = String(url || '');
     var hashIdx = s.indexOf('#');
     return hashIdx === -1 ? s : s.slice(0, hashIdx);
+  }
+
+  function isFacebookHost(host) {
+    return /(^|\.)facebook\.com$/i.test(String(host || ''));
+  }
+
+  // Spec: Facebook's markup is unconfirmed on real phones; keep this small and
+  // easy to update after device testing.
+  function findFacebookVideoId(el, base) {
+    var parts = parseUrlParts(base);
+    if (!parts || !isFacebookHost(parts.host)) {
+      return null;
+    }
+    var cur = el;
+    var body = document.body || null;
+    var docEl = document.documentElement || null;
+    while (cur && cur !== body && cur !== docEl && cur !== document) {
+      if (cur !== el && countLargePlayersIn(cur) > 1) {
+        return null;
+      }
+      var rawId = getAttr(cur, 'data-video-id');
+      if (rawId && /^\d{5,}$/.test(trimStr(rawId))) {
+        return parts.origin + '/watch/?v=' + trimStr(rawId);
+      }
+      var dataFt = getAttr(cur, 'data-ft');
+      if (dataFt) {
+        var ftMatch = String(dataFt).match(
+          /"(?:video_id|top_level_post_id|mf_story_key)"\s*:\s*"?(\d{5,})"?/
+        );
+        if (ftMatch) {
+          return parts.origin + '/watch/?v=' + ftMatch[1];
+        }
+      }
+      var dataStore = getAttr(cur, 'data-store');
+      if (dataStore) {
+        var dsMatch = String(dataStore).match(/"videoID"\s*:\s*"?(\d{5,})"?/);
+        if (dsMatch) {
+          return parts.origin + '/watch/?v=' + dsMatch[1];
+        }
+      }
+      cur = getParentOrHost(cur);
+    }
+    return null;
   }
 
   function resolveSameOriginPostLink(a, base, pageOrigin) {
@@ -393,13 +583,8 @@ const String kVideoButtonsJs = r'''
     return resolved;
   }
 
-  function findPostLink(el, isFrame) {
-    var base = getBaseHref();
-    if (isFrame) {
-      return resolveUrl(getIframeSrc(el), base);
-    }
-    var pageOrigin = originOf(base);
-    var container = el ? el.parentNode : null;
+  function findContainerPostLink(el, base, pageOrigin) {
+    var container = getParentOrHost(el);
     var body = document.body || null;
     var docEl = document.documentElement || null;
     while (container && container !== body && container !== docEl && container !== document) {
@@ -412,9 +597,7 @@ const String kVideoButtonsJs = r'''
           return selfLink;
         }
       }
-      var links = typeof container.querySelectorAll === 'function'
-        ? container.querySelectorAll('a')
-        : [];
+      var links = queryAllDeep(container, 'a');
       var foundLink = null;
       var foundKey = null;
       for (var i = 0; i < links.length; i++) {
@@ -433,7 +616,56 @@ const String kVideoButtonsJs = r'''
       if (foundLink !== null) {
         return foundLink;
       }
-      container = container.parentNode;
+      container = getParentOrHost(container);
+    }
+    return null;
+  }
+
+  function findPostLinkInfo(el, isFrame) {
+    var base = getBaseHref();
+    if (isFrame) {
+      return {
+        url: resolveUrl(getIframeSrc(el), base),
+        fromPage: false
+      };
+    }
+    var pageOrigin = originOf(base);
+    // 1. Nearest single-video container with one unique same-origin post link.
+    var fromContainer = findContainerPostLink(el, base, pageOrigin);
+    if (fromContainer) {
+      return { url: fromContainer, fromPage: false };
+    }
+    // 2. Video id written by Facebook beside its player.
+    var fromFbId = findFacebookVideoId(el, base);
+    if (fromFbId) {
+      return { url: fromFbId, fromPage: false };
+    }
+    // 3. Page address itself (never a front/feed page).
+    if (!isFrontOrFeedPage(base)) {
+      var totalPlayers = countLargePlayersIn(document);
+      if (
+        totalPlayers === 1 ||
+        (looksLikePostOrVideoLink(base) &&
+          isPlayerOnScreen(el) &&
+          countOnScreenLargePlayers() === 1)
+      ) {
+        return { url: stripFragment(base), fromPage: true };
+      }
+    }
+    return { url: null, fromPage: false };
+  }
+
+  function findPostLink(el, isFrame) {
+    return findPostLinkInfo(el, isFrame).url;
+  }
+
+  function readVideoDuration(el, isFrame) {
+    if (isFrame || !el) {
+      return null;
+    }
+    var d = el.duration;
+    if (typeof d === 'number' && isFinite(d) && d > 0) {
+      return d;
     }
     return null;
   }
@@ -618,7 +850,7 @@ const String kVideoButtonsJs = r'''
       if (cur === root) {
         return true;
       }
-      cur = cur.parentNode;
+      cur = getParentOrHost(cur);
     }
     return false;
   }
@@ -673,7 +905,7 @@ const String kVideoButtonsJs = r'''
       if (cur.__matineeOwned && getAttr(cur, 'role') === 'dialog') {
         return null;
       }
-      cur = cur.parentNode;
+      cur = getParentOrHost(cur);
     }
     return null;
   }
@@ -684,7 +916,7 @@ const String kVideoButtonsJs = r'''
       if (cur.__matineeOwned && getAttr(cur, 'role') === 'dialog') {
         return true;
       }
-      cur = cur.parentNode;
+      cur = getParentOrHost(cur);
     }
     return false;
   }
@@ -744,8 +976,11 @@ const String kVideoButtonsJs = r'''
   }
 
   function snapshotMedia(entry) {
+    var info = findPostLinkInfo(entry.el, entry.isFrame);
     entry.lastSrc = currentMediaSrc(entry.el, entry.isFrame);
-    entry.lastPostLink = findPostLink(entry.el, entry.isFrame);
+    entry.lastPostLink = info.url;
+    entry.lastPostLinkFromPage = info.fromPage;
+    entry.lastDuration = readVideoDuration(entry.el, entry.isFrame);
   }
 
   function renderIdleButton(entry) {
@@ -759,7 +994,7 @@ const String kVideoButtonsJs = r'''
     btn.setAttribute('aria-label', 'Download video');
     var s = btn.style;
     s.position = 'absolute';
-    s.top = '8px';
+    s.top = (entry.topOffset || 8) + 'px';
     s.right = '8px';
     s.width = '44px';
     s.height = '44px';
@@ -783,7 +1018,7 @@ const String kVideoButtonsJs = r'''
     btn.setAttribute('aria-label', 'Cancel reading video');
     var s = btn.style;
     s.position = 'absolute';
-    s.top = '8px';
+    s.top = (entry.topOffset || 8) + 'px';
     s.right = '8px';
     s.width = 'auto';
     s.height = '44px';
@@ -812,6 +1047,8 @@ const String kVideoButtonsJs = r'''
     entry.requestId = null;
     entry.lastSrc = null;
     entry.lastPostLink = null;
+    entry.lastPostLinkFromPage = false;
+    entry.lastDuration = null;
     entry.showingAll = false;
     entry.choicesData = null;
     entry.failedData = null;
@@ -832,8 +1069,9 @@ const String kVideoButtonsJs = r'''
     panel.__matineeOwned = true;
     panel.setAttribute('role', 'dialog');
     var s = panel.style;
+    var topOffset = entry.topOffset || 8;
     s.position = 'absolute';
-    s.top = '8px';
+    s.top = topOffset + 'px';
     s.right = '8px';
     s.boxSizing = 'border-box';
     s.minWidth = '200px';
@@ -855,7 +1093,7 @@ const String kVideoButtonsJs = r'''
         s.minWidth = Math.min(200, maxW) + 'px';
       }
       if (r && isFinite(r.height) && r.height > 0) {
-        s.maxHeight = Math.max(88, Math.floor(r.height - 16)) + 'px';
+        s.maxHeight = Math.max(88, Math.floor(r.height - topOffset - 8)) + 'px';
       }
     }
     return panel;
@@ -1122,7 +1360,16 @@ const String kVideoButtonsJs = r'''
     }
     var curSrc = currentMediaSrc(entry.el, entry.isFrame);
     var curPostLink = findPostLink(entry.el, entry.isFrame);
-    return curSrc !== entry.lastSrc || curPostLink !== entry.lastPostLink;
+    if (curSrc !== entry.lastSrc || curPostLink !== entry.lastPostLink) {
+      return true;
+    }
+    if (entry.lastDuration !== null) {
+      var curDuration = readVideoDuration(entry.el, entry.isFrame);
+      if (curDuration !== null && Math.abs(curDuration - entry.lastDuration) > 3) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function checkVideoChanged(entry) {
@@ -1174,47 +1421,241 @@ const String kVideoButtonsJs = r'''
         return op;
       }
     }
-    var cur = el.parentNode;
+    var cur = getParentOrHost(el);
     while (cur && cur !== document && cur !== document.documentElement && cur !== body) {
       if (isPositioned(cur)) {
         return cur;
       }
-      cur = cur.parentNode;
+      cur = getParentOrHost(cur);
     }
     return body;
   }
 
-  function positionEntry(entry, visible) {
-    var host = entry.host;
-    var hs = host.style;
-    if (!hs) {
-      return;
+  function isTransparentColor(color) {
+    var value = trimStr(color).toLowerCase();
+    if (!value || value === 'transparent') {
+      return true;
     }
-    if (!visible || isFullscreen()) {
-      hs.display = 'none';
-      return;
+    var rgba = value.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/);
+    if (rgba) {
+      return parseFloat(rgba[1]) === 0;
     }
-    var parent = getHostParent(entry.el);
-    if (!parent) {
-      hs.display = 'none';
-      return;
-    }
-    if (host.parentNode !== parent && typeof parent.appendChild === 'function') {
-      parent.appendChild(host);
-    }
-    hs.display = 'block';
-    hs.position = 'absolute';
-    hs.zIndex = '1000';
-    hs.pointerEvents = 'none';
-    hs.boxSizing = 'border-box';
-    hs.margin = '0';
-    hs.padding = '0';
-    hs.border = '0';
-    hs.background = 'transparent';
+    return false;
+  }
 
-    var elRect = typeof entry.el.getBoundingClientRect === 'function'
-      ? entry.el.getBoundingClientRect()
-      : null;
+  function isElementTransparent(el) {
+    var cs = readComputedStyle(el);
+    if (!cs) {
+      return false;
+    }
+    if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) {
+      return true;
+    }
+    var bgImg = cs.backgroundImage ? String(cs.backgroundImage) : '';
+    var hasBgImage = bgImg && bgImg !== 'none';
+    if (!hasBgImage && isTransparentColor(cs.backgroundColor)) {
+      return true;
+    }
+    return false;
+  }
+
+  function intersectionArea(a, b) {
+    var left = Math.max(a.left, b.left);
+    var right = Math.min(a.right, b.right);
+    var top = Math.max(a.top, b.top);
+    var bottom = Math.min(a.bottom, b.bottom);
+    if (right <= left || bottom <= top) {
+      return 0;
+    }
+    return (right - left) * (bottom - top);
+  }
+
+  function rectsOverlapSubstantially(a, b) {
+    if (!a || !b) {
+      return false;
+    }
+    var areaA = a.width * a.height;
+    var areaB = b.width * b.height;
+    var minArea = Math.min(areaA, areaB);
+    if (minArea <= 0) {
+      return false;
+    }
+    return intersectionArea(a, b) >= minArea * 0.6;
+  }
+
+  function getHitElementsAt(x, y) {
+    if (typeof document.elementsFromPoint === 'function') {
+      var list = document.elementsFromPoint(x, y);
+      if (isArray(list)) {
+        return list;
+      }
+      if (list && typeof list.length === 'number') {
+        var copy = [];
+        for (var i = 0; i < list.length; i++) {
+          copy.push(list[i]);
+        }
+        return copy;
+      }
+    }
+    if (typeof document.elementFromPoint === 'function') {
+      var one = document.elementFromPoint(x, y);
+      return one ? [one] : [];
+    }
+    return [];
+  }
+
+  function isSiteControl(node) {
+    if (!node || node.nodeType !== 1 || isOwnedNode(node)) {
+      return false;
+    }
+    var tag = node.tagName ? String(node.tagName).toUpperCase() : '';
+    var role = getAttr(node, 'role');
+    var roleLower = role ? String(role).toLowerCase() : '';
+    var isInteractive =
+      tag === 'BUTTON' ||
+      tag === 'A' ||
+      roleLower === 'button' ||
+      roleLower === 'menuitem' ||
+      roleLower === 'link';
+    if (!isInteractive) {
+      return false;
+    }
+    if (typeof node.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    var r = node.getBoundingClientRect();
+    if (!r || !isFinite(r.width) || !isFinite(r.height)) {
+      return false;
+    }
+    return r.width > 0 && r.height > 0 && r.width <= 120 && r.height <= 120;
+  }
+
+  function findSiteControlAt(x, y, playerEl) {
+    var hits = getHitElementsAt(x, y);
+    for (var i = 0; i < hits.length; i++) {
+      var cur = hits[i];
+      var steps = 0;
+      while (
+        cur &&
+        cur !== document.body &&
+        cur !== document.documentElement &&
+        cur !== document &&
+        cur !== playerEl &&
+        steps < 4
+      ) {
+        if (isOwnedNode(cur)) {
+          break;
+        }
+        if (isSiteControl(cur)) {
+          return cur;
+        }
+        cur = getParentOrHost(cur);
+        steps++;
+      }
+    }
+    return null;
+  }
+
+  function isPlayerCovered(el) {
+    if (
+      !el ||
+      typeof document.elementFromPoint !== 'function' ||
+      typeof el.getBoundingClientRect !== 'function'
+    ) {
+      return false;
+    }
+    var rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var topEl = document.elementFromPoint(cx, cy);
+    if (
+      !topEl ||
+      topEl === el ||
+      topEl === document.body ||
+      topEl === document.documentElement ||
+      isOwnedNode(topEl) ||
+      isInsideOrEqual(topEl, el)
+    ) {
+      return false;
+    }
+    if (isElementTransparent(topEl)) {
+      return false;
+    }
+    if (typeof topEl.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    var coverRect = topEl.getBoundingClientRect();
+    if (!coverRect || coverRect.width <= 0 || coverRect.height <= 0) {
+      return false;
+    }
+    return intersectionArea(rect, coverRect) >= rect.width * rect.height * 0.7;
+  }
+
+  function computeButtonTopOffset(entry, elRect) {
+    if (
+      !elRect ||
+      (typeof document.elementsFromPoint !== 'function' &&
+        typeof document.elementFromPoint !== 'function')
+    ) {
+      return 8;
+    }
+    var offset = 8;
+    var btnSize = 44;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      var btnLeft = elRect.right - 8 - btnSize;
+      var btnTop = elRect.top + offset;
+      var btnRight = elRect.right - 8;
+      var btnBottom = btnTop + btnSize;
+      if (btnBottom > elRect.bottom - 4) {
+        break;
+      }
+      var control =
+        findSiteControlAt(btnLeft + btnSize / 2, btnTop + btnSize / 2, entry.el) ||
+        findSiteControlAt(btnRight - 8, btnTop + 8, entry.el);
+      if (!control) {
+        break;
+      }
+      var cr = control.getBoundingClientRect();
+      if (!cr || cr.bottom <= btnTop || cr.top >= btnBottom || cr.right <= btnLeft || cr.left >= btnRight) {
+        break;
+      }
+      var nextOffset = Math.ceil(cr.bottom - elRect.top + 8);
+      if (nextOffset <= offset || nextOffset + btnSize > elRect.height - 4) {
+        break;
+      }
+      offset = nextOffset;
+    }
+    return offset;
+  }
+
+  function applyViewportScale(entry) {
+    var vv = window.visualViewport;
+    var scale = 1;
+    if (vv && typeof vv.scale === 'number' && isFinite(vv.scale) && vv.scale > 0 && vv.scale < 0.99) {
+      scale = Math.min(4, 1 / vv.scale);
+    }
+    var transform = scale > 1 ? ('scale(' + scale.toFixed(3) + ')') : '';
+    if (entry.btn && entry.btn.style) {
+      entry.btn.style.transformOrigin = 'top right';
+      entry.btn.style.webkitTransformOrigin = 'top right';
+      entry.btn.style.transform = transform;
+      entry.btn.style.webkitTransform = transform;
+    }
+    if (entry.panel && entry.panel.style) {
+      entry.panel.style.transformOrigin = 'top right';
+      entry.panel.style.webkitTransformOrigin = 'top right';
+      entry.panel.style.transform = transform;
+      entry.panel.style.webkitTransform = transform;
+    }
+  }
+
+  function applyHostRect(host, elRect, parent, zIndex) {
+    var hs = host.style;
+    hs.position = 'absolute';
+    hs.zIndex = zIndex;
     var parentRect = typeof parent.getBoundingClientRect === 'function'
       ? parent.getBoundingClientRect()
       : null;
@@ -1251,6 +1692,182 @@ const String kVideoButtonsJs = r'''
     }
   }
 
+  function climbAboveTransparentOverlay(entry, elRect, startParent) {
+    if (
+      !elRect ||
+      typeof document.elementFromPoint !== 'function' ||
+      entry.state === 'choices' ||
+      entry.state === 'failed'
+    ) {
+      return;
+    }
+    var body = document.body || document.documentElement || null;
+    if (!body) {
+      return;
+    }
+    var offset = entry.topOffset || 8;
+    var cx = elRect.right - 8 - 22;
+    var cy = elRect.top + offset + 22;
+    var parent = startParent;
+    var guard = 0;
+    while (guard < 8) {
+      guard++;
+      var hit = document.elementFromPoint(cx, cy);
+      if (!hit || isOwnedNode(hit) || isSiteControl(hit)) {
+        return;
+      }
+      if (parent === body) {
+        return;
+      }
+      var nextParent = getParentOrHost(parent);
+      while (
+        nextParent &&
+        nextParent !== body &&
+        nextParent !== document &&
+        nextParent !== document.documentElement &&
+        !isPositioned(nextParent)
+      ) {
+        nextParent = getParentOrHost(nextParent);
+      }
+      if (!nextParent || nextParent === document || nextParent === document.documentElement) {
+        nextParent = body;
+      }
+      if (nextParent === parent) {
+        return;
+      }
+      parent = nextParent;
+      if (entry.host.parentNode !== parent && typeof parent.appendChild === 'function') {
+        parent.appendChild(entry.host);
+      }
+      applyHostRect(entry.host, elRect, parent, '2147483640');
+    }
+  }
+
+  function effectiveZIndex(el) {
+    var cur = el;
+    var maxZ = 0;
+    var steps = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && steps < 6) {
+      var cs = readComputedStyle(cur);
+      var z = cs && cs.zIndex ? parseInt(cs.zIndex, 10) : 0;
+      if (isFinite(z) && z > maxZ) {
+        maxZ = z;
+      }
+      cur = getParentOrHost(cur);
+      steps++;
+    }
+    return maxZ;
+  }
+
+  function entryPriority(entry, index) {
+    var score = 0;
+    if (entry.state !== 'idle') {
+      score += 1000000;
+    }
+    if (!entry.isFrame && entry.el && !entry.el.paused && entry.el.readyState > 0) {
+      score += 100000;
+    }
+    if (currentMediaSrc(entry.el, entry.isFrame)) {
+      score += 10000;
+    }
+    score += Math.min(9000, effectiveZIndex(entry.el));
+    score += index * 0.001;
+    return score;
+  }
+
+  function computeSuppressedEntries(list) {
+    var suppressed = [];
+    var rects = [];
+    var i;
+    var j;
+    for (i = 0; i < list.length; i++) {
+      var e = list[i];
+      suppressed.push(false);
+      rects.push(
+        e.el && typeof e.el.getBoundingClientRect === 'function'
+          ? e.el.getBoundingClientRect()
+          : null
+      );
+    }
+    for (i = 0; i < list.length; i++) {
+      if (suppressed[i] || !rects[i]) {
+        continue;
+      }
+      var visibleI = list[i].isFrame
+        ? isEligibleIframe(list[i].el)
+        : isLargeVideo(list[i].el);
+      if (!visibleI) {
+        continue;
+      }
+      for (j = i + 1; j < list.length; j++) {
+        if (suppressed[j] || !rects[j]) {
+          continue;
+        }
+        var visibleJ = list[j].isFrame
+          ? isEligibleIframe(list[j].el)
+          : isLargeVideo(list[j].el);
+        if (!visibleJ) {
+          continue;
+        }
+        if (rectsOverlapSubstantially(rects[i], rects[j])) {
+          if (entryPriority(list[j], j) > entryPriority(list[i], i)) {
+            suppressed[i] = true;
+            break;
+          } else {
+            suppressed[j] = true;
+          }
+        }
+      }
+    }
+    return suppressed;
+  }
+
+  function positionEntry(entry, visible) {
+    var host = entry.host;
+    var hs = host.style;
+    if (!hs) {
+      return;
+    }
+    if (!visible || isFullscreen() || isPlayerCovered(entry.el)) {
+      hs.display = 'none';
+      return;
+    }
+    var parent = getHostParent(entry.el);
+    if (!parent) {
+      hs.display = 'none';
+      return;
+    }
+    if (host.parentNode !== parent && typeof parent.appendChild === 'function') {
+      parent.appendChild(host);
+    }
+    hs.display = 'block';
+    hs.pointerEvents = 'none';
+    hs.boxSizing = 'border-box';
+    hs.margin = '0';
+    hs.padding = '0';
+    hs.border = '0';
+    hs.background = 'transparent';
+
+    var elRect = typeof entry.el.getBoundingClientRect === 'function'
+      ? entry.el.getBoundingClientRect()
+      : null;
+    applyHostRect(host, elRect, parent, '1000');
+
+    var nextTop = computeButtonTopOffset(entry, elRect);
+    if (entry.topOffset !== nextTop) {
+      entry.topOffset = nextTop;
+      if (entry.btn && entry.btn.style) {
+        entry.btn.style.top = nextTop + 'px';
+      }
+      if (entry.panel && entry.panel.style) {
+        entry.panel.style.top = nextTop + 'px';
+      }
+    }
+
+    climbAboveTransparentOverlay(entry, elRect, parent);
+    applyViewportScale(entry);
+  }
+
   function createEntry(el, isFrame) {
     var host = document.createElement('div');
     host.__matineeOwned = true;
@@ -1276,6 +1893,9 @@ const String kVideoButtonsJs = r'''
       requestId: null,
       lastSrc: null,
       lastPostLink: null,
+      lastPostLinkFromPage: false,
+      lastDuration: null,
+      topOffset: 8,
       showingAll: false,
       choicesData: null,
       failedData: null,
@@ -1304,6 +1924,8 @@ const String kVideoButtonsJs = r'''
         action: 'tap',
         videoId: entry.id,
         postLink: entry.lastPostLink,
+        postLinkFromPage: entry.lastPostLinkFromPage,
+        videoDuration: entry.lastDuration,
         videoFileUrl: getVideoFileUrl(entry.el, entry.isFrame),
         singlePlayer: countLargePlayersIn(document) === 1
       });
@@ -1312,13 +1934,14 @@ const String kVideoButtonsJs = r'''
     if (!isFrame && typeof el.addEventListener === 'function') {
       entry.onMediaChange = function() {
         checkVideoChanged(entry);
-        scheduleScan();
+        scheduleReposition();
       };
       entry.onResize = function() {
-        scheduleScan();
+        scheduleReposition();
       };
       el.addEventListener('loadedmetadata', entry.onMediaChange, false);
       el.addEventListener('emptied', entry.onMediaChange, false);
+      el.addEventListener('durationchange', entry.onMediaChange, false);
       el.addEventListener('resize', entry.onResize, false);
     }
 
@@ -1347,6 +1970,7 @@ const String kVideoButtonsJs = r'''
       if (entry.onMediaChange) {
         entry.el.removeEventListener('loadedmetadata', entry.onMediaChange, false);
         entry.el.removeEventListener('emptied', entry.onMediaChange, false);
+        entry.el.removeEventListener('durationchange', entry.onMediaChange, false);
       }
       if (entry.onResize) {
         entry.el.removeEventListener('resize', entry.onResize, false);
@@ -1365,29 +1989,102 @@ const String kVideoButtonsJs = r'''
     }
   }
 
+  function notifyRemovedEntry(entry) {
+    if (entry.state === 'reading') {
+      sendToApp({
+        action: 'cancel',
+        videoId: entry.id,
+        requestId: entry.requestId
+      });
+    } else if (entry.state === 'choices' || entry.state === 'failed') {
+      sendToApp({
+        action: 'close',
+        videoId: entry.id,
+        requestId: entry.requestId
+      });
+    }
+    destroyEntry(entry);
+  }
+
+  function observeRoot(root) {
+    if (
+      !mutationObserver ||
+      !root ||
+      typeof mutationObserver.observe !== 'function' ||
+      arrayContains(observedRoots, root)
+    ) {
+      return;
+    }
+    observedRoots.push(root);
+    try {
+      mutationObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src', 'allow', 'allowfullscreen', 'style', 'class', 'hidden']
+      });
+    } catch (e) {}
+  }
+
+  function updateEntryPositions() {
+    var suppressed = computeSuppressedEntries(entries);
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      var visible = !suppressed[i] && (entry.isFrame
+        ? isEligibleIframe(entry.el)
+        : isLargeVideo(entry.el));
+      positionEntry(entry, visible);
+    }
+  }
+
+  function repositionEntries() {
+    if (isScanning) {
+      return;
+    }
+    isScanning = true;
+    try {
+      var kept = [];
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (!isConnectedNode(entry.el)) {
+          notifyRemovedEntry(entry);
+          continue;
+        }
+        checkVideoChanged(entry);
+        kept.push(entry);
+      }
+      entries = kept;
+      updateEntryPositions();
+    } finally {
+      isScanning = false;
+    }
+  }
+
   function scan() {
     if (isScanning || typeof document.querySelectorAll !== 'function') {
       return;
     }
     isScanning = true;
     try {
-      var vs = document.querySelectorAll('video');
-      var fs = document.querySelectorAll('iframe');
-      var allVideos = [];
-      var allFrames = [];
-      var eligible = [];
+      var shadowRoots = [];
+      collectOpenShadowRoots(document.documentElement || document.body || document, shadowRoots);
       var i;
+      for (i = 0; i < shadowRoots.length; i++) {
+        observeRoot(shadowRoots[i]);
+      }
 
-      for (i = 0; i < vs.length; i++) {
-        allVideos.push(vs[i]);
-        if (isLargeVideo(vs[i])) {
-          eligible.push({ el: vs[i], isFrame: false });
+      var allVideos = queryAllDeep(document, 'video');
+      var allFrames = queryAllDeep(document, 'iframe');
+      var eligible = [];
+
+      for (i = 0; i < allVideos.length; i++) {
+        if (isLargeVideo(allVideos[i])) {
+          eligible.push({ el: allVideos[i], isFrame: false });
         }
       }
-      for (i = 0; i < fs.length; i++) {
-        allFrames.push(fs[i]);
-        if (isEligibleIframe(fs[i])) {
-          eligible.push({ el: fs[i], isFrame: true });
+      for (i = 0; i < allFrames.length; i++) {
+        if (isEligibleIframe(allFrames[i])) {
+          eligible.push({ el: allFrames[i], isFrame: true });
         }
       }
 
@@ -1398,27 +2095,10 @@ const String kVideoButtonsJs = r'''
           ? arrayContains(allFrames, entry.el)
           : arrayContains(allVideos, entry.el);
         if (!stillInDom) {
-          if (entry.state === 'reading') {
-            sendToApp({
-              action: 'cancel',
-              videoId: entry.id,
-              requestId: entry.requestId
-            });
-          } else if (entry.state === 'choices' || entry.state === 'failed') {
-            sendToApp({
-              action: 'close',
-              videoId: entry.id,
-              requestId: entry.requestId
-            });
-          }
-          destroyEntry(entry);
+          notifyRemovedEntry(entry);
           continue;
         }
         checkVideoChanged(entry);
-        var visible = entry.isFrame
-          ? isEligibleIframe(entry.el)
-          : isLargeVideo(entry.el);
-        positionEntry(entry, visible);
         kept.push(entry);
       }
       entries = kept;
@@ -1429,6 +2109,7 @@ const String kVideoButtonsJs = r'''
           createEntry(item.el, item.isFrame);
         }
       }
+      updateEntryPositions();
     } finally {
       isScanning = false;
     }
@@ -1573,9 +2254,9 @@ const String kVideoButtonsJs = r'''
     }, 50);
   }
 
-  function scheduleScrollScan() {
+  function scheduleReposition() {
     if (typeof setTimeout !== 'function') {
-      scan();
+      repositionEntries();
       return;
     }
     if (scrollTimer !== null) {
@@ -1583,7 +2264,7 @@ const String kVideoButtonsJs = r'''
     }
     scrollTimer = setTimeout(function() {
       scrollTimer = null;
-      scan();
+      repositionEntries();
     }, 100);
   }
 
@@ -1595,6 +2276,9 @@ const String kVideoButtonsJs = r'''
     if (tag === 'VIDEO' || tag === 'IFRAME') {
       return true;
     }
+    if (node.shadowRoot) {
+      return true;
+    }
     if (typeof node.querySelector === 'function') {
       return !!node.querySelector('video, iframe');
     }
@@ -1603,6 +2287,18 @@ const String kVideoButtonsJs = r'''
         node.querySelectorAll('video').length > 0 ||
         node.querySelectorAll('iframe').length > 0
       );
+    }
+    return false;
+  }
+
+  function nodeContainsTrackedPlayer(node) {
+    if (!node || entries.length === 0) {
+      return false;
+    }
+    for (var i = 0; i < entries.length; i++) {
+      if (isInsideOrEqual(entries[i].el, node)) {
+        return true;
+      }
     }
     return false;
   }
@@ -1622,7 +2318,7 @@ const String kVideoButtonsJs = r'''
         }
         var attrName = m.attributeName ? String(m.attributeName).toLowerCase() : '';
         if (attrName === 'style' || attrName === 'class' || attrName === 'hidden') {
-          if (!targetIsOrContainsPlayer(m.target)) {
+          if (!targetIsOrContainsPlayer(m.target) && !nodeContainsTrackedPlayer(m.target)) {
             continue;
           }
         }
@@ -1636,12 +2332,15 @@ const String kVideoButtonsJs = r'''
         var removed = m.removedNodes || [];
         var j;
         for (j = 0; j < added.length; j++) {
-          if (!isOwnedNode(added[j])) {
+          if (!isOwnedNode(added[j]) && targetIsOrContainsPlayer(added[j])) {
             return true;
           }
         }
         for (j = 0; j < removed.length; j++) {
-          if (!isOwnedNode(removed[j])) {
+          if (
+            !isOwnedNode(removed[j]) &&
+            (targetIsOrContainsPlayer(removed[j]) || nodeContainsTrackedPlayer(removed[j]))
+          ) {
             return true;
           }
         }
@@ -1708,17 +2407,17 @@ const String kVideoButtonsJs = r'''
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('fullscreenchange', onFullscreenChange, false);
     document.addEventListener('webkitfullscreenchange', onFullscreenChange, false);
-    document.addEventListener('scroll', scheduleScrollScan, true);
+    document.addEventListener('scroll', scheduleReposition, true);
   }
   if (typeof window.addEventListener === 'function') {
-    window.addEventListener('resize', scheduleScrollScan, false);
+    window.addEventListener('resize', scheduleReposition, false);
   }
 
   if (typeof ResizeObserver === 'function') {
     try {
       resizeObserver = new ResizeObserver(function() {
         if (!isScanning) {
-          scheduleScan();
+          scheduleReposition();
         }
       });
     } catch (e) {
@@ -1728,7 +2427,7 @@ const String kVideoButtonsJs = r'''
 
   if (typeof MutationObserver === 'function') {
     try {
-      var observer = new MutationObserver(function(mutations) {
+      mutationObserver = new MutationObserver(function(mutations) {
         if (isScanning) {
           return;
         }
@@ -1737,14 +2436,7 @@ const String kVideoButtonsJs = r'''
         }
       });
       var root = document.documentElement || document.body || document;
-      if (root && typeof observer.observe === 'function') {
-        observer.observe(root, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['src', 'allow', 'allowfullscreen', 'style', 'class', 'hidden']
-        });
-      }
+      observeRoot(root);
     } catch (e) {}
   }
 

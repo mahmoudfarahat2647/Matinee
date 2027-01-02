@@ -51,6 +51,7 @@ class VideoButtonController {
   });
 
   static const String _couldNotGetVideoMessage = 'Couldn’t get this video.';
+  static const double _maxPageDurationDiffSeconds = 3.0;
 
   /// Shared link reader used with `LinkCardsController`, or null without engine.
   final ReadLinkUseCase? readLink;
@@ -88,6 +89,8 @@ class VideoButtonController {
   String? _videoId;
   _VideoButtonState _state = _VideoButtonState.idle;
   String? _postLink;
+  bool _postLinkFromPage = false;
+  double? _videoDurationSeconds;
   String? _videoFileUrl;
   bool _singlePlayer = false;
   bool _canRetry = false;
@@ -156,6 +159,10 @@ class VideoButtonController {
     final String? videoId = _nonEmptyString(payload['videoId']);
     if (videoId == null) return;
     final String? postLink = _safeHttpUrl(payload['postLink']);
+    final bool postLinkFromPage = payload['postLinkFromPage'] == true;
+    final double? videoDurationSeconds = _asPositiveDouble(
+      payload['videoDuration'],
+    );
     final String? rawFileUrl = _safeHttpUrl(payload['videoFileUrl']);
     final String? videoFileUrl = rawFileUrl == null
         ? null
@@ -165,6 +172,8 @@ class VideoButtonController {
     _startRead(
       videoId: videoId,
       postLink: postLink,
+      postLinkFromPage: postLinkFromPage,
+      videoDurationSeconds: videoDurationSeconds,
       videoFileUrl: videoFileUrl,
       singlePlayer: singlePlayer,
     );
@@ -225,6 +234,8 @@ class VideoButtonController {
     _startRead(
       videoId: videoId,
       postLink: _postLink,
+      postLinkFromPage: _postLinkFromPage,
+      videoDurationSeconds: _videoDurationSeconds,
       videoFileUrl: _videoFileUrl,
       singlePlayer: _singlePlayer,
     );
@@ -265,6 +276,8 @@ class VideoButtonController {
   void _startRead({
     required String videoId,
     required String? postLink,
+    required bool postLinkFromPage,
+    required double? videoDurationSeconds,
     required String? videoFileUrl,
     required bool singlePlayer,
   }) {
@@ -276,6 +289,8 @@ class VideoButtonController {
     _videoId = videoId;
     _state = _VideoButtonState.reading;
     _postLink = postLink;
+    _postLinkFromPage = postLinkFromPage;
+    _videoDurationSeconds = videoDurationSeconds;
     _videoFileUrl = videoFileUrl;
     _singlePlayer = singlePlayer;
 
@@ -320,7 +335,12 @@ class VideoButtonController {
           _offerOriginalFallback(videoId, requestId);
           return;
         }
-        _offerMediaChoices(videoId, requestId, videos.first);
+        final MediaInfo candidate = videos.first;
+        if (!_durationMatchesPageVideo(candidate)) {
+          _offerOriginalFallback(videoId, requestId);
+          return;
+        }
+        _offerMediaChoices(videoId, requestId, candidate);
       case ReadLinkFailed(:final MediaFailure failure):
         if (failure == MediaFailure.cancelled) {
           _requestId++;
@@ -488,10 +508,22 @@ class VideoButtonController {
     _videoId = null;
     _state = _VideoButtonState.idle;
     _postLink = null;
+    _postLinkFromPage = false;
+    _videoDurationSeconds = null;
     _videoFileUrl = null;
     _singlePlayer = false;
     _canRetry = false;
     _offeredChoices.clear();
+  }
+
+  bool _durationMatchesPageVideo(MediaInfo video) {
+    if (!_postLinkFromPage) return true;
+    final double? playerSeconds = _videoDurationSeconds;
+    final Duration? extracted = video.duration;
+    if (playerSeconds == null || extracted == null) return true;
+    final double extractedSeconds = extracted.inMilliseconds / 1000.0;
+    return (extractedSeconds - playerSeconds).abs() <=
+        _maxPageDurationDiffSeconds;
   }
 
   String _randomHex(int bytes) {
@@ -522,6 +554,13 @@ class VideoButtonController {
   }
 
   static int? _asInt(Object? raw) => raw is int ? raw : null;
+
+  static double? _asPositiveDouble(Object? raw) {
+    if (raw is! num) return null;
+    final double value = raw.toDouble();
+    if (!value.isFinite || value <= 0) return null;
+    return value;
+  }
 
   static String _stripFragment(String url) => url.split('#').first;
 

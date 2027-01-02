@@ -71,12 +71,14 @@ MediaInfo _sampleVideo({
   String title = 'Sample Clip',
   String pageUrl = 'https://site.example/post/1',
   String videoKey = 'site 1',
+  Duration? duration,
   List<MediaOption>? options,
 }) => MediaInfo(
   title: title,
   pageUrl: pageUrl,
   infoFilePath: '/cache/1.json',
   videoKey: videoKey,
+  duration: duration,
   options:
       options ??
       const <MediaOption>[
@@ -407,6 +409,8 @@ void main() {
       WidgetTester tester, {
       required String videoId,
       String? postLink,
+      bool postLinkFromPage = false,
+      double? videoDuration,
       String? videoFileUrl,
       bool singlePlayer = false,
       String? token,
@@ -418,6 +422,8 @@ void main() {
           'action': 'tap',
           'videoId': videoId,
           'postLink': postLink,
+          'postLinkFromPage': postLinkFromPage,
+          'videoDuration': videoDuration,
           'videoFileUrl': videoFileUrl,
           'singlePlayer': singlePlayer,
         },
@@ -1590,5 +1596,122 @@ void main() {
       expect(find.text('2 videos'), findsOneWidget);
       await tearDownPage(tester);
     });
+
+    testWidgets(
+      'page address duration within 3 seconds offers extracted choices',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/watch?v=1',
+          postLinkFromPage: true,
+          videoDuration: 60.0,
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(seconds: 63)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        expect(
+          (choicesMsg['choices'] as List<dynamic>).map(
+            (dynamic c) => (c as Map<String, dynamic>)['name'],
+          ),
+          <String>['Great', 'Good', 'Sound'],
+        );
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'page address duration differing by more than 3 seconds refuses extracted video',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/watch?v=1',
+          postLinkFromPage: true,
+          videoDuration: 60.0,
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(milliseconds: 63100)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> failedMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(failedMsg['state'], 'failed');
+        expect(failedMsg['message'], 'Couldn’t get this video.');
+        expect(failedMsg['canRetry'], isTrue);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'page address duration mismatch falls back to direct file when known',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/watch?v=1',
+          postLinkFromPage: true,
+          videoDuration: 60.0,
+          videoFileUrl: 'https://cdn.example/direct.mp4',
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(seconds: 120)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        expect(
+          (choicesMsg['choices'] as List<dynamic>).map(
+            (dynamic c) => (c as Map<String, dynamic>)['name'],
+          ),
+          <String>['Original'],
+        );
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'container post link still offers extracted video even when durations differ',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+          postLinkFromPage: false,
+          videoDuration: 15.0,
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(seconds: 120)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        expect(
+          (choicesMsg['choices'] as List<dynamic>).map(
+            (dynamic c) => (c as Map<String, dynamic>)['name'],
+          ),
+          <String>['Great', 'Good', 'Sound'],
+        );
+        await tearDownPage(tester);
+      },
+    );
   });
 }
