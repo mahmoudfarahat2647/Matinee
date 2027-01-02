@@ -1354,7 +1354,7 @@ void main() {
       final List<dynamic> choices = choicesMsg['choices'] as List<dynamic>;
       final Map<String, dynamic> original =
           choices.first as Map<String, dynamic>;
-      expect(original['label'], 'Original');
+      expect(original['name'], 'Original');
 
       await platform.callJsHandler('videoButton', <Object?>[
         <String, Object?>{
