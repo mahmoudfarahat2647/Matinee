@@ -212,9 +212,11 @@ void main() {
         const String url = 'https://files.example.com/s/clip.mp4?dl=0';
         await pumpPage(tester);
         share.ctrl.add(url);
-        await tester.pumpAndSettle();
-        sniffer.handleUrl(url, contentType: 'text/html');
         await tester.pump();
+        await tester.pump();
+        sniffer.handleUrl(url, contentType: 'text/html; charset=utf-8');
+        await tester.pump();
+        expect(platform.created, isTrue);
         platform.completeCreation();
         await tester.pumpAndSettle();
 
