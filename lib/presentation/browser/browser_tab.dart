@@ -432,15 +432,25 @@ class _BrowserTabState extends State<BrowserTab> {
   /// video — with an error, so they are cancelled. After a server redirect
   /// there is no page to stay on, so the link's web fallback is opened — once,
   /// because a fallback may redirect straight back to the app link.
+  bool _handleDirectVideoLink(String url) {
+    if (widget.onDirectVideoLink == null) return false;
+    if (!VideoUrlMatcher.isPageUrl(url) ||
+        !VideoUrlMatcher.looksDownloadable(url) ||
+        (widget.isKnownWebPage?.call(url) ?? false)) {
+      return false;
+    }
+    widget.onDirectVideoLink!(url);
+    return true;
+  }
+
   NavigationActionPolicy _navigationPolicy(NavigationAction action) {
     final String url = action.request.url?.toString() ?? '';
     if (!VideoUrlMatcher.isAppDeepLink(url)) {
+      // Only a real user tap may divert a navigation to a download; automatic
+      // redirects or script navigations must never save files on their own.
       if (action.isForMainFrame &&
-          VideoUrlMatcher.isPageUrl(url) &&
-          VideoUrlMatcher.looksDownloadable(url) &&
-          !(widget.isKnownWebPage?.call(url) ?? false) &&
-          widget.onDirectVideoLink != null) {
-        widget.onDirectVideoLink!(url);
+          action.hasGesture == true &&
+          _handleDirectVideoLink(url)) {
         return NavigationActionPolicy.CANCEL;
       }
       if (action.isForMainFrame) _loadFailed = false;
@@ -469,6 +479,7 @@ class _BrowserTabState extends State<BrowserTab> {
 
   /// Opens an address the user chose here: typed, or a recent site.
   void _openFromBrowser(String url) {
+    if (_handleDirectVideoLink(url)) return;
     widget.onAddressSubmitted(url);
     _followedFallbacks.clear();
     _urlCtrl.text = url;

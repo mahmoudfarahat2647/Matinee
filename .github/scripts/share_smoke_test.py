@@ -1689,16 +1689,11 @@ def explain_github_stand_in(folder, server, uid, names):
 
 
 @contextlib.contextmanager
-def github_replaced(folder, apk_path, version):
-    """Sends the app's HTTPS requests to a [GitHubStandIn] on this machine.
-
-    The app itself is not changed: it asks for GitHub's own addresses, and the
-    emulator leads its connections here and trusts the certificate.
-    """
-    ensure_root()
-    server, authority = serve_as_github(folder, apk_path, version)
+def trust_local_https(folder, authority, port, prefix="smoke"):
+    """Routes the app's port-443 traffic to 10.0.2.2:[port] and trusts [authority]."""
     store, remote_authority, script = (
-        f"/data/local/tmp/smoke-{name}" for name in ("cacerts", "ca.pem", "trust.sh")
+        f"/data/local/tmp/{prefix}-{name}"
+        for name in ("cacerts", "ca.pem", "trust.sh")
     )
     names = [
         subprocess.run(
@@ -1707,7 +1702,7 @@ def github_replaced(folder, apk_path, version):
         ).stdout.strip()
         for option in ("-subject_hash_old", "-subject_hash")
     ]
-    local_script = os.path.join(folder, "trust.sh")
+    local_script = os.path.join(folder, f"{prefix}-trust.sh")
     with open(local_script, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(
             TRUST_SCRIPT.replace("STORE", store)
@@ -1717,20 +1712,15 @@ def github_replaced(folder, apk_path, version):
     uid = adb("shell", f"stat -c %u /data/data/{PACKAGE}").strip()
     rule = (
         f"OUTPUT -p tcp --dport 443 -m owner --uid-owner {uid} "
-        f"-j DNAT --to-destination 10.0.2.2:{server.server_port}"
+        f"-j DNAT --to-destination 10.0.2.2:{port}"
     )
     try:
         adb("push", authority, remote_authority)
         adb("push", local_script, script)
         adb("shell", f"sh {script}")
         adb("shell", f"iptables -w -t nat -I {rule}")
-        yield server
-    except BaseException:
-        explain_github_stand_in(folder, server, uid, names)
-        raise
+        yield uid, names
     finally:
-        server.go_on.set()
-        server.shutdown()
         adb("shell", f"iptables -w -t nat -D {rule}", check=False)
         for place in (
             "/system/etc/security/cacerts",
@@ -1742,6 +1732,27 @@ def github_replaced(folder, apk_path, version):
                 f"umount {place}",
                 check=False,
             )
+
+
+@contextlib.contextmanager
+def github_replaced(folder, apk_path, version):
+    """Sends the app's HTTPS requests to a [GitHubStandIn] on this machine.
+
+    The app itself is not changed: it asks for GitHub's own addresses, and the
+    emulator leads its connections here and trusts the certificate.
+    """
+    ensure_root()
+    server, authority = serve_as_github(folder, apk_path, version)
+    try:
+        with trust_local_https(folder, authority, server.server_port) as (uid, names):
+            try:
+                yield server
+            except BaseException:
+                explain_github_stand_in(folder, server, uid, names)
+                raise
+    finally:
+        server.go_on.set()
+        server.shutdown()
 
 
 def button(text):
@@ -2655,49 +2666,14 @@ def local_https_site(folder, directory, host="example.com"):
     server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    store, remote_authority, script = (
-        f"/data/local/tmp/smoke-vb-{name}"
-        for name in ("cacerts", "ca.pem", "trust.sh")
-    )
-    names = [
-        subprocess.run(
-            ["openssl", "x509", "-noout", option, "-in", authority],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        for option in ("-subject_hash_old", "-subject_hash")
-    ]
-    local_script = os.path.join(cert_dir, "trust.sh")
-    with open(local_script, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(
-            TRUST_SCRIPT.replace("STORE", store)
-            .replace("NAMES", " ".join(names))
-            .replace("AUTHORITY", remote_authority)
-        )
-    uid = adb("shell", f"stat -c %u /data/data/{PACKAGE}").strip()
-    rule = (
-        f"OUTPUT -p tcp --dport 443 -m owner --uid-owner {uid} "
-        f"-j DNAT --to-destination 10.0.2.2:{server.server_port}"
-    )
     try:
-        adb("push", authority, remote_authority)
-        adb("push", local_script, script)
-        adb("shell", f"sh {script}")
-        adb("shell", f"iptables -w -t nat -I {rule}")
-        yield server
+        with trust_local_https(
+            cert_dir, authority, server.server_port, prefix="smoke-vb"
+        ):
+            yield server
     finally:
         server.shutdown()
         server.server_close()
-        adb("shell", f"iptables -w -t nat -D {rule}", check=False)
-        for place in (
-            "/system/etc/security/cacerts",
-            "/apex/com.android.conscrypt/cacerts",
-        ):
-            adb(
-                "shell",
-                "nsenter --mount=/proc/$(pidof zygote64)/ns/mnt -- "
-                f"umount {place}",
-                check=False,
-            )
 
 
 def make_video_button_page(folder):
@@ -2786,9 +2762,10 @@ def check_video_button(server, folder):
     before_ids = {r["id"] for r in all_rows(folder)}
 
     with local_https_site(folder, site_dir, host="example.com"):
-        if not on_screen("Paste"):
-            reopen()
-            wait_for("app is on Videos tab", lambda: on_screen("Paste"))
+        # Restart the app so the new process sees the mounted test certificate.
+        adb("shell", f"am force-stop {PACKAGE}")
+        reopen()
+        wait_for("app is on Videos tab", lambda: on_screen("Paste"))
         tap_text("Browser")
         field = wait_for("address bar is shown", find_edit_text, timeout=30)
         tap(field)

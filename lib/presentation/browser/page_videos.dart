@@ -65,6 +65,12 @@ class PageVideos {
   /// Keys of links named like a video that turned out to be web pages.
   final Set<String> _webPageKeys = <String>{};
 
+  /// Keys of direct video links opened from Browser (tapped or typed).
+  ///
+  /// Kept out of [_candidateOrder] so they never replace or masquerade as the
+  /// open page's single player video.
+  final Set<String> _browserDirectKeys = <String>{};
+
   /// Address of the page currently open in the browser, when known.
   String? _currentPageUrl;
 
@@ -109,9 +115,21 @@ class PageVideos {
 
   /// Drops offered videos from the previous page when a new link is opened.
   void beginLink() {
+    _browserDirectKeys.clear();
     _candidateOrder.clear();
     _staleKeys.addAll(_pageKeys);
     _awaitingPage = false;
+  }
+
+  /// Remembers a direct video link opened from the Browser tab without
+  /// clearing the open page's videos or exposing it as a single player video.
+  void beginBrowserDirectLink(String url) {
+    final String key = keyFor(url);
+    if (_webPageKeys.contains(key)) return;
+    if (!_pageKeys.contains(key)) {
+      _browserDirectKeys.add(key);
+    }
+    _pageUrls.putIfAbsent(key, () => url.trim());
   }
 
   /// Marks [url] as a direct video link if it looks downloadable and has not
@@ -146,6 +164,7 @@ class PageVideos {
   /// Its videos go too. The new page's own address stays, since that may be a
   /// video, and so does a direct link the user has yet to download.
   void onPageStarted() {
+    _browserDirectKeys.clear();
     _awaitingPage = false;
     bool isKept(String key) => key == _mainFrameKey || key == _openedVideoLink;
     _staleKeys.addAll(_pageKeys.where((String key) => !isKept(key)));
@@ -188,6 +207,7 @@ class PageVideos {
       }
     } else {
       _unprovenKeys.remove(key);
+      _browserDirectKeys.remove(key);
       final String? pageUrl = _currentPageUrl;
       // A page that changes its address without a load keeps reporting the
       // videos it showed before.
@@ -206,7 +226,7 @@ class PageVideos {
       req.contentType,
     );
     if (isWebPage) {
-      if (key == _openedVideoLink) {
+      if (key == _openedVideoLink || _browserDirectKeys.remove(key)) {
         markAsWebPage(req.url);
         return PageVideoUpdate(changed: true, openAsWebPageUrl: req.url);
       }
@@ -250,17 +270,21 @@ class PageVideos {
   /// Whether a failed direct download of [url] saying the server returned a
   /// web page should open [url] in the browser instead of reporting an error.
   bool shouldOpenFailedDirectDownloadAsWebPage(String url) {
-    return !isWebPage(url) && keyFor(url) == _openedVideoLink;
+    final String key = keyFor(url);
+    return !isWebPage(url) &&
+        (key == _openedVideoLink || _browserDirectKeys.contains(key));
   }
 
-  /// Offers the known video [key] if it is not stale, unproven, or a web page.
+  /// Offers the known video [key] if it is not stale, unproven, a web page, or
+  /// a direct link opened from the Browser tab.
   ///
   /// Returns true when allowed through, even if already present in
   /// [_candidateOrder], so callers cancel any pending "not found" countdown.
   bool _offerCandidate(String key) {
     if (_staleKeys.contains(key) ||
         _webPageKeys.contains(key) ||
-        _unprovenKeys.contains(key)) {
+        _unprovenKeys.contains(key) ||
+        _browserDirectKeys.contains(key)) {
       return false;
     }
     _awaitingPage = false;

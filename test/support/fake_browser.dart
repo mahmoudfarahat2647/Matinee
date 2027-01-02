@@ -109,12 +109,14 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   Future<NavigationActionPolicy?> navigate(
     String url, {
     bool isRedirect = false,
+    bool hasGesture = true,
   }) async => params.shouldOverrideUrlLoading?.call(
     controller,
     NavigationAction(
       request: URLRequest(url: WebUri(url)),
       isForMainFrame: true,
       isRedirect: isRedirect,
+      hasGesture: hasGesture,
     ),
   );
 

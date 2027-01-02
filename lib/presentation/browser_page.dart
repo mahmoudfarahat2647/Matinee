@@ -370,6 +370,15 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
     unawaited(_linkCards.openPageLink(url));
   }
 
+  /// Handles a direct video link tapped or typed in the Browser tab without
+  /// clearing the open page's videos or exposing it as a single player video.
+  void _openBrowserDirectLink(String url) {
+    _leaveLink(notifyVideoButtonEnded: false);
+    _pageVideos.beginBrowserDirectLink(url);
+    _linkCards.onExternalReadEnded();
+    unawaited(_openDirectLink(url));
+  }
+
   /// Forgets the link opened last, along with anything shown about it.
   void _leaveLink({bool notifyVideoButtonEnded = true}) {
     _videoButtons.cancel(notifyEnded: false);
@@ -923,7 +932,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                           setState(_pageVideos.onPageStarted);
                         },
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
-                        onDirectVideoLink: _openLink,
+                        onDirectVideoLink: _openBrowserDirectLink,
                         isKnownWebPage: _pageVideos.isWebPage,
                         onVideoButtonMessage: _videoButtons.handleMessage,
                         videoButtonToken: () => _videoButtons.pageToken,
