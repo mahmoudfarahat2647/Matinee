@@ -14,7 +14,9 @@ import 'package:downloader/domain/i_settings_store.dart';
 import 'package:downloader/domain/i_storage_gateway.dart';
 import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/preferred_quality.dart';
+import 'package:downloader/domain/read_link_use_case.dart';
 import 'package:downloader/infrastructure/webview_video_sniffer.dart';
+import 'package:downloader/presentation/browser/video_button_controller.dart';
 import 'package:downloader/presentation/browser_page.dart';
 import 'package:downloader/presentation/widgets/video_picker_sheet.dart';
 import 'package:flutter/material.dart';
@@ -29,6 +31,16 @@ final RegExp _updateCall = RegExp(
   dotAll: true,
 );
 
+final RegExp _injectedWrapper = RegExp(
+  r'^\(function\(__mvbToken\)\{.*\}\)\(("[^"]*")\);$',
+  dotAll: true,
+);
+
+final RegExp _configureCall = RegExp(
+  r'window\.__matineeVideoButtons\.configure\(.*\);\s*$',
+  dotAll: true,
+);
+
 List<Map<String, dynamic>> _videoButtonUpdates(FakeWebViewPlatform platform) {
   final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
   for (final String script in platform.evaluatedScripts) {
@@ -38,6 +50,21 @@ List<Map<String, dynamic>> _videoButtonUpdates(FakeWebViewPlatform platform) {
   }
   return out;
 }
+
+String? _latestInjectedToken(FakeWebViewPlatform platform) {
+  for (int i = platform.evaluatedScripts.length - 1; i >= 0; i--) {
+    final RegExpMatch? match = _injectedWrapper.firstMatch(
+      platform.evaluatedScripts[i],
+    );
+    if (match != null) {
+      return jsonDecode(match.group(1)!) as String;
+    }
+  }
+  return null;
+}
+
+bool _hasConfigureCall(FakeWebViewPlatform platform) =>
+    platform.evaluatedScripts.any(_configureCall.hasMatch);
 
 MediaInfo _sampleVideo({
   String title = 'Sample Clip',
@@ -204,10 +231,14 @@ void main() {
     late _MemorySettingsStore settings;
     late _FakeSavedFiles savedFiles;
     late InProcessDownloadQueue queue;
+    late String pageToken;
 
     Future<void> pumpBrowser(
       WidgetTester tester, {
       PreferredQuality preferred = PreferredQuality.ask,
+      void Function(MemoryDownloadStore store)? seedStore,
+      bool finishInitialPage = true,
+      bool openBrowserTab = true,
     }) async {
       platform = FakeWebViewPlatform();
       InAppWebViewPlatform.instance = platform;
@@ -215,6 +246,7 @@ void main() {
       sniffer = WebViewVideoSniffer();
       extractor = _FakeExtractor();
       store = MemoryDownloadStore();
+      seedStore?.call(store);
       settings = _MemorySettingsStore()..preferred = preferred;
       savedFiles = _FakeSavedFiles();
       final _FakeStorage storage = _FakeStorage();
@@ -223,6 +255,7 @@ void main() {
         storage: storage,
         store: store,
       );
+      pageToken = '';
       await tester.pumpWidget(
         MaterialApp(
           home: BrowserPage(
@@ -237,18 +270,40 @@ void main() {
           ),
         ),
       );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      if (!openBrowserTab) return;
       await tester.tap(find.text('Browser'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
       platform.completeCreation();
       platform.showPage('https://site.example/feed');
-      platform.finishPage('https://site.example/feed', title: 'Feed');
-      await tester.pump();
-      platform.evaluatedScripts.clear();
+      if (finishInitialPage) {
+        platform.finishPage('https://site.example/feed', title: 'Feed');
+        await tester.pump();
+        pageToken = _latestInjectedToken(platform) ?? '';
+        expect(pageToken, isNotEmpty);
+        platform.evaluatedScripts.clear();
+      }
     }
 
     Future<void> tearDownPage(WidgetTester tester) async {
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 30));
+    }
+
+    Future<void> sendVideoButtonAction(
+      WidgetTester tester,
+      Map<String, Object?> payload, {
+      String? token,
+      bool omitToken = false,
+    }) async {
+      final Map<String, Object?> message = Map<String, Object?>.of(payload);
+      if (!omitToken) {
+        message['token'] = token ?? pageToken;
+      }
+      await platform.callJsHandler('videoButton', <Object?>[message]);
+      await tester.pump();
     }
 
     Future<void> tapButton(
@@ -257,8 +312,11 @@ void main() {
       String? postLink,
       String? videoFileUrl,
       bool singlePlayer = false,
+      String? token,
+      bool omitToken = false,
     }) async {
-      await platform.callJsHandler('videoButton', <Object?>[
+      await sendVideoButtonAction(
+        tester,
         <String, Object?>{
           'action': 'tap',
           'videoId': videoId,
@@ -266,8 +324,9 @@ void main() {
           'videoFileUrl': videoFileUrl,
           'singlePlayer': singlePlayer,
         },
-      ]);
-      await tester.pump();
+        token: token,
+        omitToken: omitToken,
+      );
     }
 
     testWidgets(
@@ -333,15 +392,12 @@ void main() {
       final Map<String, dynamic> good =
           (choicesMsg['choices'] as List<dynamic>)[1] as Map<String, dynamic>;
 
-      await platform.callJsHandler('videoButton', <Object?>[
-        <String, Object?>{
-          'action': 'pick',
-          'videoId': 'mvb_1',
-          'requestId': requestId,
-          'choiceId': good['id'],
-        },
-      ]);
-      await tester.pump();
+      await sendVideoButtonAction(tester, <String, Object?>{
+        'action': 'pick',
+        'videoId': 'mvb_1',
+        'requestId': requestId,
+        'choiceId': good['id'],
+      });
 
       final Map<String, dynamic> idle = _videoButtonUpdates(platform).last;
       expect(idle['state'], 'idle');
@@ -387,14 +443,11 @@ void main() {
       final int requestId =
           _videoButtonUpdates(platform).single['requestId'] as int;
 
-      await platform.callJsHandler('videoButton', <Object?>[
-        <String, Object?>{
-          'action': 'cancel',
-          'videoId': 'mvb_1',
-          'requestId': requestId,
-        },
-      ]);
-      await tester.pump();
+      await sendVideoButtonAction(tester, <String, Object?>{
+        'action': 'cancel',
+        'videoId': 'mvb_1',
+        'requestId': requestId,
+      });
 
       expect(extractor.cancels, 1);
       expect(_videoButtonUpdates(platform).last['state'], 'idle');
@@ -542,6 +595,277 @@ void main() {
     });
 
     testWidgets(
+      'Retry on a failed card while a button reads leaves button idle and card running',
+      (WidgetTester tester) async {
+        await pumpBrowser(
+          tester,
+          seedStore: (MemoryDownloadStore s) {
+            s.rows['fail_1'] = const DownloadRecord(
+              id: 'fail_1',
+              state: DownloadState.failed,
+              position: 1,
+              title: 'Failed Link',
+              pageUrl: 'https://other.example/retry',
+              failureReason: 'No connection. Check your internet.',
+            );
+          },
+        );
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+        );
+        expect(_videoButtonUpdates(platform).last['state'], 'reading');
+
+        await tester.tap(find.text('Videos'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(find.text('Retry'), findsOneWidget);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+
+        expect(extractor.cancels, greaterThanOrEqualTo(1));
+        expect(_videoButtonUpdates(platform).last['state'], 'idle');
+        expect(extractor.urls, <String>[
+          'https://site.example/post/1',
+          'https://other.example/retry',
+        ]);
+
+        // Late button answer stays idle; card retry keeps running.
+        extractor.answers[0].complete(<MediaInfo>[_sampleVideo()]);
+        await tester.pump();
+        expect(_videoButtonUpdates(platform).last['state'], 'idle');
+
+        extractor.answers[1].complete(<MediaInfo>[
+          _sampleVideo(title: 'Retried Card', videoKey: 'other retry'),
+        ]);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(find.text('Always use what I pick'), findsOneWidget);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'video button tapped while leftover reading rows exist gets choices and resumes waiting row afterwards',
+      (WidgetTester tester) async {
+        await pumpBrowser(
+          tester,
+          seedStore: (MemoryDownloadStore s) {
+            s.rows['old_1'] = const DownloadRecord(
+              id: 'old_1',
+              state: DownloadState.reading,
+              position: 1,
+              title: 'https://old.example/1',
+              pageUrl: 'https://old.example/1',
+            );
+            s.rows['old_2'] = const DownloadRecord(
+              id: 'old_2',
+              state: DownloadState.reading,
+              position: 2,
+              title: 'https://old.example/2',
+              pageUrl: 'https://old.example/2',
+            );
+          },
+        );
+        expect(extractor.urls, <String>['https://old.example/1']);
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+        );
+        expect(extractor.cancels, greaterThanOrEqualTo(1));
+        expect(extractor.urls, <String>[
+          'https://old.example/1',
+          'https://site.example/post/1',
+        ]);
+
+        // Even after old_1 settles as superseded, old_2 must wait for the button.
+        extractor.answers[0].complete(<MediaInfo>[
+          _sampleVideo(title: 'Old 1', videoKey: 'old 1'),
+        ]);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(extractor.urls, isNot(contains('https://old.example/2')));
+        expect(_videoButtonUpdates(platform).last['state'], 'reading');
+
+        // Once the video button read finishes, old_2 resumes automatically.
+        extractor.answers[1].complete(<MediaInfo>[
+          _sampleVideo(title: 'Button Video', videoKey: 'site 1'),
+        ]);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(_videoButtonUpdates(platform).last['state'], 'choices');
+        expect(_videoButtonUpdates(platform).last['videoId'], 'mvb_1');
+        expect(extractor.urls, contains('https://old.example/2'));
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'injects video buttons on onLoadStop even when getUrl differs',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester, finishInitialPage: false);
+        platform.evaluatedScripts.clear();
+
+        platform.currentUrl = 'https://site.example/feed?replaced=1';
+        platform.params.onLoadStop?.call(
+          platform.controller,
+          WebUri('https://site.example/feed'),
+        );
+        await tester.pump();
+
+        expect(_latestInjectedToken(platform), isNotEmpty);
+        expect(_hasConfigureCall(platform), isTrue);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'injects video buttons from scan timer when onLoadStop never fires',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester, finishInitialPage: false);
+        platform.evaluatedScripts.clear();
+
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+
+        expect(_latestInjectedToken(platform), isNotEmpty);
+        expect(_hasConfigureCall(platform), isTrue);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'ignores missing or wrong token for every action and rejects old page token',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        final String token1 = pageToken;
+
+        // Missing and wrong token on tap are ignored.
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+          omitToken: true,
+        );
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+          token: 'wrong_token',
+        );
+        expect(extractor.urls, isEmpty);
+        expect(_videoButtonUpdates(platform), isEmpty);
+
+        // Valid tap starts reading; missing/wrong cancel are ignored.
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/post/1',
+        );
+        final int readId =
+            _videoButtonUpdates(platform).last['requestId'] as int;
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'cancel',
+          'videoId': 'mvb_1',
+          'requestId': readId,
+        }, omitToken: true);
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'cancel',
+          'videoId': 'mvb_1',
+          'requestId': readId,
+        }, token: 'wrong_token');
+        expect(extractor.cancels, 0);
+        expect(_videoButtonUpdates(platform).last['state'], 'reading');
+
+        // Choices carry random opaque ids (not predictable c_0 / c_1).
+        extractor.answers.single.complete(<MediaInfo>[_sampleVideo()]);
+        await tester.pump();
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        final Map<String, dynamic> firstChoice =
+            (choicesMsg['choices'] as List<dynamic>).first
+                as Map<String, dynamic>;
+        expect(
+          firstChoice['id'],
+          matches(RegExp(r'^c_[0-9a-f]{16}$')),
+        );
+
+        // Missing/wrong token on pick and close are ignored.
+        for (final String action in <String>['pick', 'close']) {
+          final Map<String, Object?> base = <String, Object?>{
+            'action': action,
+            'videoId': 'mvb_1',
+            'requestId': choicesMsg['requestId'],
+            if (action == 'pick') 'choiceId': firstChoice['id'],
+          };
+          await sendVideoButtonAction(tester, base, omitToken: true);
+          await sendVideoButtonAction(tester, base, token: 'wrong_token');
+        }
+        expect(queue.enqueued, isEmpty);
+        expect(_videoButtonUpdates(platform).last['state'], 'choices');
+
+        // Trigger failed state and verify missing/wrong token on retry are ignored.
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'close',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+        });
+        await tapButton(tester, videoId: 'mvb_fail');
+        final Map<String, dynamic> failed = _videoButtonUpdates(platform).last;
+        expect(failed['state'], 'failed');
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'retry',
+          'videoId': 'mvb_fail',
+          'requestId': failed['requestId'],
+        }, omitToken: true);
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'retry',
+          'videoId': 'mvb_fail',
+          'requestId': failed['requestId'],
+        }, token: 'wrong_token');
+        expect(_videoButtonUpdates(platform).last['state'], 'failed');
+
+        // Navigate to a new page: token rotates and old token stops working.
+        platform.evaluatedScripts.clear();
+        platform.showPage('https://site.example/page2');
+        platform.finishPage('https://site.example/page2', title: 'Page 2');
+        await tester.pump();
+        final String token2 = _latestInjectedToken(platform) ?? '';
+        expect(token2, isNotEmpty);
+        expect(token2, isNot(token1));
+
+        platform.evaluatedScripts.clear();
+        await tapButton(
+          tester,
+          videoId: 'mvb_2',
+          postLink: 'https://site.example/post/2',
+          token: token1,
+        );
+        expect(extractor.urls, <String>['https://site.example/post/1']);
+        expect(_videoButtonUpdates(platform), isEmpty);
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_2',
+          postLink: 'https://site.example/post/2',
+          token: token2,
+        );
+        expect(extractor.urls, <String>[
+          'https://site.example/post/1',
+          'https://site.example/post/2',
+        ]);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
       'missing post link with http(s) video file offers Original with size',
       (WidgetTester tester) async {
         await pumpBrowser(tester);
@@ -564,18 +888,67 @@ void main() {
         expect(original['name'], 'Original');
         expect(original['size'], '4.0 MB');
 
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': choicesMsg['requestId'],
-            'choiceId': original['id'],
-          },
-        ]);
-        await tester.pump();
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+          'choiceId': original['id'],
+        });
 
         final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
         expect(job.request.url, fileUrl);
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'strips fragment from player videoFileUrl so enriched headers and size are kept',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        const String fileUrl = 'https://cdn.example/a.mp4';
+        await platform.request(
+          fileUrl,
+          headers: const <String, String>{
+            'Referer': 'https://site.example/watch/1',
+          },
+        );
+        sniffer.handleUrl(
+          fileUrl,
+          headers: const <String, String>{
+            'Referer': 'https://site.example/watch/1',
+          },
+          contentLength: 6 * 1024 * 1024,
+        );
+        await tester.pump();
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          videoFileUrl: '$fileUrl#t=0.1',
+        );
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        final Map<String, dynamic> original =
+            (choicesMsg['choices'] as List<dynamic>).single
+                as Map<String, dynamic>;
+        expect(original['name'], 'Original');
+        expect(original['size'], '6.0 MB');
+
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+          'choiceId': original['id'],
+        });
+
+        final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
+        expect(job.request.url, fileUrl);
+        expect(
+          job.request.headers?['Referer'],
+          'https://site.example/watch/1',
+        );
         await tearDownPage(tester);
       },
     );
@@ -598,20 +971,74 @@ void main() {
                 as Map<String, dynamic>;
         expect(original['name'], 'Original');
 
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': choicesMsg['requestId'],
-            'choiceId': original['id'],
-          },
-        ]);
-        await tester.pump();
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+          'choiceId': original['id'],
+        });
         final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
         expect(job.request.url, fileUrl);
         await tearDownPage(tester);
       },
     );
+
+    testWidgets(
+      'never offers Original for DASH (.mpd) detected or direct URLs',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        const String dashUrl = 'https://cdn.example/manifest.mpd';
+        await platform.request(dashUrl);
+        await tester.pump();
+
+        await tapButton(tester, videoId: 'mvb_1', singlePlayer: true);
+        Map<String, dynamic> failed = _videoButtonUpdates(platform).last;
+        expect(failed['state'], 'failed');
+        expect(failed['message'], 'Couldn’t get this video.');
+        expect(failed['canRetry'], isTrue);
+
+        await tapButton(tester, videoId: 'mvb_2', videoFileUrl: dashUrl);
+        failed = _videoButtonUpdates(platform).last;
+        expect(failed['state'], 'failed');
+        expect(failed['message'], 'Couldn’t get this video.');
+        expect(failed['canRetry'], isTrue);
+        await tearDownPage(tester);
+      },
+    );
+
+    test('controller never offers Original for needsResolve requests', () {
+      final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
+      final DownloadRequest pending = DownloadRequest(
+        url: 'https://cdn.example/stream',
+        suggestedFileName: 'stream.mp4',
+        detectedAt: DateTime.now(),
+        needsResolve: true,
+      );
+      final VideoButtonController controller = VideoButtonController(
+        readLink: ReadLinkUseCase(_FakeExtractor()),
+        resolveSinglePlayerVideo: () => pending,
+        findDirectRequest: (_) => pending,
+        pageUrlFor: (_) => null,
+        onSendUpdate: sent.add,
+        onBeforeRead: () {},
+        onMediaPicked: ({required MediaInfo video, required MediaOption option}) {},
+        onDirectPicked: ({required DownloadRequest request, String? pageUrl}) {},
+      );
+
+      controller.handleMessage(<Object?>[
+        <String, Object?>{
+          'token': controller.pageToken,
+          'action': 'tap',
+          'videoId': 'mvb_1',
+          'singlePlayer': true,
+        },
+      ]);
+
+      expect(sent.last['state'], 'failed');
+      expect(sent.last['message'], 'Couldn’t get this video.');
+      expect(sent.last['canRetry'], isTrue);
+      controller.dispose();
+    });
 
     testWidgets('non-DRM post link failure falls back to known video file', (
       WidgetTester tester,
@@ -657,14 +1084,11 @@ void main() {
         expect(find.byType(VideoPickerSheet), findsNothing);
 
         // Retry re-runs without opening the picker sheet.
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'retry',
-            'videoId': 'mvb_1',
-            'requestId': failed['requestId'],
-          },
-        ]);
-        await tester.pump();
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'retry',
+          'videoId': 'mvb_1',
+          'requestId': failed['requestId'],
+        });
         final List<Map<String, dynamic>> updates = _videoButtonUpdates(
           platform,
         );
@@ -765,14 +1189,12 @@ void main() {
         ).last;
         final Map<String, dynamic> good =
             (choicesMsg['choices'] as List<dynamic>)[1] as Map<String, dynamic>;
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': choicesMsg['requestId'],
-            'choiceId': good['id'],
-          },
-        ]);
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+          'choiceId': good['id'],
+        });
         await tester.pumpAndSettle();
 
         expect(find.text('Already downloaded'), findsOneWidget);
@@ -823,14 +1245,12 @@ void main() {
       ).last;
       final Map<String, dynamic> good =
           (choicesMsg['choices'] as List<dynamic>)[1] as Map<String, dynamic>;
-      await platform.callJsHandler('videoButton', <Object?>[
-        <String, Object?>{
-          'action': 'pick',
-          'videoId': 'mvb_1',
-          'requestId': choicesMsg['requestId'],
-          'choiceId': good['id'],
-        },
-      ]);
+      await sendVideoButtonAction(tester, <String, Object?>{
+        'action': 'pick',
+        'videoId': 'mvb_1',
+        'requestId': choicesMsg['requestId'],
+        'choiceId': good['id'],
+      });
       await tester.pumpAndSettle();
 
       expect(find.text('Already downloading'), findsOneWidget);
@@ -876,15 +1296,12 @@ void main() {
       ).last;
       final Map<String, dynamic> good =
           (choicesMsg['choices'] as List<dynamic>)[1] as Map<String, dynamic>;
-      await platform.callJsHandler('videoButton', <Object?>[
-        <String, Object?>{
-          'action': 'pick',
-          'videoId': 'mvb_1',
-          'requestId': choicesMsg['requestId'],
-          'choiceId': good['id'],
-        },
-      ]);
-      await tester.pump();
+      await sendVideoButtonAction(tester, <String, Object?>{
+        'action': 'pick',
+        'videoId': 'mvb_1',
+        'requestId': choicesMsg['requestId'],
+        'choiceId': good['id'],
+      });
 
       expect(find.text('Already downloaded'), findsNothing);
       final MediaDownloadJob job = queue.enqueued.single as MediaDownloadJob;
@@ -923,15 +1340,12 @@ void main() {
         );
         final int requestId =
             _videoButtonUpdates(platform).single['requestId'] as int;
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': requestId,
-            'choiceId': 'forged',
-          },
-        ]);
-        await tester.pump();
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': requestId,
+          'choiceId': 'forged',
+        });
         expect(queue.enqueued, isEmpty);
 
         // Complete extraction and try forged choiceId, wrong requestId, wrong videoId.
@@ -943,31 +1357,24 @@ void main() {
         final Map<String, dynamic> good =
             (choicesMsg['choices'] as List<dynamic>)[1] as Map<String, dynamic>;
 
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': requestId,
-            'choiceId': 'forged_id',
-          },
-        ]);
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_1',
-            'requestId': requestId + 99,
-            'choiceId': good['id'],
-          },
-        ]);
-        await platform.callJsHandler('videoButton', <Object?>[
-          <String, Object?>{
-            'action': 'pick',
-            'videoId': 'mvb_other',
-            'requestId': requestId,
-            'choiceId': good['id'],
-          },
-        ]);
-        await tester.pump();
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': requestId,
+          'choiceId': 'forged_id',
+        });
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': requestId + 99,
+          'choiceId': good['id'],
+        });
+        await sendVideoButtonAction(tester, <String, Object?>{
+          'action': 'pick',
+          'videoId': 'mvb_other',
+          'requestId': requestId,
+          'choiceId': good['id'],
+        });
         expect(queue.enqueued, isEmpty);
         // Malformed payload does not throw.
         await platform.callJsHandler('videoButton', <Object?>['not-a-map']);

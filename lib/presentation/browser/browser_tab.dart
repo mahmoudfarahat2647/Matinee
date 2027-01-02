@@ -231,6 +231,7 @@ class BrowserTab extends StatefulWidget {
     required this.onFragmentNavigation,
     required this.onPlayersChecked,
     this.onVideoButtonMessage,
+    this.videoButtonToken,
     this.onPageUrlChanged,
     this.noticeBanner,
     this.recentSites,
@@ -262,6 +263,9 @@ class BrowserTab extends StatefulWidget {
 
   /// Called when the in-page video button script posts a message.
   final ValueChanged<List<dynamic>>? onVideoButtonMessage;
+
+  /// Returns the current page's security token for injected video buttons.
+  final String? Function()? videoButtonToken;
 
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
@@ -316,6 +320,9 @@ class _BrowserTabState extends State<BrowserTab> {
 
   /// Counts pages, so that an answer of an earlier one is not used.
   int _pageGeneration = 0;
+
+  /// Page generation for which video buttons and theme were already configured.
+  int _videoButtonsPageGeneration = -1;
 
   bool _canGoBack = false;
   bool _canGoForward = false;
@@ -509,6 +516,7 @@ class _BrowserTabState extends State<BrowserTab> {
     _urlCtrl.text = url;
     _hideStartPage();
     _loadUrl(url);
+    _restartScanTimer();
   }
 
   /// Handles a new page at [url] replacing the previous one.
@@ -517,7 +525,10 @@ class _BrowserTabState extends State<BrowserTab> {
     _pageGeneration++;
     widget.onPageStarted();
     _followedFallbacks.clear();
-    if (url != null && VideoUrlMatcher.isPageUrl(url)) _hideStartPage();
+    if (url != null && VideoUrlMatcher.isPageUrl(url)) {
+      _hideStartPage();
+      _restartScanTimer();
+    }
     // The answer to this page's own request can arrive before it starts.
     if (_pageError != null && !_loadFailed) setState(() => _pageError = null);
   }
@@ -589,10 +600,53 @@ class _BrowserTabState extends State<BrowserTab> {
   // DOM scan — parses rich objects from videoScanJs
   // ---------------------------------------------------------------------------
 
+  Future<void> _ensureVideoButtonsInjected(
+    InAppWebViewController controller, {
+    required int generation,
+    required Map<String, String>? theme,
+  }) async {
+    if (!mounted || generation != _pageGeneration) return;
+    final bool isFirstInjection = _videoButtonsPageGeneration != generation;
+    final String? token = widget.videoButtonToken?.call();
+    if (isFirstInjection &&
+        widget.videoButtonToken != null &&
+        (token == null || token.isEmpty)) {
+      return;
+    }
+    final String wrapped =
+        '(function(__mvbToken){\n$kVideoButtonsJs\n})'
+        '(${jsonEncode(token ?? '')});';
+    await controller.evaluateJavascript(source: wrapped);
+    if (!mounted || generation != _pageGeneration) return;
+    if (isFirstInjection) {
+      _videoButtonsPageGeneration = generation;
+      if (theme != null) {
+        await controller.evaluateJavascript(
+          source:
+              'window.__matineeVideoButtons && '
+              'window.__matineeVideoButtons.configure('
+              '${jsonEncode(theme)});',
+        );
+      }
+    }
+  }
+
   Future<void> _runDomScan() async {
     final InAppWebViewController? ctrl = _webCtrl;
     final String? script = widget.detector.pageScanScript;
-    if (ctrl == null || script == null) return;
+    if (ctrl == null) return;
+    final int generation = _pageGeneration;
+    final Map<String, String>? theme = mounted ? _videoButtonTheme() : null;
+    if (!_showingStartPage) {
+      try {
+        await _ensureVideoButtonsInjected(
+          ctrl,
+          generation: generation,
+          theme: theme,
+        );
+      } catch (_) {}
+    }
+    if (script == null) return;
     try {
       final dynamic result = await ctrl.evaluateJavascript(source: script);
       final List<dynamic>? items = _parseJsonList(result);
@@ -854,6 +908,7 @@ class _BrowserTabState extends State<BrowserTab> {
                   final bool failed = _loadFailed;
                   _loadFailed = false;
                   if (widget.controller._isPaused) unawaited(_pauseWebView());
+                  final int generation = _pageGeneration;
                   final Map<String, String>? theme = mounted
                       ? _videoButtonTheme()
                       : null;
@@ -861,25 +916,22 @@ class _BrowserTabState extends State<BrowserTab> {
                     final String? loadedUrl = url?.toString();
                     final String? currentUrl = (await controller.getUrl())
                         ?.toString();
+                    if (!mounted || generation != _pageGeneration) return;
                     if (loadedUrl != null && currentUrl == loadedUrl) {
                       final String? hookScript =
                           widget.detector.networkHookScript;
                       if (hookScript != null) {
                         await controller.evaluateJavascript(source: hookScript);
                       }
-                      if (!failed && theme != null) {
-                        await controller.evaluateJavascript(
-                          source: kVideoButtonsJs,
-                        );
-                        await controller.evaluateJavascript(
-                          source:
-                              'window.__matineeVideoButtons && '
-                              'window.__matineeVideoButtons.configure('
-                              '${jsonEncode(theme)});',
-                        );
-                      }
                       _restartScanTimer();
                       if (!failed) unawaited(_recordSite(controller, loadedUrl));
+                    }
+                    if (!failed && !_showingStartPage) {
+                      await _ensureVideoButtonsInjected(
+                        controller,
+                        generation: generation,
+                        theme: theme,
+                      );
                     }
                   } catch (_) {}
                 },

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:downloader/domain/download_request.dart';
 import 'package:downloader/domain/i_media_extractor.dart';
@@ -7,6 +8,7 @@ import 'package:downloader/domain/media_info.dart';
 import 'package:downloader/domain/quality_choices.dart';
 import 'package:downloader/domain/read_link_use_case.dart';
 import 'package:downloader/domain/saved_video_format.dart';
+import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:flutter/foundation.dart';
 
 enum _VideoButtonState { idle, reading, choices, failed }
@@ -33,7 +35,7 @@ class _DirectOfferedChoice extends _OfferedChoice {
 ///
 /// Receives untrusted messages from the injected page script via
 /// [handleMessage], reads post links through the shared [ReadLinkUseCase], and
-/// only accepts choices that were issued for the active request.
+/// only accepts choices that were issued for the active request and token.
 class VideoButtonController {
   /// Creates a controller for the Browser tab's in-page video buttons.
   VideoButtonController({
@@ -45,6 +47,7 @@ class VideoButtonController {
     required this.onBeforeRead,
     required this.onMediaPicked,
     required this.onDirectPicked,
+    this.onReadEnded,
   });
 
   static const String _couldNotGetVideoMessage = 'Couldn’t get this video.';
@@ -76,8 +79,12 @@ class VideoButtonController {
   final void Function({required DownloadRequest request, String? pageUrl})
   onDirectPicked;
 
+  /// Called when a video button read finishes without starting a newer read.
+  final VoidCallback? onReadEnded;
+
+  final Random _random = Random.secure();
+  late String _pageToken = _randomHex(16);
   int _requestId = 0;
-  int _nextChoiceId = 0;
   String? _videoId;
   _VideoButtonState _state = _VideoButtonState.idle;
   String? _postLink;
@@ -88,14 +95,26 @@ class VideoButtonController {
   final Map<String, _OfferedChoice> _offeredChoices =
       <String, _OfferedChoice>{};
 
+  /// Per-page cryptographic token required on every incoming JS message.
+  String get pageToken => _pageToken;
+
+  /// Whether a video button read is currently in progress.
+  bool get isReading => _state == _VideoButtonState.reading;
+
+  /// Generates and returns a fresh per-page security token.
+  String rotatePageToken() => _pageToken = _randomHex(16);
+
   /// Handles a message sent from the page's `'videoButton'` JS handler.
   ///
-  /// Defensively ignores malformed payloads, unknown actions, non-http(s) URLs,
-  /// stale request ids, and forged choice ids. Never throws.
+  /// Defensively ignores malformed payloads, missing or mismatched tokens,
+  /// unknown actions, non-http(s) URLs, stale request ids, and forged choice
+  /// ids. Never throws.
   void handleMessage(List<dynamic> args) {
     if (_disposed || args.isEmpty) return;
     final Object? raw = args.first;
     if (raw is! Map<dynamic, dynamic>) return;
+    final Object? token = raw['token'];
+    if (token is! String || token.isEmpty || token != _pageToken) return;
     final Object? action = raw['action'];
     if (action is! String) return;
 
@@ -114,14 +133,16 @@ class VideoButtonController {
   }
 
   /// Cancels any active video button read or open panel.
-  void cancel() {
+  void cancel({bool notifyEnded = true}) {
     if (_disposed || _state == _VideoButtonState.idle) return;
-    _clearAndEmitIdle();
+    _clearAndEmitIdle(notifyEnded: notifyEnded);
   }
 
-  /// Clears state and resets all page buttons to `idle`, e.g. on page change.
+  /// Rotates the page token, clears state, and resets all page buttons to
+  /// `idle`, e.g. when a new page starts loading.
   void reset() {
     if (_disposed) return;
+    rotatePageToken();
     _clearAndEmitIdle();
   }
 
@@ -135,7 +156,10 @@ class VideoButtonController {
     final String? videoId = _nonEmptyString(payload['videoId']);
     if (videoId == null) return;
     final String? postLink = _safeHttpUrl(payload['postLink']);
-    final String? videoFileUrl = _safeHttpUrl(payload['videoFileUrl']);
+    final String? rawFileUrl = _safeHttpUrl(payload['videoFileUrl']);
+    final String? videoFileUrl = rawFileUrl == null
+        ? null
+        : _stripFragment(rawFileUrl);
     final bool singlePlayer = payload['singlePlayer'] == true;
 
     _startRead(
@@ -163,6 +187,7 @@ class VideoButtonController {
       'videoId': videoId,
       'requestId': requestId,
     });
+    onReadEnded?.call();
   }
 
   void _handleClose(Map<dynamic, dynamic> payload) {
@@ -183,6 +208,7 @@ class VideoButtonController {
       'videoId': videoId,
       'requestId': requestId,
     });
+    if (wasReading) onReadEnded?.call();
   }
 
   void _handleRetry(Map<dynamic, dynamic> payload) {
@@ -246,14 +272,16 @@ class VideoButtonController {
     final int requestId = ++_requestId;
     _resetFields();
     if (wasReading) readLink?.cancel();
-    onBeforeRead();
-    if (_disposed || requestId != _requestId) return;
 
     _videoId = videoId;
     _state = _VideoButtonState.reading;
     _postLink = postLink;
     _videoFileUrl = videoFileUrl;
     _singlePlayer = singlePlayer;
+
+    onBeforeRead();
+    if (_disposed || requestId != _requestId) return;
+
     _emit(<String, dynamic>{
       'state': 'reading',
       'videoId': videoId,
@@ -279,7 +307,14 @@ class VideoButtonController {
 
     switch (result) {
       case ReadLinkSuperseded():
-        return;
+        _requestId++;
+        _resetFields();
+        _emit(<String, dynamic>{
+          'state': 'idle',
+          'videoId': videoId,
+          'requestId': requestId,
+        });
+        onReadEnded?.call();
       case ReadLinkVideos(:final List<MediaInfo> videos):
         if (videos.isEmpty) {
           _offerOriginalFallback(videoId, requestId);
@@ -295,6 +330,7 @@ class VideoButtonController {
             'videoId': videoId,
             'requestId': requestId,
           });
+          onReadEnded?.call();
           return;
         }
         if (failure == MediaFailure.drmProtected) {
@@ -361,6 +397,7 @@ class VideoButtonController {
       'allOptions': allOptionPayloads,
       'showAllOnly': choicePayloads.isEmpty,
     });
+    onReadEnded?.call();
   }
 
   void _offerOriginalFallback(String videoId, int requestId) {
@@ -368,15 +405,18 @@ class VideoButtonController {
     DownloadRequest? direct;
     final String? fileUrl = _videoFileUrl;
     if (fileUrl != null) {
-      direct = findDirectRequest(fileUrl);
+      final DownloadRequest candidate = findDirectRequest(fileUrl);
+      if (_canOfferDirect(candidate)) {
+        direct = candidate;
+      }
     } else if (_singlePlayer) {
       final DownloadRequest? candidate = resolveSinglePlayerVideo();
-      if (candidate != null && _safeHttpUrl(candidate.url) != null) {
+      if (candidate != null && _canOfferDirect(candidate)) {
         direct = candidate;
       }
     }
 
-    if (direct != null && _safeHttpUrl(direct.url) != null) {
+    if (direct != null) {
       final String choiceId = _issueChoiceId();
       _offeredChoices.clear();
       _offeredChoices[choiceId] = _DirectOfferedChoice(
@@ -400,6 +440,7 @@ class VideoButtonController {
         'allOptions': const <Map<String, dynamic>>[],
         'showAllOnly': false,
       });
+      onReadEnded?.call();
       return;
     }
 
@@ -427,9 +468,10 @@ class VideoButtonController {
       'message': message,
       'canRetry': canRetry,
     });
+    onReadEnded?.call();
   }
 
-  void _clearAndEmitIdle() {
+  void _clearAndEmitIdle({bool notifyEnded = true}) {
     final bool wasReading = _state == _VideoButtonState.reading;
     final int requestId = ++_requestId;
     _resetFields();
@@ -439,6 +481,7 @@ class VideoButtonController {
       'videoId': null,
       'requestId': requestId,
     });
+    if (wasReading && notifyEnded) onReadEnded?.call();
   }
 
   void _resetFields() {
@@ -451,7 +494,21 @@ class VideoButtonController {
     _offeredChoices.clear();
   }
 
-  String _issueChoiceId() => 'c_${_nextChoiceId++}';
+  String _randomHex(int bytes) {
+    final StringBuffer buffer = StringBuffer();
+    for (int i = 0; i < bytes; i++) {
+      buffer.write(_random.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buffer.toString();
+  }
+
+  String _issueChoiceId() {
+    String id;
+    do {
+      id = 'c_${_randomHex(8)}';
+    } while (_offeredChoices.containsKey(id));
+    return id;
+  }
 
   void _emit(Map<String, dynamic> message) {
     if (_disposed) return;
@@ -465,6 +522,16 @@ class VideoButtonController {
   }
 
   static int? _asInt(Object? raw) => raw is int ? raw : null;
+
+  static String _stripFragment(String url) => url.split('#').first;
+
+  static bool _canOfferDirect(DownloadRequest request) {
+    if (_safeHttpUrl(request.url) == null) return false;
+    if (request.needsResolve) return false;
+    if (request.kind == VideoKind.dash) return false;
+    if (VideoUrlMatcher.isDashUrl(request.url)) return false;
+    return true;
+  }
 
   static String? _safeHttpUrl(Object? raw) {
     if (raw is! String) return null;

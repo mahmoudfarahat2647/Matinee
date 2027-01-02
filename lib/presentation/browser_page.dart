@@ -215,6 +215,8 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
       onOpenBrowser: (String url) {
         if (mounted) _openPage(url);
       },
+      onBeforeUserRead: () => _videoButtons.cancel(notifyEnded: false),
+      isExternalReadActive: () => _videoButtons.isReading,
     );
     _downloads.addListener(_linkCards.onDownloadsChanged);
 
@@ -226,6 +228,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
       pageUrlFor: _pageVideos.pageUrlFor,
       onSendUpdate: _browserCtrl.updateVideoButton,
       onBeforeRead: _cancelSharedLinkRead,
+      onReadEnded: _linkCards.onExternalReadEnded,
       onMediaPicked: ({required MediaInfo video, required MediaOption option}) {
         unawaited(
           _downloadUnlessExisting(
@@ -376,12 +379,13 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   /// read by [BrowserPage.mediaExtractor] as a card on Home; failed links stay
   /// as cards and never open the browser by themselves.
   void _openLink(String url) {
-    _leaveLink();
+    _leaveLink(notifyVideoButtonEnded: false);
     // Videos of the previous page are not what the user just asked for.
     setState(_pageVideos.beginLink);
     _browserCtrl.clearFallbacks();
     _cancelPasteScanTimeout();
     if (_pageVideos.openDirectLink(url)) {
+      _linkCards.onExternalReadEnded();
       unawaited(_openDirectLink(url));
       return;
     }
@@ -389,8 +393,8 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
   }
 
   /// Forgets the link opened last, along with anything shown about it.
-  void _leaveLink() {
-    _videoButtons.cancel();
+  void _leaveLink({bool notifyVideoButtonEnded = true}) {
+    _videoButtons.cancel(notifyEnded: notifyVideoButtonEnded);
     _cancelSharedLinkRead();
   }
 
@@ -964,6 +968,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                         onFragmentNavigation: _pageVideos.onFragmentNavigation,
                         onPlayersChecked: _onPlayersChecked,
                         onVideoButtonMessage: _videoButtons.handleMessage,
+                        videoButtonToken: () => _videoButtons.pageToken,
                         onPageUrlChanged: _pageVideos.setPageUrl,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
                         recentSites: widget.recentSites,
