@@ -75,11 +75,58 @@ class _NoTransactionDatabase extends Fake implements Database {
   }) => _db.insert(table, values, conflictAlgorithm: conflictAlgorithm);
 
   @override
+  Future<List<Map<String, Object?>>> rawQuery(
+    String sql, [
+    List<Object?>? arguments,
+  ]) => _db.rawQuery(sql, arguments);
+
+  @override
+  Future<int> rawInsert(String sql, [List<Object?>? arguments]) =>
+      _db.rawInsert(sql, arguments);
+
+  @override
+  Future<int> rawUpdate(String sql, [List<Object?>? arguments]) =>
+      _db.rawUpdate(sql, arguments);
+
+  @override
   Future<int> delete(
     String table, {
     String? where,
     List<Object?>? whereArgs,
   }) => _db.delete(table, where: where, whereArgs: whereArgs);
+}
+
+Future<void> _createV4DatabaseWithSites(String dbPath) async {
+  await _createV2DatabaseWithRows(dbPath);
+  final Database db = await databaseFactoryFfi.openDatabase(
+    dbPath,
+    options: OpenDatabaseOptions(
+      version: 4,
+      singleInstance: true,
+      rollbackActiveTransactionOnOpen: false,
+      onUpgrade: (Database db, int oldVersion, int _) async {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS sites (
+            host TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            last_visited_ms INTEGER NOT NULL
+          )
+        ''');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_sites_last_visited '
+          'ON sites (last_visited_ms DESC)',
+        );
+      },
+    ),
+  );
+  await db.insert('sites', <String, Object?>{
+    'host': 'before-v5.example',
+    'url': 'https://before-v5.example/v',
+    'title': 'Before V5',
+    'last_visited_ms': 9000,
+  });
+  await db.close();
 }
 
 Future<void> _createV1DatabaseWithRows(String dbPath) async {
@@ -400,7 +447,7 @@ void main() {
     });
     expect(find.text('Saved Clip'), findsOneWidget);
     expect(find.text('Play'), findsOneWidget);
-    expect((await tester.runAsync(() => _readSchema(dbPath)))!['version'], 4);
+    expect((await tester.runAsync(() => _readSchema(dbPath)))!['version'], 5);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -456,7 +503,7 @@ void main() {
     final Map<String, Object?> freshSchema = await _readSchema(freshPath);
     final Map<String, Object?> v1Schema = await _readSchema(fromV1Path);
     final Map<String, Object?> v2Schema = await _readSchema(fromV2Path);
-    expect(freshSchema['version'], 4);
+    expect(freshSchema['version'], 5);
     expect(v1Schema, equals(freshSchema));
     expect(v2Schema, equals(freshSchema));
   });
@@ -508,7 +555,7 @@ void main() {
 
     expect(factory.options, hasLength(3));
     for (final OpenDatabaseOptions opts in factory.options) {
-      expect(opts.version, 4);
+      expect(opts.version, 5);
       expect(opts.singleInstance, isTrue);
       expect((opts as dynamic).rollbackActiveTransactionOnOpen, isFalse);
       expect(opts.onCreate, isNotNull);
@@ -536,7 +583,238 @@ void main() {
       ),
     );
     expect((await screen.list()).single.host, 'txfree.example');
+    await screen.remove('txfree.example');
+    expect(await screen.list(), isEmpty);
+    await screen.record(
+      const RecentSite(
+        host: 'txfree.example',
+        url: 'https://txfree.example/1',
+        title: 'Tx Free',
+        lastVisitedAtMs: 1000,
+      ),
+    );
+    expect(await screen.setSaved('txfree.example', true), isTrue);
+    expect(await screen.setSaved('txfree.example', false), isTrue);
     await screen.clear();
     expect(await screen.list(), isEmpty);
+  });
+
+  test('removes one site without affecting others and persists', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await store.record(
+      const RecentSite(
+        host: 'alpha.example',
+        url: 'https://alpha.example/',
+        title: 'Alpha',
+        lastVisitedAtMs: 1000,
+      ),
+    );
+    await store.record(
+      const RecentSite(
+        host: 'beta.example',
+        url: 'https://beta.example/',
+        title: 'Beta',
+        lastVisitedAtMs: 2000,
+      ),
+    );
+    await store.remove('alpha.example');
+
+    final SqfliteRecentSites reopened = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    final List<RecentSite> sites = await reopened.list();
+    expect(sites.map((RecentSite s) => s.host).toList(), <String>[
+      'beta.example',
+    ]);
+  });
+
+  test('visiting a saved site updates it and keeps it saved', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await store.record(
+      const RecentSite(
+        host: 'fav.example',
+        url: 'https://fav.example/1',
+        title: 'Old Title',
+        lastVisitedAtMs: 1000,
+      ),
+    );
+    expect(await store.setSaved('fav.example', true), isTrue);
+
+    await store.record(
+      const RecentSite(
+        host: 'fav.example',
+        url: 'https://fav.example/2',
+        title: 'New Title',
+        lastVisitedAtMs: 5000,
+      ),
+    );
+
+    final RecentSite site = (await store.list()).single;
+    expect(site.saved, isTrue);
+    expect(site.url, 'https://fav.example/2');
+    expect(site.title, 'New Title');
+    expect(site.lastVisitedAtMs, 5000);
+  });
+
+  test('saved sites survive 8 newer visits and clear()', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await store.record(
+      const RecentSite(
+        host: 'fav.example',
+        url: 'https://fav.example/',
+        title: 'Fav',
+        lastVisitedAtMs: 100,
+      ),
+    );
+    expect(await store.setSaved('fav.example', true), isTrue);
+
+    for (int i = 1; i <= 9; i++) {
+      await store.record(
+        RecentSite(
+          host: 'recent$i.example',
+          url: 'https://recent$i.example/',
+          title: 'Recent $i',
+          lastVisitedAtMs: i * 1000,
+        ),
+      );
+    }
+
+    final List<RecentSite> afterVisits = await store.list();
+    expect(
+      afterVisits.where((RecentSite s) => s.saved).map((RecentSite s) => s.host),
+      <String>['fav.example'],
+    );
+    expect(afterVisits.where((RecentSite s) => !s.saved), hasLength(8));
+
+    await store.clear();
+    final List<RecentSite> afterClear = await store.list();
+    expect(afterClear.map((RecentSite s) => s.host).toList(), <String>[
+      'fav.example',
+    ]);
+    expect(afterClear.single.saved, isTrue);
+  });
+
+  test('allows up to 8 saved sites and refuses the ninth', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    for (int i = 1; i <= 9; i++) {
+      await store.record(
+        RecentSite(
+          host: 's$i.example',
+          url: 'https://s$i.example/',
+          title: 'S $i',
+          lastVisitedAtMs: i * 1000,
+        ),
+      );
+    }
+    // Wait: recording 9 unsaved sites trimmed s1.example, so save one at a time.
+    for (int i = 2; i <= 9; i++) {
+      expect(await store.setSaved('s$i.example', true), isTrue);
+    }
+    await store.record(
+      const RecentSite(
+        host: 'extra.example',
+        url: 'https://extra.example/',
+        title: 'Extra',
+        lastVisitedAtMs: 20000,
+      ),
+    );
+    expect(await store.setSaved('extra.example', true), isFalse);
+    final List<RecentSite> sites = await store.list();
+    expect(sites.where((RecentSite s) => s.saved), hasLength(8));
+    expect(
+      sites.firstWhere((RecentSite s) => s.host == 'extra.example').saved,
+      isFalse,
+    );
+  });
+
+  test('unsaving a site moves it to the top of Recent', () async {
+    final SqfliteRecentSites store = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await store.record(
+      const RecentSite(
+        host: 'old-fav.example',
+        url: 'https://old-fav.example/',
+        title: 'Old Fav',
+        lastVisitedAtMs: 100,
+      ),
+    );
+    expect(await store.setSaved('old-fav.example', true), isTrue);
+    for (int i = 1; i <= 8; i++) {
+      await store.record(
+        RecentSite(
+          host: 'r$i.example',
+          url: 'https://r$i.example/',
+          title: 'R $i',
+          lastVisitedAtMs: i * 1000,
+        ),
+      );
+    }
+
+    expect(await store.setSaved('old-fav.example', false), isTrue);
+    final List<RecentSite> sites = await store.list();
+    expect(sites.where((RecentSite s) => s.saved), isEmpty);
+    expect(sites, hasLength(IRecentSites.defaultLimit));
+    expect(sites.first.host, 'old-fav.example');
+    expect(sites.first.saved, isFalse);
+  });
+
+  test('upgrades a v4 database to v5 and keeps existing sites', () async {
+    await _createV4DatabaseWithSites(dbPath);
+    final SqfliteRecentSites sites = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    final List<RecentSite> rows = await sites.list();
+    expect(rows, hasLength(1));
+    expect(rows.single.host, 'before-v5.example');
+    expect(rows.single.title, 'Before V5');
+    expect(rows.single.saved, isFalse);
+    expect((await _readSchema(dbPath))['version'], 5);
+  });
+
+  test('upgrades cleanly when user_version is set back to 4 with saved column present', () async {
+    final SqfliteRecentSites first = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    await first.record(
+      const RecentSite(
+        host: 'kept.example',
+        url: 'https://kept.example/',
+        title: 'Kept',
+        lastVisitedAtMs: 4200,
+      ),
+    );
+    expect(await first.setSaved('kept.example', true), isTrue);
+    final Database db = await databaseFactoryFfi.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(singleInstance: true),
+    );
+    await db.setVersion(4);
+    await db.close();
+
+    final SqfliteRecentSites again = SqfliteRecentSites(
+      factory: databaseFactoryFfi,
+      path: () async => dbPath,
+    );
+    final List<RecentSite> rows = await again.list();
+    expect(rows, hasLength(1));
+    expect(rows.single.host, 'kept.example');
+    expect(rows.single.saved, isTrue);
   });
 }

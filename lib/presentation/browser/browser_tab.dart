@@ -188,6 +188,7 @@ class BrowserTab extends StatefulWidget {
     this.onVideoButtonMessage,
     this.videoButtonToken,
     this.onPageUrlChanged,
+    this.onMessage,
     this.noticeBanner,
     this.recentSites,
   });
@@ -228,6 +229,9 @@ class BrowserTab extends StatefulWidget {
   /// Called when the WebView moves to a new page URL.
   final ValueChanged<String>? onPageUrlChanged;
 
+  /// Shows a short message without losing a Retry offer that is on screen.
+  final ValueChanged<String>? onMessage;
+
   /// Optional banner rendered under the address bar and load progress bar.
   final Widget? noticeBanner;
 
@@ -258,6 +262,10 @@ class _BrowserTabState extends State<BrowserTab> {
   /// Recent sites loaded from [BrowserTab.recentSites], newest first, or null
   /// until they are read.
   List<RecentSite>? _recentSites;
+
+  /// Counts recent-sites reads so an older answer cannot bring a removed row
+  /// back.
+  int _sitesGeneration = 0;
 
   /// Whether the page being opened failed; decided anew for every page.
   ///
@@ -308,12 +316,50 @@ class _BrowserTabState extends State<BrowserTab> {
   }
 
   Future<void> _loadRecentSites() async {
+    final int generation = ++_sitesGeneration;
     final IRecentSites? store = widget.recentSites;
-    List<RecentSite> loaded = _recentSites ?? const <RecentSite>[];
+    List<RecentSite> loaded;
     try {
-      if (store != null) loaded = await store.list();
+      loaded = store == null ? const <RecentSite>[] : await store.list();
+    } catch (_) {
+      if (!mounted || generation != _sitesGeneration || _recentSites != null) {
+        return;
+      }
+      loaded = const <RecentSite>[];
+    }
+    if (mounted && generation == _sitesGeneration) {
+      setState(() => _recentSites = loaded);
+    }
+  }
+
+  Future<void> _removeSite(String host) async {
+    final IRecentSites? store = widget.recentSites;
+    if (store == null) return;
+    try {
+      await store.remove(host);
+      await _loadRecentSites();
     } catch (_) {}
-    if (mounted) setState(() => _recentSites = loaded);
+  }
+
+  Future<void> _toggleSaved(RecentSite site) async {
+    final IRecentSites? store = widget.recentSites;
+    if (store == null) return;
+    try {
+      final bool ok = await store.setSaved(site.host, !site.saved);
+      await _loadRecentSites();
+      if (!ok && !site.saved && mounted) {
+        final bool stillUnsaved =
+            _recentSites?.any(
+              (RecentSite s) => s.host == site.host && !s.saved,
+            ) ??
+            false;
+        if (stillUnsaved) {
+          widget.onMessage?.call(
+            'You can save up to 8 sites. Unsave one first.',
+          );
+        }
+      }
+    } catch (_) {}
   }
 
   /// Pauses the page's media, and the WebView itself.
@@ -865,6 +911,9 @@ class _BrowserTabState extends State<BrowserTab> {
                 BrowserStartPage(
                   sites: _recentSites,
                   onOpenSite: _openFromBrowser,
+                  onRemoveSite: (String host) => unawaited(_removeSite(host)),
+                  onToggleSaved: (RecentSite site) =>
+                      unawaited(_toggleSaved(site)),
                 ),
             ],
           ),

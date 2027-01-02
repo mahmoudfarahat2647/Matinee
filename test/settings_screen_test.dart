@@ -447,7 +447,7 @@ void main() {
     expect(find.text('Clear browser data?'), findsOneWidget);
     expect(
       find.text(
-        'Recent sites go away, and websites sign you out. Your videos stay.',
+        'Recent sites go away, and websites sign you out. Saved sites and videos stay.',
       ),
       findsOneWidget,
     );
