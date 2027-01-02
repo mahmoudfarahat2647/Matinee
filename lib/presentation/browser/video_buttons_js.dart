@@ -1165,13 +1165,13 @@ const String kVideoButtonsJs = r'''
       var scale = getViewportScale();
       if (r && isFinite(r.width) && r.width > 0) {
         var availW = Math.floor((r.width - 16) / scale);
-        var maxW = Math.max(120, Math.min(280, availW));
+        var maxW = Math.max(0, Math.min(280, availW));
         s.maxWidth = maxW + 'px';
         s.minWidth = Math.min(200, maxW) + 'px';
       }
       if (r && isFinite(r.height) && r.height > 0) {
         var availH = Math.floor((r.height - topOffset - 8) / scale);
-        s.maxHeight = Math.max(88, availH) + 'px';
+        s.maxHeight = Math.max(0, availH) + 'px';
       }
     }
     return panel;
@@ -1442,15 +1442,16 @@ const String kVideoButtonsJs = r'''
     if (curSrc !== entry.lastSrc) {
       return true;
     }
-    if (entry.lastPostLinkFromPage) {
-      if (stripFragment(getBaseHref()) !== stripFragment(entry.lastPostLink)) {
+    var curInfo = findPostLinkInfo(entry.el, entry.isFrame);
+    if (entry.lastPostLinkFromPage || curInfo.fromPage) {
+      if (
+        entry.lastPostLinkFromPage &&
+        stripFragment(getBaseHref()) !== stripFragment(entry.lastPostLink)
+      ) {
         return true;
       }
-    } else {
-      var curPostLink = findPostLink(entry.el, entry.isFrame);
-      if (curPostLink !== entry.lastPostLink) {
-        return true;
-      }
+    } else if (curInfo.url !== entry.lastPostLink) {
+      return true;
     }
     if (entry.lastDuration !== null) {
       var curDuration = readVideoDuration(entry.el, entry.isFrame);
@@ -1650,6 +1651,97 @@ const String kVideoButtonsJs = r'''
     return null;
   }
 
+  function hitTestDeep(x, y) {
+    if (typeof document.elementFromPoint !== 'function') {
+      return null;
+    }
+    var el = document.elementFromPoint(x, y);
+    var guard = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && guard < 8) {
+      guard++;
+      var inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) {
+        break;
+      }
+      el = inner;
+    }
+    return el;
+  }
+
+  function colorAlpha(color) {
+    var value = trimStr(color).toLowerCase();
+    if (!value || value === 'transparent') {
+      return 0;
+    }
+    var rgba = value.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/);
+    if (rgba) {
+      return parseFloat(rgba[1]);
+    }
+    var hsla = value.match(/^hsla\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)$/);
+    if (hsla) {
+      return parseFloat(hsla[1]);
+    }
+    return 1;
+  }
+
+  function isInSamePlayerContainer(layer, playerEl) {
+    if (!layer || !playerEl || typeof playerEl.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    var pRect = playerEl.getBoundingClientRect();
+    var cur = getParentOrHost(playerEl);
+    var steps = 0;
+    while (
+      cur &&
+      cur !== document.body &&
+      cur !== document.documentElement &&
+      cur !== document &&
+      steps < 3
+    ) {
+      if (typeof cur.getBoundingClientRect === 'function' && pRect && pRect.width > 0 && pRect.height > 0) {
+        var cr = cur.getBoundingClientRect();
+        if (cr && (cr.width > pRect.width * 2 || cr.height > pRect.height * 2)) {
+          break;
+        }
+      }
+      if (isInsideOrEqual(layer, cur)) {
+        return true;
+      }
+      cur = getParentOrHost(cur);
+      steps++;
+    }
+    return false;
+  }
+
+  function isPopupOrModalLayer(topEl, playerEl) {
+    var role = getAttr(topEl, 'role');
+    if (role && String(role).toLowerCase() === 'dialog') {
+      return true;
+    }
+    if (getAttr(topEl, 'aria-modal') === 'true') {
+      return true;
+    }
+    var cs = readComputedStyle(topEl);
+    if (!cs) {
+      return false;
+    }
+    var opacity = (cs.opacity !== undefined && cs.opacity !== '') ? parseFloat(cs.opacity) : 1;
+    if (isNaN(opacity) || opacity < 0.15) {
+      return false;
+    }
+    var alpha = colorAlpha(cs.backgroundColor);
+    var bgImg = cs.backgroundImage ? String(cs.backgroundImage).toLowerCase() : '';
+    var hasBgImage = bgImg && bgImg !== 'none';
+    var isVisibleFill = alpha >= 0.15 || hasBgImage;
+    if (!isVisibleFill) {
+      return false;
+    }
+    if (cs.position === 'fixed') {
+      return true;
+    }
+    return !isInSamePlayerContainer(topEl, playerEl);
+  }
+
   function isPlayerCovered(el) {
     if (
       !el ||
@@ -1664,7 +1756,7 @@ const String kVideoButtonsJs = r'''
     }
     var cx = rect.left + rect.width / 2;
     var cy = rect.top + rect.height / 2;
-    var topEl = document.elementFromPoint(cx, cy);
+    var topEl = hitTestDeep(cx, cy);
     if (
       !topEl ||
       topEl === el ||
@@ -1676,7 +1768,7 @@ const String kVideoButtonsJs = r'''
     ) {
       return false;
     }
-    if (isElementTransparent(topEl)) {
+    if (isElementTransparent(topEl) && !isPopupOrModalLayer(topEl, el)) {
       return false;
     }
     if (typeof topEl.getBoundingClientRect !== 'function') {
@@ -1804,8 +1896,8 @@ const String kVideoButtonsJs = r'''
     var guard = 0;
     while (guard < 8) {
       guard++;
-      var hit = document.elementFromPoint(cx, cy);
-      if (!hit || isOwnedNode(hit) || isSiteControl(hit)) {
+      var hit = hitTestDeep(cx, cy);
+      if (!hit || isOwnedNode(hit) || isSiteControl(hit) || isPopupOrModalLayer(hit, entry.el)) {
         if (!climbed) {
           entry.climbedParent = null;
           entry.climbedZIndex = null;
@@ -2418,6 +2510,8 @@ const String kVideoButtonsJs = r'''
     return false;
   }
 
+  var MAX_MEASURE_NODES = 12;
+
   function anyEntryCoveredOrOffset() {
     for (var i = 0; i < entries.length; i++) {
       if (entries[i].isCovered || (entries[i].topOffset && entries[i].topOffset > 8)) {
@@ -2427,15 +2521,39 @@ const String kVideoButtonsJs = r'''
     return false;
   }
 
-  function nodeMayAffectTrackedPlayer(node) {
+  function isLikelyOverlayNode(node) {
+    if (!node || node.nodeType !== 1) {
+      return false;
+    }
+    var role = getAttr(node, 'role');
+    if (role) {
+      var rl = String(role).toLowerCase();
+      if (rl === 'dialog' || rl === 'alertdialog') {
+        return true;
+      }
+    }
+    if (getAttr(node, 'aria-modal') === 'true') {
+      return true;
+    }
+    var cs = readComputedStyle(node);
+    return !!(cs && (cs.position === 'fixed' || cs.position === 'absolute'));
+  }
+
+  function nodeMayAffectTrackedPlayer(node, budget) {
     if (!node || node.nodeType !== 1 || entries.length === 0) {
       return false;
     }
-    if (anyEntryCoveredOrOffset()) {
+    if (anyEntryCoveredOrOffset() && isLikelyOverlayNode(node)) {
       return true;
+    }
+    if (budget && budget.remaining <= 0) {
+      return false;
     }
     if (typeof node.getBoundingClientRect !== 'function') {
       return false;
+    }
+    if (budget) {
+      budget.remaining--;
     }
     var r = node.getBoundingClientRect();
     if (!r || !isFinite(r.width) || !isFinite(r.height) || r.width <= 0 || r.height <= 0) {
@@ -2460,6 +2578,7 @@ const String kVideoButtonsJs = r'''
     }
     var needsReposition = false;
     var newlyFoundRoots = [];
+    var budget = { remaining: MAX_MEASURE_NODES };
     for (var i = 0; i < mutations.length; i++) {
       var m = mutations[i];
       if (!m) {
@@ -2472,7 +2591,7 @@ const String kVideoButtonsJs = r'''
         var attrName = m.attributeName ? String(m.attributeName).toLowerCase() : '';
         if (attrName === 'style' || attrName === 'class' || attrName === 'hidden') {
           if (!targetIsOrContainsPlayer(m.target) && !nodeContainsTrackedPlayer(m.target)) {
-            if (nodeMayAffectTrackedPlayer(m.target)) {
+            if (!needsReposition && nodeMayAffectTrackedPlayer(m.target, budget)) {
               needsReposition = true;
             }
             continue;
@@ -2500,7 +2619,7 @@ const String kVideoButtonsJs = r'''
             }
             return 'scan';
           }
-          if (nodeMayAffectTrackedPlayer(added[j])) {
+          if (!needsReposition && nodeMayAffectTrackedPlayer(added[j], budget)) {
             needsReposition = true;
           }
         }
@@ -2514,7 +2633,7 @@ const String kVideoButtonsJs = r'''
             }
             return 'scan';
           }
-          if (nodeMayAffectTrackedPlayer(removed[j])) {
+          if (!needsReposition && nodeMayAffectTrackedPlayer(removed[j], budget)) {
             needsReposition = true;
           }
         }
@@ -2579,7 +2698,35 @@ const String kVideoButtonsJs = r'''
     window.__matineeVideoButtons = api;
   }
 
+  function installAttachShadowHook() {
+    if (
+      typeof Element !== 'function' ||
+      !Element.prototype ||
+      typeof Element.prototype.attachShadow !== 'function'
+    ) {
+      return;
+    }
+    var origAttach = Element.prototype.attachShadow;
+    if (origAttach.__matineeWrapped) {
+      return;
+    }
+    var wrapped = function(init) {
+      var sr = origAttach.call(this, init);
+      if (sr && sr.mode === 'open' && !arrayContains(knownShadowRoots, sr)) {
+        knownShadowRoots.push(sr);
+        observeRoot(sr);
+        scheduleScan();
+      }
+      return sr;
+    };
+    wrapped.__matineeWrapped = true;
+    try {
+      Element.prototype.attachShadow = wrapped;
+    } catch (e) {}
+  }
+
   installWindowBlockers();
+  installAttachShadowHook();
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('fullscreenchange', onFullscreenChange, false);

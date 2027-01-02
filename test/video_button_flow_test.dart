@@ -1713,5 +1713,103 @@ void main() {
         await tearDownPage(tester);
       },
     );
+
+    testWidgets(
+      'page address with unknown player duration refuses qualities and offers Original or fails',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/watch?v=1',
+          postLinkFromPage: true,
+          videoDuration: null,
+          videoFileUrl: 'https://cdn.example/direct.mp4',
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(seconds: 60)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        expect(
+          (choicesMsg['choices'] as List<dynamic>).map(
+            (dynamic c) => (c as Map<String, dynamic>)['name'],
+          ),
+          <String>['Original'],
+        );
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_2',
+          postLink: 'https://site.example/watch?v=2',
+          postLinkFromPage: true,
+          videoDuration: null,
+        );
+        extractor.answers.last.complete(<MediaInfo>[
+          _sampleVideo(duration: const Duration(seconds: 60)),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> failedMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(failedMsg['state'], 'failed');
+        expect(failedMsg['message'], 'Couldn’t get this video.');
+        await tearDownPage(tester);
+      },
+    );
+
+    testWidgets(
+      'page address with unknown extracted duration refuses qualities and offers Original or fails',
+      (WidgetTester tester) async {
+        await pumpBrowser(tester);
+        await tapButton(
+          tester,
+          videoId: 'mvb_1',
+          postLink: 'https://site.example/watch?v=1',
+          postLinkFromPage: true,
+          videoDuration: 60.0,
+          videoFileUrl: 'https://cdn.example/direct.mp4',
+        );
+        extractor.answers.single.complete(<MediaInfo>[
+          _sampleVideo(duration: null),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> choicesMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(choicesMsg['state'], 'choices');
+        expect(
+          (choicesMsg['choices'] as List<dynamic>).map(
+            (dynamic c) => (c as Map<String, dynamic>)['name'],
+          ),
+          <String>['Original'],
+        );
+
+        await tapButton(
+          tester,
+          videoId: 'mvb_2',
+          postLink: 'https://site.example/watch?v=2',
+          postLinkFromPage: true,
+          videoDuration: 60.0,
+        );
+        extractor.answers.last.complete(<MediaInfo>[
+          _sampleVideo(duration: null),
+        ]);
+        await tester.pump();
+
+        final Map<String, dynamic> failedMsg = _videoButtonUpdates(
+          platform,
+        ).last;
+        expect(failedMsg['state'], 'failed');
+        expect(failedMsg['message'], 'Couldn’t get this video.');
+        await tearDownPage(tester);
+      },
+    );
   });
 }

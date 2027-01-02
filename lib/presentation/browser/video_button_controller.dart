@@ -520,7 +520,7 @@ class VideoButtonController {
     if (!_postLinkFromPage) return true;
     final double? playerSeconds = _videoDurationSeconds;
     final Duration? extracted = video.duration;
-    if (playerSeconds == null || extracted == null) return true;
+    if (playerSeconds == null || extracted == null) return false;
     final double extractedSeconds = extracted.inMilliseconds / 1000.0;
     return (extractedSeconds - playerSeconds).abs() <=
         _maxPageDurationDiffSeconds;

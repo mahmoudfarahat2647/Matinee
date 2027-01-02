@@ -2623,10 +2623,12 @@ var gradientLayer = mkEl('div', {
   computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'linear-gradient(transparent, rgba(0, 0, 0, 0.7))', opacity: '1' },
   rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
 });
+playerContainer.appendChild(gradientLayer);
 var dimmedPauseLayer = mkEl('div', {
   computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0.4)', backgroundImage: 'none', opacity: '1' },
   rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
 });
+playerContainer.appendChild(dimmedPauseLayer);
 var opaquePopup = mkEl('div', {
   computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgb(255, 255, 255)', backgroundImage: 'none', opacity: '1' },
   rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
@@ -2958,6 +2960,314 @@ process.stdout.write(JSON.stringify({
           'https://example.com/article/one-video',
         );
         expect(result['postLinkFromPage'], isTrue);
+      },
+    );
+
+    test(
+      'finds shadow root attached late via Element.prototype.attachShadow without full rescan',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+function Element() {}
+Element.prototype.attachShadow = function(init) {
+  var sr = {
+    nodeType: 11,
+    mode: init && init.mode ? init.mode : 'open',
+    host: this,
+    parentNode: null,
+    childNodes: [],
+    appendChild: function(child) {
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    },
+    querySelectorAll: function(sel) {
+      var out = [];
+      collectMatching(this, sel, out);
+      return out;
+    }
+  };
+  this.shadowRoot = sr;
+  return sr;
+};
+var hostEl = mkEl('late-player');
+document.body.appendChild(hostEl);
+''',
+          r'''
+var beforeCount = findHosts(document.body).length;
+var sr = Element.prototype.attachShadow.call(hostEl, { mode: 'open' });
+var v = mkVideo({ src: 'https://cdn.example/late.mp4' });
+sr.appendChild(v);
+flushTimeouts();
+var afterCount = findHosts(document.body).length;
+process.stdout.write(JSON.stringify({
+  beforeCount: beforeCount,
+  afterCount: afterCount
+}));
+''',
+        );
+
+        expect(result['beforeCount'], 0);
+        expect(result['afterCount'], 1);
+      },
+    );
+
+    test(
+      'hides button under dim popup backdrop without climbing while keeping player own dim layer visible',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var playerContainer = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', position: 'relative' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var ownDimLayer = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', backgroundColor: 'rgba(0, 0, 0, 0.4)', opacity: '1' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+playerContainer.appendChild(v);
+playerContainer.appendChild(ownDimLayer);
+document.body.appendChild(playerContainer);
+
+var popupBackdrop = mkEl('div', {
+  computed: { visibility: 'visible', display: 'block', position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.5)', opacity: '1' },
+  rect: { left: 0, top: 0, right: 400, bottom: 800, width: 400, height: 800 }
+});
+var topEl = ownDimLayer;
+document.elementFromPoint = function() {
+  var hosts = findHosts(document.body);
+  if (topEl === ownDimLayer && hosts.length > 0 && hosts[0].parentNode === playerContainer) {
+    return hosts[0].childNodes[0];
+  }
+  return topEl;
+};
+''',
+          r'''
+var host = findHosts(document.body)[0];
+var visibleWithOwnDim = host.style.display !== 'none';
+var parentWithOwnDim = host.parentNode === playerContainer;
+
+topEl = popupBackdrop;
+document.body.appendChild(popupBackdrop);
+window.__matineeVideoButtons.scan();
+var hiddenUnderPopup = host.style.display === 'none';
+var stayedInContainer = host.parentNode === playerContainer;
+
+process.stdout.write(JSON.stringify({
+  visibleWithOwnDim: visibleWithOwnDim,
+  parentWithOwnDim: parentWithOwnDim,
+  hiddenUnderPopup: hiddenUnderPopup,
+  stayedInContainer: stayedInContainer
+}));
+''',
+        );
+
+        expect(result['visibleWithOwnDim'], isTrue);
+        expect(result['parentWithOwnDim'], isTrue);
+        expect(result['hiddenUnderPopup'], isTrue);
+        expect(result['stayedInContainer'], isTrue);
+      },
+    );
+
+    test(
+      'scrolling another video off screen does not cancel reading started with no post link',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.location.href = 'https://example.com/watch?v=123';
+var v1 = mkVideo({
+  src: 'https://cdn.example/v1.mp4',
+  rect: { left: 0, top: 100, right: 320, bottom: 280, width: 320, height: 180 }
+});
+var v2 = mkVideo({
+  src: 'https://cdn.example/v2.mp4',
+  rect: { left: 0, top: 320, right: 320, bottom: 500, width: 320, height: 180 }
+});
+document.body.appendChild(v1);
+document.body.appendChild(v2);
+''',
+          r'''
+var hosts = findHosts(document.body);
+dispatchDomEvent(hosts[0].childNodes[0], 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({ state: 'reading', videoId: videoId, requestId: 1 });
+
+// Scroll moves v2 off screen so v1 is now the only video on screen.
+v2._rect = { left: 0, top: 1200, right: 320, bottom: 1380, width: 320, height: 180 };
+var scrollListeners = docListeners['scroll'] || [];
+for (var i = 0; i < scrollListeners.length; i++) {
+  scrollListeners[i].fn({ type: 'scroll', target: document });
+}
+flushTimeouts();
+
+process.stdout.write(JSON.stringify({
+  initialPostLink: calls[0].payload.postLink,
+  actions: calls.map(function(c) { return c.payload.action; })
+}));
+''',
+        );
+
+        expect(result['initialPostLink'], isNull);
+        expect(result['actions'], <String>['tap']);
+      },
+    );
+
+    test(
+      'shadow player does not climb to body when deep hit test finds owned button inside shadow root',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var playerWrap = mkEl('custom-player', {
+  computed: { visibility: 'visible', display: 'block', position: 'relative' },
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+var sr = {
+  nodeType: 11,
+  host: playerWrap,
+  parentNode: null,
+  childNodes: [],
+  appendChild: function(child) {
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  },
+  querySelectorAll: function(sel) {
+    var out = [];
+    collectMatching(this, sel, out);
+    return out;
+  },
+  elementFromPoint: function() {
+    var hosts = findHosts(document.body);
+    return hosts.length ? hosts[0].childNodes[0] : null;
+  }
+};
+var v = mkVideo({
+  src: 'https://cdn.example/shadow.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 }
+});
+sr.appendChild(v);
+playerWrap.shadowRoot = sr;
+document.body.appendChild(playerWrap);
+
+// Top-level document.elementFromPoint returns the shadow host (browser behavior).
+document.elementFromPoint = function() { return playerWrap; };
+''',
+          r'''
+var host = findHosts(document.body)[0];
+process.stdout.write(JSON.stringify({
+  stayedInPlayer: host.parentNode === playerWrap,
+  zIndex: host.style.zIndex
+}));
+''',
+        );
+
+        expect(result['stayedInPlayer'], isTrue);
+        expect(result['zIndex'], '1000');
+      },
+    );
+
+    test(
+      'keeps scaled panel within video bounds on 320x180 video at scale 2.7',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+window.visualViewport = { scale: 1 / 2.7 };
+var v = mkVideo({
+  src: 'https://cdn.example/wide.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 180, width: 320, height: 180 }
+});
+document.body.appendChild(v);
+''',
+          r'''
+var host = findHosts(document.body)[0];
+dispatchDomEvent(host.childNodes[0], 'click', { isTrusted: true });
+var videoId = calls[0].payload.videoId;
+window.__matineeVideoButtons.update({
+  state: 'choices',
+  videoId: videoId,
+  requestId: 1,
+  choices: [{ id: 'c1', name: 'Great', description: '1080p', size: '12 MB' }],
+  allOptions: [],
+  showAllOnly: false
+});
+var panel = findPanel(host);
+var maxW = parseFloat(panel.style.maxWidth);
+var maxH = parseFloat(panel.style.maxHeight);
+process.stdout.write(JSON.stringify({
+  renderedWidth: maxW * 2.7,
+  renderedHeight: maxH * 2.7
+}));
+''',
+        );
+
+        expect(result['renderedWidth'] as num, lessThanOrEqualTo(320));
+        expect(result['renderedHeight'] as num, lessThanOrEqualTo(180));
+      },
+    );
+
+    test(
+      'bounds layout measurements per mutation batch and skips measuring huge unrelated batches',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var v = mkVideo({
+  src: 'https://cdn.example/v.mp4',
+  rect: { left: 0, top: 0, right: 320, bottom: 180, width: 320, height: 180 }
+});
+document.body.appendChild(v);
+var measureCount = 0;
+var added = [];
+for (var i = 0; i < 50; i++) {
+  var node = mkEl('span');
+  node.getBoundingClientRect = function() {
+    measureCount++;
+    return { left: 500, top: 500, right: 510, bottom: 510, width: 10, height: 10 };
+  };
+  added.push(node);
+}
+''',
+          r'''
+measureCount = 0;
+observers[0].callback([{ type: 'childList', target: document.body, addedNodes: added, removedNodes: [] }]);
+process.stdout.write(JSON.stringify({ measureCount: measureCount }));
+''',
+        );
+
+        expect(result['measureCount'] as num, lessThanOrEqualTo(12));
       },
     );
   });
