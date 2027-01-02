@@ -7,7 +7,6 @@ import 'package:downloader/domain/i_recent_sites.dart';
 import 'package:downloader/domain/i_video_detector.dart';
 import 'package:downloader/domain/video_url_matcher.dart';
 import 'package:downloader/presentation/browser/browser_start_page.dart';
-import 'package:downloader/presentation/browser/page_videos.dart';
 import 'package:downloader/presentation/browser/video_buttons_js.dart';
 import 'package:downloader/presentation/widgets/address_bar.dart';
 import 'package:flutter/material.dart';
