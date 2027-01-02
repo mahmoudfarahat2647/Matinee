@@ -16,7 +16,7 @@ class DownloadsDatabase {
        _path = path ?? _defaultPath;
 
   /// Current schema version for `downloads.db`.
-  static const int schemaVersion = 4;
+  static const int schemaVersion = 5;
 
   /// Name of the downloads table.
   static const String downloadsTable = 'downloads';
@@ -81,6 +81,9 @@ class DownloadsDatabase {
       }
       if (oldVersion < 4) {
         await _makeJobJsonNullable(db);
+      }
+      if (oldVersion < 5) {
+        await _addSitesSavedColumn(db);
       }
     },
   );
@@ -172,12 +175,28 @@ class DownloadsDatabase {
         host TEXT PRIMARY KEY,
         url TEXT NOT NULL,
         title TEXT NOT NULL,
-        last_visited_ms INTEGER NOT NULL
+        last_visited_ms INTEGER NOT NULL,
+        saved INTEGER NOT NULL DEFAULT 0
       )
     ''');
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_sites_last_visited '
       'ON $sitesTable (last_visited_ms DESC)',
+    );
+  }
+
+  static Future<void> _addSitesSavedColumn(Database db) async {
+    // An earlier version of the app sets the version back but leaves the
+    // updated table, so skip adding the column when it is already present.
+    final List<Map<String, Object?>> columns = await db.rawQuery(
+      'PRAGMA table_info($sitesTable)',
+    );
+    final bool hasSaved = columns.any(
+      (Map<String, Object?> col) => col['name'] == 'saved',
+    );
+    if (hasSaved) return;
+    await db.execute(
+      'ALTER TABLE $sitesTable ADD COLUMN saved INTEGER NOT NULL DEFAULT 0',
     );
   }
 

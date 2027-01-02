@@ -937,6 +937,7 @@ class _BrowserPageState extends State<BrowserPage> with WidgetsBindingObserver {
                         onVideoButtonMessage: _videoButtons.handleMessage,
                         videoButtonToken: () => _videoButtons.pageToken,
                         onPageUrlChanged: _pageVideos.setPageUrl,
+                        onMessage: _showMessage,
                         noticeBanner: _tabIndex == 1 ? noticeBanner : null,
                         recentSites: widget.recentSites,
                       )

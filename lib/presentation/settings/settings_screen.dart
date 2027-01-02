@@ -327,7 +327,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       builder: (BuildContext dialogContext) => AlertDialog(
         title: const Text('Clear browser data?'),
         content: const Text(
-          'Recent sites go away, and websites sign you out. Your videos stay.',
+          'Recent sites go away, and websites sign you out. Saved sites and videos stay.',
         ),
         actions: <Widget>[
           TextButton(

@@ -34,21 +34,70 @@ class _MemoryRecentSites implements IRecentSites {
   @override
   Future<List<RecentSite>> list({int limit = IRecentSites.defaultLimit}) async {
     await gate?.future;
-    final List<RecentSite> all = _byHost.values.toList()
-      ..sort(
-        (RecentSite a, RecentSite b) =>
-            b.lastVisitedAtMs.compareTo(a.lastVisitedAtMs),
-      );
-    return all.take(limit).toList(growable: false);
+    final List<RecentSite> saved =
+        _byHost.values.where((RecentSite s) => s.saved).toList()
+          ..sort(
+            (RecentSite a, RecentSite b) =>
+                b.lastVisitedAtMs.compareTo(a.lastVisitedAtMs),
+          );
+    final List<RecentSite> recent =
+        _byHost.values.where((RecentSite s) => !s.saved).toList()
+          ..sort(
+            (RecentSite a, RecentSite b) =>
+                b.lastVisitedAtMs.compareTo(a.lastVisitedAtMs),
+          );
+    return <RecentSite>[...saved, ...recent.take(limit)];
   }
 
   @override
   Future<void> record(RecentSite site) async {
-    _byHost[site.host] = site;
+    final bool wasSaved = _byHost[site.host]?.saved ?? false;
+    _byHost[site.host] = RecentSite(
+      host: site.host,
+      url: site.url,
+      title: site.title,
+      lastVisitedAtMs: site.lastVisitedAtMs,
+      saved: wasSaved,
+    );
   }
 
   @override
-  Future<void> clear() async => _byHost.clear();
+  Future<void> remove(String host) async {
+    _byHost.remove(host);
+  }
+
+  @override
+  Future<bool> setSaved(String host, bool saved) async {
+    final RecentSite? existing = _byHost[host];
+    if (existing == null) return false;
+    if (saved) {
+      if (!existing.saved &&
+          _byHost.values.where((RecentSite s) => s.saved).length >=
+              IRecentSites.defaultLimit) {
+        return false;
+      }
+      _byHost[host] = RecentSite(
+        host: existing.host,
+        url: existing.url,
+        title: existing.title,
+        lastVisitedAtMs: existing.lastVisitedAtMs,
+        saved: true,
+      );
+      return true;
+    }
+    _byHost[host] = RecentSite(
+      host: existing.host,
+      url: existing.url,
+      title: existing.title,
+      lastVisitedAtMs: DateTime.now().millisecondsSinceEpoch,
+      saved: false,
+    );
+    return true;
+  }
+
+  @override
+  Future<void> clear() async =>
+      _byHost.removeWhere((String _, RecentSite s) => !s.saved);
 }
 
 /// Reads a link until it is cancelled.
@@ -668,9 +717,150 @@ void main() {
       expect(directionOf('Site - مسلسل'), TextDirection.ltr);
       expect(
         tester.getSize(find.text('مسلسل - Site')).width,
-        greaterThan(300),
+        greaterThan(250),
         reason: 'the title fills the row, so it starts at the right edge',
       );
+      await tearDownApp(tester);
+    });
+
+    testWidgets(
+      'shows Saved and Recent headings only when needed and hides chevron',
+      (WidgetTester tester) async {
+        final _MemoryRecentSites sites = _MemoryRecentSites();
+        await sites.record(
+          const RecentSite(
+            host: 'one.example',
+            url: 'https://one.example/',
+            title: 'One',
+            lastVisitedAtMs: 1,
+          ),
+        );
+        await pumpApp(tester, sites: sites);
+        await openBrowser(tester);
+
+        // Only Recent sites: no headings, no chevron.
+        expect(find.text('Saved'), findsNothing);
+        expect(find.text('Recent'), findsNothing);
+        expect(find.byIcon(Icons.chevron_right_rounded), findsNothing);
+        expect(find.byTooltip('Save'), findsOneWidget);
+        expect(find.byTooltip('Remove'), findsOneWidget);
+
+        // Save the only site: Saved shows, Recent does not.
+        await tester.tap(find.byTooltip('Save'));
+        await tester.pumpAndSettle();
+        expect(find.text('Saved'), findsOneWidget);
+        expect(find.text('Recent'), findsNothing);
+        expect(find.byTooltip('Remove from saved'), findsOneWidget);
+        expect(find.byTooltip('Remove'), findsNothing);
+        expect(platform.loadedUrls, isEmpty);
+
+        // Add a recent site: both Saved and Recent show.
+        await sites.record(
+          const RecentSite(
+            host: 'two.example',
+            url: 'https://two.example/',
+            title: 'Two',
+            lastVisitedAtMs: 2,
+          ),
+        );
+        await tearDownApp(tester);
+        await pumpApp(tester, sites: sites);
+        await openBrowser(tester);
+        expect(find.text('Saved'), findsOneWidget);
+        expect(find.text('Recent'), findsOneWidget);
+        expect(find.byTooltip('Remove from saved'), findsOneWidget);
+        expect(find.byTooltip('Save'), findsOneWidget);
+        expect(find.byTooltip('Remove'), findsOneWidget);
+        await tearDownApp(tester);
+      },
+    );
+
+    testWidgets(
+      'action buttons have 44px tap areas, do not open sites, and removing last restores ticket',
+      (WidgetTester tester) async {
+        final _MemoryRecentSites sites = _MemoryRecentSites();
+        await sites.record(
+          const RecentSite(
+            host: 'one.example',
+            url: 'https://one.example/',
+            title: 'One',
+            lastVisitedAtMs: 1,
+          ),
+        );
+        await pumpApp(tester, sites: sites);
+        await openBrowser(tester);
+
+        final Size saveSize = tester.getSize(find.byTooltip('Save'));
+        final Size removeSize = tester.getSize(find.byTooltip('Remove'));
+        expect(saveSize.width, greaterThanOrEqualTo(MatineeTheme.minTapTarget));
+        expect(saveSize.height, greaterThanOrEqualTo(MatineeTheme.minTapTarget));
+        expect(removeSize.width, greaterThanOrEqualTo(MatineeTheme.minTapTarget));
+        expect(
+          removeSize.height,
+          greaterThanOrEqualTo(MatineeTheme.minTapTarget),
+        );
+
+        await tester.tap(find.byTooltip('Save'));
+        await tester.pumpAndSettle();
+        expect(platform.loadedUrls, isEmpty);
+
+        final Size unsaveSize = tester.getSize(
+          find.byTooltip('Remove from saved'),
+        );
+        expect(unsaveSize.width, greaterThanOrEqualTo(MatineeTheme.minTapTarget));
+        expect(
+          unsaveSize.height,
+          greaterThanOrEqualTo(MatineeTheme.minTapTarget),
+        );
+
+        await tester.tap(find.byTooltip('Remove from saved'));
+        await tester.pumpAndSettle();
+        expect(platform.loadedUrls, isEmpty);
+
+        await tester.tap(find.byTooltip('Remove'));
+        await tester.pumpAndSettle();
+        expect(platform.loadedUrls, isEmpty);
+        expect(find.byType(MatineeTicket), findsOneWidget);
+        await tearDownApp(tester);
+      },
+    );
+
+    testWidgets('shows a message when saving a ninth site', (
+      WidgetTester tester,
+    ) async {
+      final _MemoryRecentSites sites = _MemoryRecentSites();
+      for (int i = 1; i <= 8; i++) {
+        await sites.record(
+          RecentSite(
+            host: 'saved$i.example',
+            url: 'https://saved$i.example/',
+            title: 'Saved $i',
+            lastVisitedAtMs: i * 1000,
+          ),
+        );
+        await sites.setSaved('saved$i.example', true);
+      }
+      await sites.record(
+        const RecentSite(
+          host: 'ninth.example',
+          url: 'https://ninth.example/',
+          title: 'Ninth',
+          lastVisitedAtMs: 9000,
+        ),
+      );
+      await pumpApp(tester, sites: sites);
+      await openBrowser(tester);
+
+      final Finder saveButton = find.byTooltip('Save');
+      await tester.ensureVisible(saveButton);
+      await tester.pumpAndSettle();
+      await tester.tap(saveButton);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('You can save up to 8 sites. Unsave one first.'),
+        findsOneWidget,
+      );
+      expect(find.text('Recent'), findsOneWidget);
       await tearDownApp(tester);
     });
   });

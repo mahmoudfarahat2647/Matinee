@@ -15,6 +15,12 @@ class _FakeRecentSites implements IRecentSites {
   Future<void> record(RecentSite site) async {}
 
   @override
+  Future<void> remove(String host) async {}
+
+  @override
+  Future<bool> setSaved(String host, bool saved) async => true;
+
+  @override
   Future<void> clear() async {
     clearCalls++;
     if (fail) throw StateError('failed');
