@@ -493,6 +493,7 @@ void main() {
         'class ',
         'Symbol',
         'Always use what I pick',
+        '__matineeOnClick',
       ];
       for (final String token in forbidden) {
         expect(
@@ -501,6 +502,8 @@ void main() {
           reason: 'Forbidden token found in kVideoButtonsJs: $token',
         );
       }
+      expect(kVideoButtonsJs.startsWith('(function() {'), isTrue);
+      expect(kVideoButtonsJs.trimRight().endsWith('})();'), isTrue);
       expect(RegExp(r'\bfor\s*\([^)]*\bof\b').hasMatch(kVideoButtonsJs), isFalse);
       expect(RegExp(r'\.\.\.[a-zA-Z_]').hasMatch(kVideoButtonsJs), isFalse);
       expect(
@@ -1710,6 +1713,196 @@ process.stdout.write(JSON.stringify({
 
         expect(result['first'], 'https://example.com/watch/1');
         expect(result['second'], 'https://example.com/watch/2');
+      },
+    );
+
+    test(
+      'exposes no callable properties on Matinee DOM nodes and only triggers actions on trusted click',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final Map<String, dynamic> result = await _runVideoButtonsJs(
+          r'''
+var card = mkEl('div');
+card.appendChild(mkVideo({ src: 'https://cdn.example/v.mp4' }));
+document.body.appendChild(card);
+''',
+          r'''
+var baselineKeys = {};
+var sampleEl = mkEl('div');
+var sampleNames = Object.getOwnPropertyNames(sampleEl);
+for (var bi = 0; bi < sampleNames.length; bi++) {
+  if (typeof sampleEl[sampleNames[bi]] === 'function') {
+    baselineKeys[sampleNames[bi]] = true;
+  }
+}
+
+var exposed = [];
+var auditCallsAdded = 0;
+function auditSubtree(root, label) {
+  var before = calls.length;
+  function walk(node) {
+    if (!node) return;
+    var names = Object.getOwnPropertyNames(node);
+    for (var i = 0; i < names.length; i++) {
+      var k = names[i];
+      if (baselineKeys[k]) continue;
+      var val = node[k];
+      if (typeof val === 'function') {
+        exposed.push(label + ':' + node.tagName + '.' + k);
+        try { val.call(node); } catch (e) {}
+      }
+    }
+    for (var c = 0; c < node.childNodes.length; c++) {
+      walk(node.childNodes[c]);
+    }
+  }
+  walk(root);
+  auditCallsAdded += calls.length - before;
+}
+
+var host = findHosts(document.body)[0];
+var btn = host.childNodes[0];
+
+// Idle state audit + untrusted click ignored.
+auditSubtree(host, 'idle');
+dispatchDomEvent(btn, 'click', { isTrusted: false });
+var callsAfterIdleUntrusted = calls.length;
+
+// Trusted click on button -> tap.
+dispatchDomEvent(btn, 'click', { isTrusted: true });
+var vid = calls[0].payload.videoId;
+
+// Reading state audit.
+window.__matineeVideoButtons.update({ state: 'reading', videoId: vid, requestId: 1 });
+auditSubtree(host, 'reading');
+
+// Choices state audit + untrusted clicks ignored.
+window.__matineeVideoButtons.update({
+  state: 'choices',
+  videoId: vid,
+  requestId: 2,
+  choices: [{ id: 'great', name: 'Great', description: '1080p', size: '24 MB' }],
+  allOptions: [{ id: 'f720', name: '720p MP4', description: 'H.264', size: '12 MB' }],
+  showAllOnly: false
+});
+auditSubtree(host, 'choices');
+var choicesPanel = findPanel(host);
+dispatchDomEvent(findButtonByText(choicesPanel, 'Great'), 'click', { isTrusted: false });
+dispatchDomEvent(findButtonByText(choicesPanel, 'All qualities'), 'click', { isTrusted: false });
+dispatchDomEvent(findButtonByAria(choicesPanel, 'Close'), 'click', { isTrusted: false });
+var callsAfterChoicesUntrusted = calls.length;
+
+// Trusted All qualities -> audit all view -> untrusted Back ignored -> trusted Back.
+dispatchDomEvent(findButtonByText(findPanel(host), 'All qualities'), 'click', { isTrusted: true });
+var allPanel = findPanel(host);
+var allOpened = !!findButtonByText(allPanel, 'Back');
+auditSubtree(host, 'all');
+dispatchDomEvent(findButtonByText(allPanel, 'Back'), 'click', { isTrusted: false });
+var backUntrustedStayed = !!findButtonByText(findPanel(host), 'Back');
+dispatchDomEvent(findButtonByText(findPanel(host), 'Back'), 'click', { isTrusted: true });
+var backReturned = !!findButtonByText(findPanel(host), 'All qualities');
+
+// Trusted pick choice.
+dispatchDomEvent(findButtonByText(findPanel(host), 'Great'), 'click', { isTrusted: true });
+
+// Failed state audit + untrusted Retry ignored + trusted Retry + trusted Close.
+window.__matineeVideoButtons.update({
+  state: 'failed',
+  videoId: vid,
+  requestId: 3,
+  message: 'Could not read',
+  canRetry: true
+});
+auditSubtree(host, 'failed');
+var failPanel = findPanel(host);
+var callsBeforeRetryUntrusted = calls.length;
+dispatchDomEvent(findButtonByText(failPanel, 'Retry'), 'click', { isTrusted: false });
+var callsAfterRetryUntrusted = calls.length;
+dispatchDomEvent(findButtonByText(failPanel, 'Retry'), 'click', { isTrusted: true });
+dispatchDomEvent(findButtonByAria(findPanel(host), 'Close'), 'click', { isTrusted: true });
+
+var actions = [];
+for (var i = 0; i < calls.length; i++) {
+  actions.push(calls[i].payload.action);
+}
+
+process.stdout.write(JSON.stringify({
+  exposed: exposed,
+  auditCallsAdded: auditCallsAdded,
+  callsAfterIdleUntrusted: callsAfterIdleUntrusted,
+  callsAfterChoicesUntrusted: callsAfterChoicesUntrusted,
+  callsAfterRetryUntrusted: callsAfterRetryUntrusted,
+  callsBeforeRetryUntrusted: callsBeforeRetryUntrusted,
+  allOpened: allOpened,
+  backUntrustedStayed: backUntrustedStayed,
+  backReturned: backReturned,
+  actions: actions
+}));
+''',
+          token: 'tok_sec',
+        );
+
+        expect(result['exposed'], isEmpty);
+        expect(result['auditCallsAdded'], 0);
+        expect(result['callsAfterIdleUntrusted'], 0);
+        expect(result['callsAfterChoicesUntrusted'], 1);
+        expect(
+          result['callsAfterRetryUntrusted'],
+          result['callsBeforeRetryUntrusted'],
+        );
+        expect(result['allOpened'], isTrue);
+        expect(result['backUntrustedStayed'], isTrue);
+        expect(result['backReturned'], isTrue);
+        expect(result['actions'], <String>['tap', 'pick', 'retry', 'close']);
+      },
+    );
+
+    test(
+      'returns true on initial install and false on re-injection while rescanning',
+      () async {
+        if (!await _hasNode()) {
+          markTestSkipped('Node.js is not installed');
+          return;
+        }
+
+        final String wrapped =
+            '(function(__mvbToken){\nreturn $kVideoButtonsJs\n})(${jsonEncode('tok_reinject')});';
+        final String script = '''
+$_fakeDomHarness
+var card1 = mkEl('div');
+card1.appendChild(mkVideo({ src: 'https://cdn.example/1.mp4' }));
+document.body.appendChild(card1);
+var firstResult = $wrapped
+var hostsAfterFirst = findHosts(document.body).length;
+var card2 = mkEl('div');
+card2.appendChild(mkVideo({ src: 'https://cdn.example/2.mp4' }));
+document.body.appendChild(card2);
+var secondResult = $wrapped
+var hostsAfterSecond = findHosts(document.body).length;
+process.stdout.write(JSON.stringify({
+  firstResult: firstResult,
+  hostsAfterFirst: hostsAfterFirst,
+  secondResult: secondResult,
+  hostsAfterSecond: hostsAfterSecond
+}));
+''';
+        final ProcessResult processResult = await Process.run('node', <String>[
+          '-e',
+          script,
+        ]);
+        expect(processResult.exitCode, 0, reason: processResult.stderr.toString());
+        final Map<String, dynamic> result = Map<String, dynamic>.from(
+          jsonDecode(processResult.stdout.toString()) as Map<dynamic, dynamic>,
+        );
+
+        expect(result['firstResult'], isTrue);
+        expect(result['hostsAfterFirst'], 1);
+        expect(result['secondResult'], isFalse);
+        expect(result['hostsAfterSecond'], 2);
       },
     );
   });

@@ -4,7 +4,8 @@
 /// The script is strict ES5 and CSP-safe: it creates no `<style>` elements,
 /// never uses `innerHTML`/`outerHTML`/`insertAdjacentHTML`, and uses only DOM
 /// creation APIs, `textContent`, inline styles, and `createElementNS` for SVG
-/// icons. Re-injecting it is idempotent and simply triggers a rescan.
+/// icons. Re-injecting it is idempotent, triggers a rescan, and returns `false`;
+/// the initial installation returns `true`.
 ///
 /// Dart communicates with the script through the non-writable
 /// `window.__matineeVideoButtons` API:
@@ -14,8 +15,8 @@
 ///   positions, cleans up removed videos, and resets entries whose video changed.
 /// - `update(msg)` applies `{ state: 'idle'|'reading'|'choices'|'failed', ... }`.
 ///
-/// Dart should wrap injection in `(function(__mvbToken){ ... })(<token>)` so
-/// the per-page token stays in closure scope only. Every message sent to Dart
+/// Dart should wrap injection in `(function(__mvbToken){ return ... })(<token>)`
+/// so the per-page token stays in closure scope only. Every message sent to Dart
 /// via the captured `window.flutter_inappwebview.callHandler('videoButton', ...)`
 /// reference includes `token` alongside action `'tap'`, `'cancel'`, `'retry'`,
 /// `'pick'`, or `'close'`.
@@ -23,7 +24,7 @@ const String kVideoButtonsJs = r'''
 (function() {
   if (window.__matineeVideoButtons) {
     window.__matineeVideoButtons.scan();
-    return;
+    return false;
   }
 
   var HANDLER_NAME = 'videoButton';
@@ -58,6 +59,7 @@ const String kVideoButtonsJs = r'''
   };
 
   var entries = [];
+  var actionRegistry = [];
   var nextId = 1;
   var isScanning = false;
   var scanTimer = null;
@@ -546,10 +548,12 @@ const String kVideoButtonsJs = r'''
       return;
     }
     while (el.firstChild) {
+      unregisterActionsInside(el.firstChild);
       el.removeChild(el.firstChild);
     }
     if (el.children && el.children.length) {
       while (el.children.length > 0) {
+        unregisterActionsInside(el.children[0]);
         el.removeChild(el.children[0]);
       }
     }
@@ -608,16 +612,63 @@ const String kVideoButtonsJs = r'''
     s.justifyContent = 'center';
   }
 
-  function bindBlockedButton(el, onClick) {
-    el.__matineeOwned = true;
-    el.__matineeOnClick = onClick;
+  function isInsideOrEqual(node, root) {
+    var cur = node;
+    while (cur) {
+      if (cur === root) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
-  function findActionButton(target) {
+  function registerAction(el, onClick) {
+    if (!el) {
+      return;
+    }
+    for (var i = 0; i < actionRegistry.length; i++) {
+      if (actionRegistry[i].el === el) {
+        actionRegistry[i].onClick = onClick;
+        return;
+      }
+    }
+    actionRegistry.push({ el: el, onClick: onClick });
+  }
+
+  function unregisterActionsInside(root) {
+    if (!root) {
+      return;
+    }
+    var kept = [];
+    for (var i = 0; i < actionRegistry.length; i++) {
+      if (!isInsideOrEqual(actionRegistry[i].el, root)) {
+        kept.push(actionRegistry[i]);
+      }
+    }
+    actionRegistry = kept;
+  }
+
+  function findRegisteredAction(el) {
+    for (var i = 0; i < actionRegistry.length; i++) {
+      if (actionRegistry[i].el === el) {
+        return actionRegistry[i].onClick;
+      }
+    }
+    return null;
+  }
+
+  function bindBlockedButton(el, onClick) {
+    el.__matineeOwned = true;
+    registerAction(el, onClick);
+  }
+
+  function findActionForTarget(target) {
     var cur = target;
     while (cur) {
-      if (typeof cur.__matineeOnClick === 'function') {
-        return cur;
+      var action = findRegisteredAction(cur);
+      if (typeof action === 'function') {
+        return action;
       }
       if (cur.__matineeOwned && getAttr(cur, 'role') === 'dialog') {
         return null;
@@ -671,10 +722,10 @@ const String kVideoButtonsJs = r'''
           if (typeof e.stopImmediatePropagation === 'function') {
             e.stopImmediatePropagation();
           }
-          if (evtName === 'click') {
-            var actionBtn = findActionButton(e.target);
-            if (actionBtn && typeof actionBtn.__matineeOnClick === 'function') {
-              actionBtn.__matineeOnClick(e);
+          if (evtName === 'click' && e && e.isTrusted) {
+            var actionFn = findActionForTarget(e.target);
+            if (typeof actionFn === 'function') {
+              actionFn(e);
             }
           }
         }, true);
@@ -683,10 +734,13 @@ const String kVideoButtonsJs = r'''
   }
 
   function removePanel(entry) {
-    if (entry.panel && entry.panel.parentNode && typeof entry.panel.parentNode.removeChild === 'function') {
-      entry.panel.parentNode.removeChild(entry.panel);
+    if (entry.panel) {
+      unregisterActionsInside(entry.panel);
+      if (entry.panel.parentNode && typeof entry.panel.parentNode.removeChild === 'function') {
+        entry.panel.parentNode.removeChild(entry.panel);
+      }
+      entry.panel = null;
     }
-    entry.panel = null;
   }
 
   function snapshotMedia(entry) {
@@ -1283,6 +1337,7 @@ const String kVideoButtonsJs = r'''
 
   function destroyEntry(entry) {
     stopSpinner(entry);
+    removePanel(entry);
     if (resizeObserver && typeof resizeObserver.unobserve === 'function') {
       try {
         resizeObserver.unobserve(entry.el);
@@ -1299,8 +1354,14 @@ const String kVideoButtonsJs = r'''
     }
     entry.onMediaChange = null;
     entry.onResize = null;
-    if (entry.host && entry.host.parentNode && typeof entry.host.parentNode.removeChild === 'function') {
-      entry.host.parentNode.removeChild(entry.host);
+    if (entry.btn) {
+      unregisterActionsInside(entry.btn);
+    }
+    if (entry.host) {
+      unregisterActionsInside(entry.host);
+      if (entry.host.parentNode && typeof entry.host.parentNode.removeChild === 'function') {
+        entry.host.parentNode.removeChild(entry.host);
+      }
     }
   }
 
@@ -1688,5 +1749,6 @@ const String kVideoButtonsJs = r'''
   }
 
   scan();
+  return true;
 })();
 ''';
