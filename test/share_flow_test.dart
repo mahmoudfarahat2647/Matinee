@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:downloader/domain/detect_video_use_case.dart';
 import 'package:downloader/domain/download_job.dart';
@@ -157,24 +158,104 @@ void main() {
       await tester.pump();
     }
 
-    Future<void> downloadFirst(WidgetTester tester) async {
-      await tester.tap(find.byIcon(Icons.download));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save').first);
-      await tester.pumpAndSettle();
+    Future<String> injectVideoButtonToken(WidgetTester tester) async {
+      final RegExp wrapper = RegExp(
+        r'^\(function\(__mvbToken\)\{.*\}\)\(("[^"]*")\);$',
+        dotAll: true,
+      );
+      String? findToken() {
+        for (int i = platform.evaluatedScripts.length - 1; i >= 0; i--) {
+          final RegExpMatch? match = wrapper.firstMatch(
+            platform.evaluatedScripts[i],
+          );
+          if (match != null) {
+            return jsonDecode(match.group(1)!) as String;
+          }
+        }
+        return null;
+      }
+
+      platform.finishPage(platform.currentUrl ?? 'https://site.example.com/');
+      await tester.pump();
+      await tester.pump();
+      final String? token = findToken();
+      expect(token, isNotNull);
+      return token!;
     }
 
-    double fabScale(WidgetTester tester) => tester
-        .widget<ScaleTransition>(
-          find
-              .ancestor(
-                of: find.byIcon(Icons.download),
-                matching: find.byType(ScaleTransition),
-              )
-              .first,
-        )
-        .scale
-        .value;
+    Future<Map<String, dynamic>> lastVideoButtonUpdate() async {
+      final RegExp updateCall = RegExp(
+        r'window\.__matineeVideoButtons\.update\((.*)\);\s*$',
+        dotAll: true,
+      );
+      for (int i = platform.evaluatedScripts.length - 1; i >= 0; i--) {
+        final RegExpMatch? match = updateCall.firstMatch(
+          platform.evaluatedScripts[i],
+        );
+        if (match != null) {
+          return jsonDecode(match.group(1)!) as Map<String, dynamic>;
+        }
+      }
+      throw StateError('No video button update emitted');
+    }
+
+    Future<bool> hasOfferedSingleVideo(WidgetTester tester) async {
+      final String token = await injectVideoButtonToken(tester);
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'tap',
+          'videoId': 'mvb_probe',
+          'singlePlayer': true,
+        },
+      ]);
+      await tester.pump();
+      final Map<String, dynamic> msg = await lastVideoButtonUpdate();
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'close',
+          'videoId': 'mvb_probe',
+          'requestId': msg['requestId'],
+        },
+      ]);
+      await tester.pump();
+      return msg['state'] == 'choices';
+    }
+
+    Future<void> downloadSingleVideo(
+      WidgetTester tester, {
+      bool settle = true,
+    }) async {
+      final String token = await injectVideoButtonToken(tester);
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'tap',
+          'videoId': 'mvb_1',
+          'singlePlayer': true,
+        },
+      ]);
+      await tester.pump();
+      final Map<String, dynamic> msg = await lastVideoButtonUpdate();
+      expect(msg['state'], 'choices');
+      final Map<String, dynamic> original =
+          (msg['choices'] as List<dynamic>).first as Map<String, dynamic>;
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': msg['requestId'],
+          'choiceId': original['id'],
+        },
+      ]);
+      if (settle) {
+        await tester.pumpAndSettle();
+      } else {
+        await tester.pump();
+      }
+    }
 
     testWidgets('a share that launches the app opens the shared page', (
       WidgetTester tester,
@@ -209,7 +290,7 @@ void main() {
         await tester.pump(const Duration(seconds: 26));
         await tester.pumpAndSettle();
         expect(find.text('No videos here yet. Play the video, then look again.'), findsNothing);
-        expect(fabScale(tester), 1.0);
+        expect(await hasOfferedSingleVideo(tester), isTrue);
       }
       await tearDownPage(tester);
     });
@@ -281,7 +362,7 @@ void main() {
         'HTTPS://CDN.Example.COM/Videos/clip.mp4?token=abc',
       );
       await tester.pumpAndSettle();
-      await downloadFirst(tester);
+      await downloadSingleVideo(tester);
 
       final DirectDownloadJob job = queue.enqueued.single as DirectDownloadJob;
       expect(job.pageUrl, 'https://site.example.com/watch/42');
@@ -336,12 +417,12 @@ void main() {
 
       await shareLink(tester, 'https://site.example.com/watch/2');
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
 
       platform.showPage('https://site.example.com/watch/2');
       await platform.request('https://cdn.example.com/second.mp4');
       await tester.pumpAndSettle();
-      await downloadFirst(tester);
+      await downloadSingleVideo(tester);
       expect(
         downloader.requests.single.url,
         'https://cdn.example.com/second.mp4',
@@ -354,6 +435,7 @@ void main() {
     ) async {
       await pumpPage(tester);
       await openBrowser(tester);
+      platform.showPage('https://site.example.com/watch/1');
       await platform.request(
         'https://cdn.example.com/hot.mp4',
         headers: <String, String>{
@@ -363,7 +445,7 @@ void main() {
         },
       );
       await tester.pumpAndSettle();
-      await downloadFirst(tester);
+      await downloadSingleVideo(tester);
 
       expect(downloader.requests.single.headers, <String, String>{
         'Referer': 'https://site.example.com/',
@@ -426,11 +508,11 @@ void main() {
       platform.showPage(url);
       await platform.request(url, isForMainFrame: true);
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
 
       await platform.request('https://cdn.example.com/real.mp4');
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 1.0);
+      expect(await hasOfferedSingleVideo(tester), isTrue);
       await tearDownPage(tester);
     });
 
@@ -469,7 +551,7 @@ void main() {
       await platform.request('https://cdn.example.com/first.mp4');
       await platform.request('https://cdn.example.com/next.mp4');
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
 
       platform.showPage('https://site.example.com/article');
       await tester.pump(const Duration(seconds: 26));
@@ -491,7 +573,7 @@ void main() {
       sniffer.handleUrl(url, contentType: 'video/mp4');
       await tester.pumpAndSettle();
 
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
       await tearDownPage(tester);
     });
 
@@ -534,7 +616,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(fabScale(tester), 1.0);
+      expect(await hasOfferedSingleVideo(tester), isTrue);
       await tearDownPage(tester);
     });
 
@@ -548,14 +630,14 @@ void main() {
       await platform.request(url, isForMainFrame: true);
       platform.showPage(url);
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
 
       sniffer.handleUrl(url, contentType: 'text/html');
       await tester.pumpAndSettle();
       await platform.request(url);
       await tester.pump(const Duration(seconds: 26));
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
       expect(find.text('No videos here yet. Play the video, then look again.'), findsOneWidget);
       await tearDownPage(tester);
     });
@@ -572,7 +654,7 @@ void main() {
       sniffer.handleUrl(url, contentType: 'text/html');
       await tester.pumpAndSettle();
 
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
       await tearDownPage(tester);
     });
 
@@ -589,7 +671,7 @@ void main() {
       platform.showPage(url);
       await tester.pumpAndSettle();
 
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
       await tearDownPage(tester);
     });
 
@@ -602,11 +684,11 @@ void main() {
       await platform.request(url, isForMainFrame: true);
       platform.showPage(url);
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 0.0);
+      expect(await hasOfferedSingleVideo(tester), isFalse);
 
       await platform.request(url);
       await tester.pumpAndSettle();
-      expect(fabScale(tester), 1.0);
+      expect(await hasOfferedSingleVideo(tester), isTrue);
       await tearDownPage(tester);
     });
 
@@ -695,16 +777,14 @@ void main() {
       await pumpPage(tester);
       storage.gate = Completer<void>();
       await openBrowser(tester);
+      platform.showPage('https://site.example.com/watch/1');
       await platform.request('https://cdn.example.com/one.mp4');
       await tester.pumpAndSettle();
-      await tester.tap(find.byIcon(Icons.download));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save').first);
-      await tester.pump();
+      await downloadSingleVideo(tester, settle: false);
       await tester.pump(const Duration(seconds: 1));
 
       expect(find.text('Saving…'), findsOneWidget);
-      expect(fabScale(tester), 1.0);
+      expect(await hasOfferedSingleVideo(tester), isTrue);
       storage.gate!.complete();
       await tester.pumpAndSettle();
       await tearDownPage(tester);

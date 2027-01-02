@@ -24,6 +24,8 @@ class LinkCardsController extends ChangeNotifier {
     required this.onVideos,
     required this.onRetryDownload,
     required this.onOpenBrowser,
+    this.onBeforeUserRead,
+    this.isExternalReadActive,
     this.busyRetryDelay = const Duration(seconds: 2),
   });
 
@@ -50,6 +52,13 @@ class LinkCardsController extends ChangeNotifier {
 
   /// Called when the user taps `Open` or `Open page` on a failed card.
   final ValueChanged<String> onOpenBrowser;
+
+  /// Called right before a user-initiated card read takes over the shared engine.
+  final VoidCallback? onBeforeUserRead;
+
+  /// Reports whether an external reader (such as a video button) holds the
+  /// shared engine, so leftover `reading` rows wait instead of superseding it.
+  final bool Function()? isExternalReadActive;
 
   /// In-memory cards shown even before a store reload or when [store] is null.
   final Map<String, DownloadRecord> _localCards = <String, DownloadRecord>{};
@@ -98,6 +107,8 @@ class LinkCardsController extends ChangeNotifier {
     }
     final String id =
         'link_${DateTime.now().microsecondsSinceEpoch}_${_readCounter++}';
+    // Stop an active video button read so the newest user action wins.
+    onBeforeUserRead?.call();
     // Claimed before any wait, so that a newer link or a resume sees it.
     _claim(id);
     final IDownloadStore? s = store;
@@ -122,10 +133,25 @@ class LinkCardsController extends ChangeNotifier {
     await _resumeNext();
   }
 
+  /// Resumes leftover `reading` rows once an external read (e.g. a video
+  /// button) has finished.
+  void onExternalReadEnded() {
+    if (_disposed ||
+        _activeReadId != null ||
+        _toResume.isEmpty ||
+        isExternalReadActive?.call() == true) {
+      return;
+    }
+    unawaited(_resumeNext());
+  }
+
   Future<void> _resumeNext() async {
     final ReadLinkUseCase? useCase = readLink;
     if (useCase == null) return;
-    while (!_disposed && _activeReadId == null && _toResume.isNotEmpty) {
+    while (!_disposed &&
+        _activeReadId == null &&
+        _toResume.isNotEmpty &&
+        isExternalReadActive?.call() != true) {
       final DownloadRecord row = _toResume.removeAt(0);
       _claim(row.id);
       // It may have been removed, or replaced by a newer link, meanwhile.
@@ -136,6 +162,12 @@ class LinkCardsController extends ChangeNotifier {
       if (stored?.state != DownloadState.reading) {
         if (_activeReadId == row.id) _activeReadId = null;
         continue;
+      }
+      // An external read may have started while reading the row from storage.
+      if (isExternalReadActive?.call() == true) {
+        if (_activeReadId == row.id) _activeReadId = null;
+        _toResume.insert(0, row);
+        return;
       }
       await _runRead(useCase, id: row.id, url: row.pageUrl ?? row.title);
     }
@@ -217,6 +249,8 @@ class LinkCardsController extends ChangeNotifier {
       return;
     }
     if (_updatingCardId == record.id) _clearUpdate();
+    // Stop an active video button read so this user retry wins.
+    onBeforeUserRead?.call();
     _claim(record.id);
     final IDownloadStore? s = store;
     if (s != null) {

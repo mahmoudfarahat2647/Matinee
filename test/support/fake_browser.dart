@@ -48,6 +48,13 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   /// Simulates the native platform view becoming ready.
   void completeCreation() => params.onWebViewCreated?.call(controller);
 
+  /// Invokes a JavaScript handler registered by the page via
+  /// `addJavaScriptHandler`, returning its callback result.
+  Future<dynamic> callJsHandler(
+    String name, [
+    List<dynamic> args = const <dynamic>[],
+  ]) async => _platformController.jsHandlers[name]?.call(args);
+
   /// Simulates the page requesting [url].
   Future<void> request(
     String url, {
@@ -102,12 +109,14 @@ class FakeWebViewPlatform extends InAppWebViewPlatform {
   Future<NavigationActionPolicy?> navigate(
     String url, {
     bool isRedirect = false,
+    bool hasGesture = true,
   }) async => params.shouldOverrideUrlLoading?.call(
     controller,
     NavigationAction(
       request: URLRequest(url: WebUri(url)),
       isForMainFrame: true,
       isRedirect: isRedirect,
+      hasGesture: hasGesture,
     ),
   );
 
@@ -142,12 +151,16 @@ class _FakeController extends PlatformInAppWebViewController {
       );
 
   final FakeWebViewPlatform _platform;
+  final Map<String, JavaScriptHandlerCallback> jsHandlers =
+      <String, JavaScriptHandlerCallback>{};
 
   @override
   void addJavaScriptHandler({
     required String handlerName,
     required JavaScriptHandlerCallback callback,
-  }) {}
+  }) {
+    jsHandlers[handlerName] = callback;
+  }
 
   @override
   Future<void> loadUrl({

@@ -13,7 +13,6 @@ import 'package:downloader/infrastructure/webview_video_sniffer.dart';
 import 'package:downloader/presentation/browser/browser_start_page.dart';
 import 'package:downloader/presentation/browser/browser_tab.dart';
 import 'package:downloader/presentation/browser_page.dart';
-import 'package:downloader/presentation/downloads/download_bar.dart';
 import 'package:downloader/presentation/theme/matinee_theme.dart';
 import 'package:downloader/presentation/videos/videos_tab.dart';
 import 'package:downloader/presentation/widgets/matinee_ticket.dart';
@@ -230,33 +229,6 @@ void main() {
       expect(await recentSites.list(), isEmpty);
       await tearDownApp(tester);
     });
-
-    testWidgets(
-      'bottom button shows video count and hides unknown quality in picker',
-      (WidgetTester tester) async {
-        await pumpApp(tester);
-        await tester.tap(find.text('Browser'));
-        await tester.pumpAndSettle();
-        platform.completeCreation();
-        platform.showPage('https://site.example/watch/1');
-
-        await platform.request('https://cdn.example/one.mp4');
-        await tester.pumpAndSettle();
-        expect(find.text('1 video'), findsOneWidget);
-
-        await platform.request('https://cdn.example/two_720p.mp4');
-        await platform.request('https://cdn.example/three.mp4');
-        await tester.pumpAndSettle();
-        expect(find.text('3 videos'), findsOneWidget);
-
-        await tester.tap(find.text('3 videos'));
-        await tester.pumpAndSettle();
-        expect(find.text('Videos found (3)'), findsOneWidget);
-        expect(find.text('720p'), findsOneWidget);
-        expect(find.byIcon(Icons.hd_rounded), findsOneWidget);
-        await tearDownApp(tester);
-      },
-    );
 
     testWidgets(
       'going back to Videos keeps the page open and stops playing media',
@@ -523,52 +495,6 @@ void main() {
       await tearDownApp(tester);
     });
 
-    testWidgets('the button counts only the videos of the page on screen', (
-      WidgetTester tester,
-    ) async {
-      await pumpApp(tester);
-      await openBrowser(tester);
-      platform.showPage('https://site.example/watch/1');
-      await platform.request('https://cdn.example/one.mp4');
-      await platform.request('https://cdn.example/two.mp4');
-      await tester.pumpAndSettle();
-      expect(find.text('2 videos'), findsOneWidget);
-
-      await platform.request(
-        'https://site.example/watch/2',
-        isForMainFrame: true,
-      );
-      platform.showPage('https://site.example/watch/2');
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('0 videos'), findsNothing);
-      await platform.request('https://cdn.example/three.mp4');
-      await tester.pumpAndSettle();
-      expect(find.text('1 video'), findsOneWidget);
-      await tearDownApp(tester);
-    });
-
-    testWidgets('the button of a page is not shown on Videos', (
-      WidgetTester tester,
-    ) async {
-      await pumpApp(tester);
-      await openBrowser(tester);
-      platform.showPage('https://site.example/watch/1');
-      await platform.request('https://cdn.example/one.mp4');
-      await tester.pumpAndSettle();
-      expect(find.text('1 video').hitTestable(), findsOneWidget);
-
-      await tester.tap(find.text('Videos'));
-      await tester.pumpAndSettle();
-      expect(find.text('1 video').hitTestable(), findsNothing);
-      expect(find.semantics.byLabel(RegExp('1 video')), findsNothing);
-
-      await tester.tap(find.text('Browser'));
-      await tester.pumpAndSettle();
-      expect(find.text('1 video').hitTestable(), findsOneWidget);
-      await tearDownApp(tester);
-    });
-
     testWidgets('the button covers no video on Videos and no running download', (
       WidgetTester tester,
     ) async {
@@ -594,12 +520,8 @@ void main() {
         ),
       );
       await openBrowser(tester);
-      expect(button, findsOneWidget);
+      expect(button, findsNothing);
       expect(find.byTooltip('Cancel download'), findsOneWidget);
-      expect(
-        buttonRect().overlaps(tester.getRect(find.byType(DownloadBar))),
-        isFalse,
-      );
       await tearDownApp(tester);
     });
 
@@ -695,11 +617,7 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      final Rect button = tester.getRect(find.byType(FloatingActionButton));
-      final Rect label = tester.getRect(find.text('12 videos'));
-      expect(button.left, greaterThanOrEqualTo(0));
-      expect(button.right, lessThanOrEqualTo(320));
-      expect(button.expandToInclude(label), button);
+      expect(find.text('12 videos'), findsNothing);
       await tearDownApp(tester);
     });
 

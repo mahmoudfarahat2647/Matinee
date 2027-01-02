@@ -1689,16 +1689,11 @@ def explain_github_stand_in(folder, server, uid, names):
 
 
 @contextlib.contextmanager
-def github_replaced(folder, apk_path, version):
-    """Sends the app's HTTPS requests to a [GitHubStandIn] on this machine.
-
-    The app itself is not changed: it asks for GitHub's own addresses, and the
-    emulator leads its connections here and trusts the certificate.
-    """
-    ensure_root()
-    server, authority = serve_as_github(folder, apk_path, version)
+def trust_local_https(folder, authority, port, prefix="smoke"):
+    """Routes the app's port-443 traffic to 10.0.2.2:[port] and trusts [authority]."""
     store, remote_authority, script = (
-        f"/data/local/tmp/smoke-{name}" for name in ("cacerts", "ca.pem", "trust.sh")
+        f"/data/local/tmp/{prefix}-{name}"
+        for name in ("cacerts", "ca.pem", "trust.sh")
     )
     names = [
         subprocess.run(
@@ -1707,7 +1702,7 @@ def github_replaced(folder, apk_path, version):
         ).stdout.strip()
         for option in ("-subject_hash_old", "-subject_hash")
     ]
-    local_script = os.path.join(folder, "trust.sh")
+    local_script = os.path.join(folder, f"{prefix}-trust.sh")
     with open(local_script, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(
             TRUST_SCRIPT.replace("STORE", store)
@@ -1717,20 +1712,15 @@ def github_replaced(folder, apk_path, version):
     uid = adb("shell", f"stat -c %u /data/data/{PACKAGE}").strip()
     rule = (
         f"OUTPUT -p tcp --dport 443 -m owner --uid-owner {uid} "
-        f"-j DNAT --to-destination 10.0.2.2:{server.server_port}"
+        f"-j DNAT --to-destination 10.0.2.2:{port}"
     )
     try:
         adb("push", authority, remote_authority)
         adb("push", local_script, script)
         adb("shell", f"sh {script}")
         adb("shell", f"iptables -w -t nat -I {rule}")
-        yield server
-    except BaseException:
-        explain_github_stand_in(folder, server, uid, names)
-        raise
+        yield uid, names
     finally:
-        server.go_on.set()
-        server.shutdown()
         adb("shell", f"iptables -w -t nat -D {rule}", check=False)
         for place in (
             "/system/etc/security/cacerts",
@@ -1742,6 +1732,27 @@ def github_replaced(folder, apk_path, version):
                 f"umount {place}",
                 check=False,
             )
+
+
+@contextlib.contextmanager
+def github_replaced(folder, apk_path, version):
+    """Sends the app's HTTPS requests to a [GitHubStandIn] on this machine.
+
+    The app itself is not changed: it asks for GitHub's own addresses, and the
+    emulator leads its connections here and trusts the certificate.
+    """
+    ensure_root()
+    server, authority = serve_as_github(folder, apk_path, version)
+    try:
+        with trust_local_https(folder, authority, server.server_port) as (uid, names):
+            try:
+                yield server
+            except BaseException:
+                explain_github_stand_in(folder, server, uid, names)
+                raise
+    finally:
+        server.go_on.set()
+        server.shutdown()
 
 
 def button(text):
@@ -2614,6 +2625,283 @@ def check_unfinished_files(server, folder):
     remove_saved_row(row)
 
 
+@contextlib.contextmanager
+def local_https_site(folder, directory, host="example.com"):
+    """Serves [directory] over HTTPS for [host] using a trusted smoke cert."""
+    ensure_root()
+    cert_dir = os.path.join(folder, "local_https")
+    os.makedirs(cert_dir, exist_ok=True)
+    config = os.path.join(cert_dir, "site.cnf")
+    with open(config, "w", encoding="utf-8") as handle:
+        handle.write(
+            "[req]\ndistinguished_name=dn\n[dn]\n"
+            "[ca]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
+            "keyUsage=critical,keyCertSign\n"
+            "[site]\nbasicConstraints=critical,CA:FALSE\n"
+            "authorityKeyIdentifier=keyid\nextendedKeyUsage=serverAuth\n"
+            f"subjectAltName=DNS:{host}\n"
+        )
+    authority, site = (
+        os.path.join(cert_dir, name) for name in ("ca.pem", "site.pem")
+    )
+    make = [
+        "openssl", "req", "-x509", "-config", config, "-days", "2", "-nodes",
+        "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+    ]
+    for arguments in (
+        ["-extensions", "ca", "-subj", "/CN=Matinee video button smoke",
+         "-keyout", f"{authority}.key", "-out", authority],
+        ["-extensions", "site", f"-subj", f"/CN={host}",
+         "-CA", authority, "-CAkey", f"{authority}.key",
+         "-keyout", f"{site}.key", "-out", site],
+    ):
+        subprocess.run([*make, *arguments], check=True, capture_output=True)
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(site, f"{site}.key")
+    handler = functools.partial(
+        http.server.SimpleHTTPRequestHandler, directory=directory
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    try:
+        with trust_local_https(
+            cert_dir, authority, server.server_port, prefix="smoke-vb"
+        ):
+            yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def make_video_button_page(folder):
+    """Builds a multi-video page and returns the SHA-256 of the second clip."""
+    site_dir = os.path.join(folder, "video_buttons")
+    os.makedirs(site_dir, exist_ok=True)
+    clips = (
+        ("video_one.mp4", "blue"),
+        ("video_two.mp4", "red"),
+        ("video_three.mp4", "green"),
+    )
+    digests = {}
+    for name, color in clips:
+        path = os.path.join(site_dir, name)
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-f", "lavfi", "-i", f"color=c={color}:s=320x180:d=1",
+                "-vf", "noise=alls=100:allf=t",
+                "-c:v", "libx264", "-profile:v", "baseline",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "-y", path,
+            ],
+            check=True,
+        )
+        size = os.path.getsize(path)
+        assert size > 100 * 1024, (
+            f"generated clip {name} is too small ({size} bytes); "
+            "DioDownloadService rejects files under 100 KB"
+        )
+        with open(path, "rb") as handle:
+            digests[name] = hashlib.sha256(handle.read()).hexdigest()
+
+    html = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video buttons test</title>
+</head>
+<body style="margin:0;padding:8px;background:#111;">
+  <div id="card1" style="position:relative;width:300px;height:160px;margin-bottom:12px;">
+    <video id="v1" src="/video_one.mp4" muted playsinline style="width:300px;height:160px;display:block;"></video>
+  </div>
+  <div id="card2" style="position:relative;width:300px;height:160px;margin-bottom:12px;">
+    <video id="v2" src="/video_two.mp4" muted playsinline style="width:300px;height:160px;display:block;"></video>
+    <button id="ctrl2" type="button" aria-label="Menu" style="position:absolute;top:6px;right:6px;width:40px;height:36px;z-index:10;">...</button>
+  </div>
+  <div id="card3" style="position:relative;width:300px;height:160px;">
+    <video id="v3" src="/video_three.mp4" muted playsinline style="width:300px;height:160px;display:block;"></video>
+  </div>
+<script>
+window.__siteClicks = 0;
+function countClick() { window.__siteClicks += 1; }
+['card1', 'card2', 'card3', 'v1', 'v2', 'v3', 'ctrl2'].forEach(function(id) {
+  var el = document.getElementById(id);
+  if (el) el.addEventListener('click', countClick);
+});
+</script>
+</body>
+</html>
+"""
+    with open(os.path.join(site_dir, "video-buttons.html"), "w", encoding="utf-8") as handle:
+        handle.write(html)
+    return site_dir, digests["video_two.mp4"]
+
+
+def find_webview_bounds():
+    """Returns (left, top, right, bottom) of the visible WebView, or None."""
+    root = _dump_ui_root()
+    if root is None:
+        return None
+    for node in root.iter("node"):
+        if node.get("class") == "android.webkit.WebView":
+            bounds = tuple(map(int, re.findall(r"\d+", node.get("bounds", ""))))
+            if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                return bounds
+    return None
+
+
+def _css_to_screen(wv_bounds, viewport_w, viewport_h, css_x, css_y):
+    left, top, right, bottom = wv_bounds
+    sx = left + int(round((css_x / viewport_w) * (right - left)))
+    sy = top + int(round((css_y / viewport_h) * (bottom - top)))
+    return sx, sy
+
+
+def check_video_button(server, folder):
+    """Checks in a real WebView that tapping a video button saves that video."""
+    site_dir, expected_two = make_video_button_page(folder)
+    page_url = "https://example.com/video-buttons.html"
+    before_ids = {r["id"] for r in all_rows(folder)}
+
+    with local_https_site(folder, site_dir, host="example.com"):
+        # Restart the app so the new process sees the mounted test certificate.
+        adb("shell", f"am force-stop {PACKAGE}")
+        reopen()
+        wait_for("app is on Videos tab", lambda: on_screen("Paste"))
+        tap_text("Browser")
+        field = wait_for("address bar is shown", find_edit_text, timeout=30)
+        tap(field)
+        adb("shell", f"input text {shlex.quote(page_url)}")
+        adb("shell", "input keyevent KEYCODE_ENTER")
+
+        inspect_js = """(function(){
+          var v2 = document.getElementById('v2');
+          var ctrl2 = document.getElementById('ctrl2');
+          if (!v2 || !ctrl2) return null;
+          var vr = v2.getBoundingClientRect();
+          var cr = ctrl2.getBoundingClientRect();
+          var btns = document.querySelectorAll('[role="button"][aria-label="Download video"]');
+          var v2Btn = null;
+          for (var i = 0; i < btns.length; i++) {
+            var br = btns[i].getBoundingClientRect();
+            var cx = (br.left + br.right) / 2;
+            var cy = (br.top + br.bottom) / 2;
+            if (cx >= vr.left && cx <= vr.right && cy >= vr.top && cy <= vr.bottom) {
+              v2Btn = {left: br.left, top: br.top, right: br.right, bottom: br.bottom};
+              break;
+            }
+          }
+          if (!v2Btn || btns.length < 2) return null;
+          return JSON.stringify({
+            buttonCount: btns.length,
+            viewportW: window.innerWidth,
+            viewportH: window.innerHeight,
+            video: {left: vr.left, top: vr.top, right: vr.right, bottom: vr.bottom},
+            ctrl: {left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom},
+            btn: v2Btn,
+            clicks: window.__siteClicks || 0
+          });
+        })()"""
+
+        def buttons_ready():
+            try:
+                raw = browser_page_says(inspect_js)
+                return json.loads(raw) if raw else None
+            except Exception:
+                return None
+
+        info = wait_for("video buttons appear on multiple videos", buttons_ready, timeout=45)
+        btn = info["btn"]
+        video = info["video"]
+        ctrl = info["ctrl"]
+        assert btn["left"] >= video["left"] - 1 and btn["right"] <= video["right"] + 1, (
+            f"button outside video horizontally: {btn} vs {video}"
+        )
+        assert btn["top"] >= video["top"] - 1 and btn["bottom"] <= video["bottom"] + 1, (
+            f"button outside video vertically: {btn} vs {video}"
+        )
+        assert btn["top"] >= ctrl["bottom"] - 2, (
+            f"button overlaps site control: {btn} vs {ctrl}"
+        )
+        print(f"ok: video button placed inside video and below site control ({btn} vs {ctrl})", flush=True)
+
+        wv_bounds = wait_for("WebView bounds", find_webview_bounds, timeout=20)
+        bx, by = _css_to_screen(
+            wv_bounds,
+            info["viewportW"],
+            info["viewportH"],
+            (btn["left"] + btn["right"]) / 2,
+            (btn["top"] + btn["bottom"]) / 2,
+        )
+        adb("shell", f"input tap {bx} {by}")
+
+        choice_js = """(function(){
+          var v2 = document.getElementById('v2');
+          if (!v2) return null;
+          var vr = v2.getBoundingClientRect();
+          var dialogs = document.querySelectorAll('[role="dialog"]');
+          for (var i = 0; i < dialogs.length; i++) {
+            var rows = dialogs[i].querySelectorAll('[role="button"]');
+            for (var j = 0; j < rows.length; j++) {
+              if ((rows[j].textContent || '').indexOf('Original') !== -1) {
+                var rr = rows[j].getBoundingClientRect();
+                return JSON.stringify({
+                  viewportW: window.innerWidth,
+                  viewportH: window.innerHeight,
+                  row: {left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom},
+                  clicks: window.__siteClicks || 0
+                });
+              }
+            }
+          }
+          return null;
+        })()"""
+
+        def original_ready():
+            try:
+                raw = browser_page_says(choice_js)
+                return json.loads(raw) if raw else None
+            except Exception:
+                return None
+
+        choice = wait_for("Original choice appears on video 2", original_ready, timeout=30)
+        assert choice["clicks"] == 0, f"tap reached the site: {choice['clicks']}"
+        print("ok: tapping video button did not reach the site", flush=True)
+
+        row_rect = choice["row"]
+        rx, ry = _css_to_screen(
+            wv_bounds,
+            choice["viewportW"],
+            choice["viewportH"],
+            (row_rect["left"] + row_rect["right"]) / 2,
+            (row_rect["top"] + row_rect["bottom"]) / 2,
+        )
+        adb("shell", f"input tap {rx} {ry}")
+
+        saved_row = wait_for_saved_row(
+            folder,
+            "video button saves tapped video",
+            lambda r: r["id"] not in before_ids and r["file_name"],
+            timeout=60,
+        )
+        saved_path = f"{DOWNLOADS}/{saved_row['file_name']}"
+        actual_sha = adb("shell", f"sha256sum {shlex.quote(saved_path)}").split()[0]
+        assert actual_sha == expected_two, (
+            f"wrong video saved: got {actual_sha}, expected video_two {expected_two}"
+        )
+        clicks_after = browser_page_says("window.__siteClicks || 0")
+        assert clicks_after == 0, f"choice tap reached the site: {clicks_after}"
+        print("ok: tapped video button downloaded video_two.mp4 without reaching the site", flush=True)
+
+        remove_saved_row(saved_row)
+        tap_text("Videos")
+        wait_for("returned to Videos tab", lambda: on_screen("Paste"), timeout=20)
+
+
 def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None):
     """Runs every check, or one of PARTS. CI runs the parts side by side."""
     if update_apk:
@@ -2662,6 +2950,7 @@ def main(apk, old_apk=None, update_apk=None, latest_release_meta=None, part=None
                 check_update_install(
                     server, folder, apk, update_apk, expected, kept_thumb=kept_thumb
                 )
+            check_video_button(server, folder)
             check_preferred_quality(server, folder)
 
         kept = adb("shell", f"cat {existing_file}", check=False)

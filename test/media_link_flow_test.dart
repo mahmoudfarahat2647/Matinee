@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:downloader/domain/app_update.dart';
 import 'package:downloader/domain/detect_video_use_case.dart';
@@ -1297,17 +1298,73 @@ void main() {
       await settle(tester);
       ensureBrowserCreated();
       await settle(tester);
-      platform.showPage('https://site.example.com/watch/1');
-      await platform.request('https://cdn.example.com/movie.mp4');
+      const String pageUrl = 'https://site.example.com/watch/1';
+      const String videoUrl = 'https://cdn.example.com/movie.mp4';
+      platform.showPage(pageUrl);
+      platform.finishPage(pageUrl);
+      await settle(tester);
+      await platform.request(videoUrl);
       await settle(tester);
       expect(queue.enqueued, isEmpty);
 
-      await tester.tap(find.byIcon(Icons.download));
+      final RegExp wrapper = RegExp(
+        r'^\(function\(__mvbToken\)\{.*\}\)\(("[^"]*")\);$',
+        dotAll: true,
+      );
+      final RegExp updateCall = RegExp(
+        r'window\.__matineeVideoButtons\.update\((.*)\);\s*$',
+        dotAll: true,
+      );
+      String? token;
+      for (int i = platform.evaluatedScripts.length - 1; i >= 0; i--) {
+        final RegExpMatch? match = wrapper.firstMatch(
+          platform.evaluatedScripts[i],
+        );
+        if (match != null) {
+          token = jsonDecode(match.group(1)!) as String;
+          break;
+        }
+      }
+      expect(token, isNotNull);
+
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'tap',
+          'videoId': 'mvb_1',
+          'videoFileUrl': videoUrl,
+          'singlePlayer': false,
+        },
+      ]);
       await settle(tester);
-      expect(find.text('Videos found (1)'), findsOneWidget);
       expect(queue.enqueued, isEmpty);
 
-      await tester.tap(find.text('Save'));
+      Map<String, dynamic>? choicesMsg;
+      for (int i = platform.evaluatedScripts.length - 1; i >= 0; i--) {
+        final RegExpMatch? match = updateCall.firstMatch(
+          platform.evaluatedScripts[i],
+        );
+        if (match != null) {
+          choicesMsg = jsonDecode(match.group(1)!) as Map<String, dynamic>;
+          break;
+        }
+      }
+      expect(choicesMsg, isNotNull);
+      expect(choicesMsg!['state'], 'choices');
+      final List<dynamic> choices = choicesMsg['choices'] as List<dynamic>;
+      final Map<String, dynamic> original =
+          choices.first as Map<String, dynamic>;
+      expect(original['name'], 'Original');
+
+      await platform.callJsHandler('videoButton', <Object?>[
+        <String, Object?>{
+          'token': token,
+          'action': 'pick',
+          'videoId': 'mvb_1',
+          'requestId': choicesMsg['requestId'],
+          'choiceId': original['id'],
+        },
+      ]);
       await settle(tester);
       expect(queue.enqueued, hasLength(1));
       await tearDownPage(tester);

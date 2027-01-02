@@ -590,6 +590,7 @@ class PartsTest(unittest.TestCase):
         "check_cache_clear",
         "check_background_downloads",
         "check_update_install",
+        "check_video_button",
         "check_preferred_quality",
         "assert_both_installed",
     )
