@@ -1370,7 +1370,7 @@ void main() {
           ),
           (
             failure: MediaFailure.unsupported,
-            message: 'This site isn’t supported.',
+            message: 'No video found in this link.',
             canRetry: false,
           ),
           (

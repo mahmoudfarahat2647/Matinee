@@ -51,7 +51,6 @@ class VideoButtonController {
   });
 
   static const String _couldNotGetVideoMessage = 'Couldn’t get this video.';
-  static const String _unsupportedSiteMessage = 'This site isn’t supported.';
   static const double _maxPageDurationDiffSeconds = 3.0;
 
   /// Shared link reader used with `LinkCardsController`, or null without engine.
@@ -490,7 +489,7 @@ class VideoButtonController {
       canRetry: false,
     ),
     MediaFailure.unsupported => (
-      message: _unsupportedSiteMessage,
+      message: FailureCardDisplay.unsupported.message,
       canRetry: false,
     ),
     MediaFailure.network => (

@@ -106,10 +106,10 @@
 
 - الـ video engine يقرا لينك البوست بنفس use case بتاع اللينكات المشاركة. القراية الجديدة تلغي القديمة، أيًا كان مصدرها.
 - لو فشل، أو مفيش لينك: ملف الفيديو بتاع المشغل ده بس، باختيار `Original`. ملف الفيديو يبقى معروف لو المشغل عنوانه `http(s)`، أو لو ده المشغل الوحيد في الصفحة والصفحة حمّلت فيديو واحد بس.
-- لو الاتنين مفيش: رسالة سبب الفشل (من `FailureCardDisplay` من غير نسخ النصوص، و`This site isn’t supported.` للـ `unsupported` في زرار الفيديو بس)، مع `Retry` للحالات اللي إعادة المحاولة فيها تنفع:
+- لو الاتنين مفيش: رسالة سبب الفشل (من `FailureCardDisplay` من غير نسخ النصوص)، مع `Retry` للحالات اللي إعادة المحاولة فيها تنفع:
   - `loginRequired`: `You need to sign in to see this video.` (من غير `Retry`)
   - `privateVideo`: `This video is private.` (من غير `Retry`)
-  - `unsupported`: `This site isn’t supported.` (من غير `Retry`)
+  - `unsupported`: `No video found in this link.` (من غير `Retry`)
   - `network`: `No connection. Check your internet.` (`Retry`)
   - `rateLimited`: `This site is limiting downloads. Try again later.` (`Retry`)
   - `engineOutdated`: `This site has changed. Update the video engine.` (`Retry`)
